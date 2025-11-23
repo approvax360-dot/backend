@@ -1,0 +1,521 @@
+import prisma from '../database';
+import { Task, TaskNode, TaskApprover, ApprovalTemplate } from '@prisma/client';
+import {
+  notifyApprovalRequired,
+  notifyTaskCompleted,
+} from './notificationService';
+
+/**
+ * Match an approval template based on conditionJson
+ * Conditions: { department?: string, amount_min?: number }
+ */
+export const matchTemplate = async (
+  task: Task & { department: { name: string } | null }
+): Promise<ApprovalTemplate | null> => {
+  const templates = await prisma.approvalTemplate.findMany({
+    where: { isActive: true },
+    include: { stages: { orderBy: { levelOrder: 'asc' } } },
+  });
+
+  for (const template of templates) {
+    let conditionJson: any = {};
+    try {
+      conditionJson = JSON.parse(template.conditionJson || '{}');
+    } catch {
+      continue;
+    }
+
+    // Check department match
+    if (conditionJson.department) {
+      if (!task.department || task.department.name !== conditionJson.department) {
+        continue;
+      }
+    }
+
+    // Check amount_min match
+    if (conditionJson.amount_min !== undefined) {
+      if (!task.amount || task.amount < conditionJson.amount_min) {
+        continue;
+      }
+    }
+
+    // If we get here, template matches
+    return template;
+  }
+
+  return null;
+};
+
+/**
+ * Build backward queue from forward path (for 360 approval)
+ * Deduplicates users, reverses order, excludes current completer
+ * 
+ * Forward path: Creator → User1 → User2 → Assignee
+ * Backward path (for approval): Assignee → User2 → User1 → Creator
+ * After excluding completer: [User2, User1, Creator]
+ */
+export const buildBackwardQueue = async (
+  taskId: string,
+  excludeUserId: string
+): Promise<string[]> => {
+  // Get task to include creator
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { creatorId: true },
+  });
+
+  const nodes = await prisma.taskNode.findMany({
+    where: { taskId },
+    orderBy: { forwardedAt: 'asc' },
+    include: {
+      fromUser: true,
+      toUser: true,
+    },
+  });
+
+  // Build forward path array preserving order (for deduplication while maintaining sequence)
+  const forwardPath: string[] = [];
+  const seen = new Set<string>();
+  
+  // Add creator first if task exists (creator is the starting point)
+  if (task && task.creatorId && !seen.has(task.creatorId)) {
+    forwardPath.push(task.creatorId);
+    seen.add(task.creatorId);
+  }
+
+  // Extract user IDs from forward path nodes in order
+  for (const node of nodes) {
+    // Add fromUser if not seen and not excluded
+    if (node.fromUserId !== excludeUserId && !seen.has(node.fromUserId)) {
+      forwardPath.push(node.fromUserId);
+      seen.add(node.fromUserId);
+    }
+    // Add toUser if not seen and not excluded
+    if (node.toUserId !== excludeUserId && !seen.has(node.toUserId)) {
+      forwardPath.push(node.toUserId);
+      seen.add(node.toUserId);
+    }
+  }
+
+  // If no nodes exist but we have a creator, ensure creator is included
+  if (nodes.length === 0 && task && task.creatorId && task.creatorId !== excludeUserId) {
+    if (!seen.has(task.creatorId)) {
+      forwardPath.push(task.creatorId);
+    }
+  }
+
+  // Reverse to get backward path (last forward becomes first approver)
+  // Forward: [Creator, User1, User2, Assignee]
+  // Backward: [Assignee, User2, User1, Creator]
+  const backwardPath = forwardPath.reverse();
+
+  // IMPORTANT: Ensure creator is always LAST in approval chain
+  // If creator is not at the end, move it there
+  if (task && task.creatorId && task.creatorId !== excludeUserId) {
+    const creatorIndex = backwardPath.indexOf(task.creatorId);
+    if (creatorIndex !== -1 && creatorIndex !== backwardPath.length - 1) {
+      // Remove creator from current position
+      backwardPath.splice(creatorIndex, 1);
+      // Add creator at the end (last approver)
+      backwardPath.push(task.creatorId);
+    } else if (creatorIndex === -1) {
+      // Creator not found, add it at the end
+      backwardPath.push(task.creatorId);
+    }
+  }
+
+  return backwardPath;
+};
+
+/**
+ * Generate TaskApprover entries from template stages
+ */
+export const generateTaskApproversFromTemplate = async (
+  taskId: string,
+  template: ApprovalTemplate & { stages: any[] }
+): Promise<TaskApprover[]> => {
+  const approvers: TaskApprover[] = [];
+
+  for (const stage of template.stages) {
+    let approverUserId: string | null = null;
+
+    // Resolve approver based on type
+    if (stage.approverType === 'user') {
+      approverUserId = stage.approverValue;
+    } else if (stage.approverType === 'role') {
+      // Find user with matching role
+      const user = await prisma.user.findFirst({
+        where: { role: stage.approverValue, active: true },
+      });
+      if (user) approverUserId = user.id;
+    } else if (stage.approverType === 'dynamic_role') {
+      // Handle dynamic roles like 'HOD'
+      if (stage.approverValue === 'HOD') {
+        // Get task's department HOD
+        const task = await prisma.task.findUnique({
+          where: { id: taskId },
+          include: { department: true },
+        });
+        if (task?.departmentId) {
+          const hod = await prisma.user.findFirst({
+            where: {
+              departmentId: task.departmentId,
+              role: 'hod',
+              active: true,
+            },
+          });
+          if (hod) approverUserId = hod.id;
+        }
+      } else if (stage.approverValue === 'CFO') {
+        const cfo = await prisma.user.findFirst({
+          where: { role: 'cfo', active: true },
+        });
+        if (cfo) approverUserId = cfo.id;
+      }
+    }
+
+    if (approverUserId) {
+      const approver = await prisma.taskApprover.create({
+        data: {
+          taskId,
+          levelOrder: stage.levelOrder,
+          approverUserId,
+          status: 'pending',
+        },
+      });
+      approvers.push(approver);
+    }
+  }
+
+  return approvers;
+};
+
+/**
+ * Generate TaskApprover entries for 360 approval
+ */
+export const generateTaskApprovers360 = async (
+  taskId: string,
+  excludeUserId: string
+): Promise<TaskApprover[]> => {
+  const userIds = await buildBackwardQueue(taskId, excludeUserId);
+  const approvers: TaskApprover[] = [];
+
+  for (let i = 0; i < userIds.length; i++) {
+    const approver = await prisma.taskApprover.create({
+      data: {
+        taskId,
+        levelOrder: i + 1,
+        approverUserId: userIds[i],
+        status: 'pending',
+      },
+    });
+    approvers.push(approver);
+  }
+
+  return approvers;
+};
+
+/**
+ * Process task completion and trigger approval engine
+ */
+export const processTaskCompletion = async (
+  taskId: string,
+  completerUserId: string,
+  io?: any
+): Promise<{ success: boolean; error?: string; approvers: TaskApprover[] }> => {
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    include: {
+      department: true,
+      approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
+    },
+  });
+
+  if (!task) {
+    return { success: false, error: 'Task not found', approvers: [] };
+  }
+
+  if (task.status === 'completed') {
+    return { success: false, error: 'Task already completed', approvers: [] };
+  }
+
+  let approvers: TaskApprover[] = [];
+
+  if (task.approvalType === '360') {
+    // Build backward queue from forward path
+    approvers = await generateTaskApprovers360(taskId, completerUserId);
+    if (approvers.length === 0) {
+      return { success: false, error: 'No approvers found in forward path', approvers: [] };
+    }
+  } else if (task.approvalType === 'specific') {
+    // Require pre-existing manual approver entries
+    const existingApprovers = await prisma.taskApprover.findMany({
+      where: { taskId },
+    });
+    if (existingApprovers.length === 0) {
+      return { success: false, error: 'No manual approvers specified', approvers: [] };
+    }
+    approvers = existingApprovers;
+  } else if (task.approvalType === 'predefined') {
+    // Match template and populate approvers
+    if (!task.approvalTemplateId) {
+      // Try to match by conditions
+      const matchedTemplate = await matchTemplate(task as any);
+      if (!matchedTemplate) {
+        return { success: false, error: 'No matching approval template found', approvers: [] };
+      }
+      approvers = await generateTaskApproversFromTemplate(taskId, matchedTemplate as any);
+    } else if (task.approvalTemplate) {
+      approvers = await generateTaskApproversFromTemplate(taskId, task.approvalTemplate as any);
+    } else {
+      return { success: false, error: 'Approval template not found', approvers: [] };
+    }
+  }
+
+  // Update task status
+  await prisma.task.update({
+    where: { id: taskId },
+    data: { status: 'pending_approval' },
+  });
+
+  // Send notifications to all approvers
+  if (approvers.length > 0) {
+    try {
+      const task = await prisma.task.findUnique({
+        where: { id: taskId },
+        select: { title: true, amount: true },
+      });
+      
+      await Promise.all(
+        approvers.map((approver) =>
+          notifyApprovalRequired(
+            approver.approverUserId,
+            taskId,
+            task?.title || 'Task',
+            task?.amount || undefined,
+            io
+          )
+        )
+      );
+    } catch (error) {
+      console.error('Failed to send approval notifications:', error);
+      // Don't fail the operation if notifications fail
+    }
+  }
+
+  return { success: true, approvers };
+};
+
+/**
+ * Process approval action
+ */
+export const processApproval = async (
+  taskId: string,
+  approverUserId: string,
+  io?: any
+): Promise<{ success: boolean; error?: string; isComplete: boolean }> => {
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    include: { approvers: { orderBy: { levelOrder: 'asc' } } },
+  });
+
+  if (!task) {
+    return { success: false, error: 'Task not found', isComplete: false };
+  }
+
+  // Find current pending approver for this user
+  const currentApprover = task.approvers.find(
+    (a) => a.approverUserId === approverUserId && a.status === 'pending'
+  );
+
+  if (!currentApprover) {
+    return { success: false, error: 'No pending approval found for this user', isComplete: false };
+  }
+
+  // Check if all previous levels are approved
+  const previousApprovers = task.approvers.filter(
+    (a) => a.levelOrder < currentApprover.levelOrder
+  );
+  const allPreviousApproved = previousApprovers.every((a) => a.status === 'approved');
+
+  if (!allPreviousApproved && previousApprovers.length > 0) {
+    return {
+      success: false,
+      error: 'Previous approval levels must be completed first',
+      isComplete: false,
+    };
+  }
+
+  // Mark this approver as approved
+  await prisma.taskApprover.update({
+    where: { id: currentApprover.id },
+    data: {
+      status: 'approved',
+      actionAt: new Date(),
+    },
+  });
+
+  // Check if this was the last approver
+  const remainingApprovers = task.approvers.filter((a) => a.status === 'pending');
+  const isComplete = remainingApprovers.length === 1; // This was the last one
+
+  if (isComplete) {
+    // Mark task as completed (was "approved")
+    await prisma.task.update({
+      where: { id: taskId },
+      data: { status: 'completed' },
+    });
+
+    // Send notification to creator
+    try {
+      const taskData = await prisma.task.findUnique({
+        where: { id: taskId },
+        include: {
+          creator: { select: { id: true, name: true } },
+        },
+      });
+      
+      const approver = await prisma.user.findUnique({
+        where: { id: approverUserId },
+        select: { name: true },
+      });
+
+      if (taskData && taskData.creator) {
+        await notifyTaskCompleted(
+          taskData.creatorId,
+          taskId,
+          taskData.title,
+          approver?.name || 'Approver',
+          io
+        );
+      }
+    } catch (error) {
+      console.error('Failed to send completion notification:', error);
+    }
+  } else {
+    // Notify next approver if exists
+    try {
+      const nextApprover = task.approvers.find(
+        (a) => a.status === 'pending' && a.levelOrder > currentApprover.levelOrder
+      );
+      
+      if (nextApprover) {
+        const taskData = await prisma.task.findUnique({
+          where: { id: taskId },
+          select: { title: true, amount: true },
+        });
+        
+        await notifyApprovalRequired(
+          nextApprover.approverUserId,
+          taskId,
+          taskData?.title || 'Task',
+          taskData?.amount || undefined,
+          io
+        );
+      }
+    } catch (error) {
+      console.error('Failed to send next approver notification:', error);
+    }
+  }
+
+  return { success: true, isComplete };
+};
+
+/**
+ * Process rejection action
+ */
+export const processRejection = async (
+  taskId: string,
+  approverUserId: string,
+  forwardToUserId?: string,
+  rejectionReason?: string,
+  io?: any
+): Promise<{ success: boolean; error?: string }> => {
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    include: { approvers: true },
+  });
+
+  if (!task) {
+    return { success: false, error: 'Task not found' };
+  }
+
+  // Find current pending approver
+  const currentApprover = task.approvers.find(
+    (a) => a.approverUserId === approverUserId && a.status === 'pending'
+  );
+
+  if (!currentApprover) {
+    return { success: false, error: 'No pending approval found for this user' };
+  }
+
+  // Mark approver as rejected
+  await prisma.taskApprover.update({
+    where: { id: currentApprover.id },
+    data: {
+      status: 'rejected',
+      actionAt: new Date(),
+    },
+  });
+
+  // Determine who to forward back to
+  const targetUserId = forwardToUserId || task.assigneeId || task.creatorId;
+  if (!targetUserId) {
+    return { success: false, error: 'No target user found for rejection' };
+  }
+
+  // Create forward node back to assignee/creator
+  await prisma.taskNode.create({
+    data: {
+      taskId,
+      fromUserId: approverUserId,
+      toUserId: targetUserId,
+    },
+  });
+
+  // Update task assignee, status, and set resubmission flags
+  await prisma.task.update({
+    where: { id: taskId },
+    data: {
+      assigneeId: targetUserId,
+      status: 'open', // Reopen task for resubmission
+      requiresResubmission: true,
+      rejectionReason: rejectionReason || null,
+    },
+  });
+
+  // Clear all approvers so flow can restart when completed again
+  await prisma.taskApprover.deleteMany({
+    where: { taskId },
+  });
+
+  // Send notification to assignee/creator
+  try {
+    const task = await prisma.task.findUnique({
+      where: { id: taskId },
+      select: { title: true },
+    });
+    
+    const approver = await prisma.user.findUnique({
+      where: { id: approverUserId },
+      select: { name: true },
+    });
+
+    if (targetUserId && task) {
+      const { notifyTaskRejected } = await import('./notificationService');
+      await notifyTaskRejected(
+        targetUserId,
+        taskId,
+        task.title,
+        approver?.name || 'Approver',
+        rejectionReason,
+        io
+      );
+    }
+  } catch (error) {
+    console.error('Failed to send rejection notification:', error);
+  }
+
+  return { success: true };
+};
+

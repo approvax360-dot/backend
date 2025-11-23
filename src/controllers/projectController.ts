@@ -1,0 +1,281 @@
+import { Response } from 'express';
+import prisma from '../database';
+import { AuthRequest } from '../middleware/auth';
+
+export const createProject = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { name, description, color } = req.body;
+
+    if (!name) {
+      res.status(400).json({ error: 'Project name is required' });
+      return;
+    }
+
+    const project = await prisma.project.create({
+      data: {
+        name,
+        description: description || null,
+        color: color || '#6366f1',
+        createdById: req.user!.userId,
+      },
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    res.status(201).json(project);
+  } catch (error: any) {
+    console.error('Create project error:', error);
+    res.status(500).json({ error: 'Failed to create project' });
+  }
+};
+
+export const getProjects = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { includeArchived } = req.query;
+
+    const where: any = {};
+    if (includeArchived !== 'true') {
+      where.isArchived = false;
+    }
+
+    const projects = await prisma.project.findMany({
+      where,
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+        _count: {
+          select: {
+            tasks: true,
+            folders: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.json(projects);
+  } catch (error: any) {
+    console.error('Get projects error:', error);
+    res.status(500).json({ error: 'Failed to fetch projects' });
+  }
+};
+
+export const getProjectById = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const project = await prisma.project.findUnique({
+      where: { id },
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+        folders: {
+          include: {
+            _count: { select: { tasks: true } },
+          },
+          orderBy: { order: 'asc' },
+        },
+        _count: {
+          select: {
+            tasks: true,
+            folders: true,
+          },
+        },
+      },
+    });
+
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    res.json(project);
+  } catch (error: any) {
+    console.error('Get project error:', error);
+    res.status(500).json({ error: 'Failed to fetch project' });
+  }
+};
+
+export const updateProject = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { name, description, color, isArchived } = req.body;
+
+    const project = await prisma.project.findUnique({
+      where: { id },
+    });
+
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Only creator or admin can update
+    if (project.createdById !== req.user!.userId && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Not authorized to update this project' });
+      return;
+    }
+
+    const updateData: any = {};
+    if (name !== undefined) updateData.name = name;
+    if (description !== undefined) updateData.description = description;
+    if (color !== undefined) updateData.color = color;
+    if (isArchived !== undefined) updateData.isArchived = isArchived;
+
+    const updated = await prisma.project.update({
+      where: { id },
+      data: updateData,
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update project error:', error);
+    res.status(500).json({ error: 'Failed to update project' });
+  }
+};
+
+export const deleteProject = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const project = await prisma.project.findUnique({
+      where: { id },
+    });
+
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Only creator or admin can delete
+    if (project.createdById !== req.user!.userId && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Not authorized to delete this project' });
+      return;
+    }
+
+    await prisma.project.delete({
+      where: { id },
+    });
+
+    res.json({ message: 'Project deleted successfully' });
+  } catch (error: any) {
+    console.error('Delete project error:', error);
+    res.status(500).json({ error: 'Failed to delete project' });
+  }
+};
+
+export const archiveProject = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { archive } = req.body; // true to archive, false to unarchive
+
+    const project = await prisma.project.findUnique({
+      where: { id },
+    });
+
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Only creator or admin can archive
+    if (project.createdById !== req.user!.userId && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Not authorized to archive this project' });
+      return;
+    }
+
+    const updated = await prisma.project.update({
+      where: { id },
+      data: { isArchived: archive !== false }, // Default to true if not specified
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Archive project error:', error);
+    res.status(500).json({ error: 'Failed to archive project' });
+  }
+};
+
+export const duplicateProject = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { name } = req.body; // Optional new name
+
+    const project = await prisma.project.findUnique({
+      where: { id },
+      include: {
+        folders: {
+          include: {
+            _count: { select: { tasks: true } },
+          },
+        },
+      },
+    });
+
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Only creator or admin can duplicate
+    if (project.createdById !== req.user!.userId && req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Not authorized to duplicate this project' });
+      return;
+    }
+
+    // Create new project
+    const newProject = await prisma.project.create({
+      data: {
+        name: name || `${project.name} (Copy)`,
+        description: project.description,
+        color: project.color,
+        createdById: req.user!.userId,
+        isArchived: false,
+      },
+    });
+
+    // Duplicate folders
+    if (project.folders.length > 0) {
+      await Promise.all(
+        project.folders.map((folder) =>
+          prisma.taskFolder.create({
+            data: {
+              projectId: newProject.id,
+              name: folder.name,
+              description: folder.description,
+              color: folder.color,
+              order: folder.order,
+              createdById: req.user!.userId,
+            },
+          })
+        )
+      );
+    }
+
+    // Fetch the created project with folders
+    const createdProject = await prisma.project.findUnique({
+      where: { id: newProject.id },
+      include: {
+        createdBy: { select: { id: true, name: true, email: true } },
+        folders: true,
+        _count: {
+          select: {
+            tasks: true,
+            folders: true,
+          },
+        },
+      },
+    });
+
+    res.status(201).json(createdProject);
+  } catch (error: any) {
+    console.error('Duplicate project error:', error);
+    res.status(500).json({ error: 'Failed to duplicate project' });
+  }
+};
+

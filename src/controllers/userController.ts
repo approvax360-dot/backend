@@ -1,0 +1,298 @@
+import { Response } from 'express';
+import { AuthRequest } from '../middleware/auth';
+import prisma from '../database';
+import { checkUserLimit } from '../services/userLimitService';
+
+export const getUsers = async (req: AuthRequest, res: Response): Promise<void> => {
+  // Set CORS headers before any response
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  
+  try {
+    const users = await prisma.user.findMany({
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        departmentId: true,
+        active: true,
+        createdAt: true,
+        updatedAt: true,
+        department: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.json(users);
+  } catch (error: any) {
+    console.error('Get users error:', error);
+    res.status(500).json({ error: 'Failed to fetch users' });
+  }
+};
+
+export const getUserById = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        departmentId: true,
+        active: true,
+        createdAt: true,
+        updatedAt: true,
+        department: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    res.json(user);
+  } catch (error: any) {
+    console.error('Get user error:', error);
+    res.status(500).json({ error: 'Failed to fetch user' });
+  }
+};
+
+export const createUser = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { name, email, password, role, departmentId, active } = req.body;
+
+    if (!name || !email || !password) {
+      res.status(400).json({ error: 'Name, email, and password are required' });
+      return;
+    }
+
+    // Check if user already exists
+    const existingUser = await prisma.user.findUnique({
+      where: { email },
+    });
+
+    if (existingUser) {
+      res.status(400).json({ error: 'User already exists' });
+      return;
+    }
+
+    // Determine organizationId
+    // Priority: 1) Current user's organization, 2) Default org
+    let finalOrganizationId = req.user?.organizationId;
+
+    if (!finalOrganizationId) {
+      // Fallback to default organization
+      const defaultOrg = await prisma.organization.findFirst({
+        where: { slug: 'eagleeye-test-account' },
+      });
+      finalOrganizationId = defaultOrg?.id;
+    }
+
+    if (!finalOrganizationId) {
+      res.status(400).json({ error: 'No organization available. Please contact support.' });
+      return;
+    }
+
+    // ✅ CHECK SUBSCRIPTION LIMITS BEFORE CREATING USER
+    const limitCheck = await checkUserLimit(finalOrganizationId);
+    
+    if (!limitCheck.canAdd) {
+      res.status(403).json({ 
+        error: 'User limit reached',
+        message: limitCheck.message,
+        currentCount: limitCheck.currentCount,
+        maxUsers: limitCheck.maxUsers,
+        remaining: limitCheck.remaining,
+        upgradeRequired: true,
+      });
+      return;
+    }
+
+    // Verify organization exists and is active
+    const organization = await prisma.organization.findUnique({
+      where: { id: finalOrganizationId },
+    });
+
+    if (!organization) {
+      res.status(400).json({ error: 'Invalid organization' });
+      return;
+    }
+
+    if (organization.status !== 'active') {
+      res.status(403).json({ error: 'Organization is not active' });
+      return;
+    }
+
+    // Create user with organizationId
+    const user = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password: password, // Store as plaintext
+        role: role || 'assignee',
+        departmentId,
+        organizationId: finalOrganizationId, // ← Assign organization
+        active: active !== undefined ? active : true,
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        departmentId: true,
+        organizationId: true, // ← Include in response
+        active: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+
+    res.status(201).json(user);
+  } catch (error: any) {
+    console.error('Create user error:', error);
+    res.status(500).json({ error: 'Failed to create user' });
+  }
+};
+
+export const updateUser = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { name, email, role, departmentId, active, password } = req.body;
+
+    const updateData: any = {};
+    if (name !== undefined) updateData.name = name;
+    if (email !== undefined) updateData.email = email;
+    if (role !== undefined) updateData.role = role;
+    if (departmentId !== undefined) updateData.departmentId = departmentId;
+    if (active !== undefined) updateData.active = active;
+    if (password !== undefined) {
+      updateData.password = password; // Store as plaintext
+    }
+
+    const user = await prisma.user.update({
+      where: { id },
+      data: updateData,
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        departmentId: true,
+        active: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+
+    res.json(user);
+  } catch (error: any) {
+    console.error('Update user error:', error);
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+};
+
+export const deleteUser = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    // Prevent deleting yourself
+    if (id === req.user!.userId) {
+      res.status(400).json({ error: 'Cannot delete your own account' });
+      return;
+    }
+
+    // Check if user exists
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, name: true, email: true },
+    });
+
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    // Check for related records that would prevent deletion
+    const [
+      createdTasksCount,
+      assignedTasksCount,
+      commentsCount,
+      activitiesCount,
+      attachmentsCount,
+    ] = await Promise.all([
+      prisma.task.count({ where: { creatorId: id } }),
+      prisma.task.count({ where: { assigneeId: id } }),
+      prisma.comment.count({ where: { userId: id } }),
+      (prisma as any).taskActivity.count({ where: { userId: id } }),
+      prisma.attachment.count({ where: { userId: id } }),
+    ]);
+
+    // If user has related records, deactivate instead of delete
+    if (createdTasksCount > 0 || assignedTasksCount > 0 || commentsCount > 0 || activitiesCount > 0 || attachmentsCount > 0) {
+      // Deactivate the user instead of deleting
+      await prisma.user.update({
+        where: { id },
+        data: { active: false },
+      });
+
+      res.json({ 
+        message: 'User deactivated successfully (cannot delete user with related records)',
+        deactivated: true,
+        relatedRecords: {
+          createdTasks: createdTasksCount,
+          assignedTasks: assignedTasksCount,
+          comments: commentsCount,
+          activities: activitiesCount,
+          attachments: attachmentsCount,
+        }
+      });
+      return;
+    }
+
+    // Safe to delete - no related records
+    await prisma.user.delete({
+      where: { id },
+    });
+
+    res.json({ message: 'User deleted successfully' });
+  } catch (error: any) {
+    console.error('Delete user error:', error);
+    console.error('Error details:', error.message, error.code, error.meta);
+    
+    // Handle specific MongoDB errors
+    if (error.code === 'P2003') {
+      res.status(400).json({ 
+        error: 'Cannot delete user: User has related records. User has been deactivated instead.',
+        details: 'This user has tasks, comments, or other records associated with them.'
+      });
+      return;
+    }
+
+    res.status(500).json({ 
+      error: 'Failed to delete user',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};

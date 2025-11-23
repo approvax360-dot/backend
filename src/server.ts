@@ -1,0 +1,567 @@
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import dotenv from 'dotenv';
+import swaggerUi from 'swagger-ui-express';
+import YAML from 'yamljs';
+import path from 'path';
+import fs from 'fs';
+import { Server } from 'socket.io';
+import { createServer } from 'http';
+
+import authRoutes from './routes/auth';
+import userRoutes from './routes/users';
+import departmentRoutes from './routes/departments';
+import roleRoutes from './routes/roles';
+import taskRoutes from './routes/tasks';
+import approvalTemplateRoutes from './routes/approvalTemplates';
+import dashboardRoutes from './routes/dashboard';
+import documentRoutes from './routes/documents';
+import settingsRoutes from './routes/settings';
+import personalTaskRoutes from './routes/personalTasks';
+import projectRoutes from './routes/projects';
+import taskFolderRoutes from './routes/taskFolders';
+import notificationRoutes from './routes/notifications';
+import projectPermissionRoutes from './routes/projectPermissions';
+import folderPermissionRoutes from './routes/folderPermissions';
+import organizationRoutes from './routes/organizations';
+import superAdminRoutes from './routes/superAdmin';
+import subscriptionPlanRoutes from './routes/subscriptionPlans';
+import subscriptionRoutes from './routes/subscriptions';
+import chatRoutes from './routes/chat';
+import prisma from './database';
+import cron from 'node-cron';
+import { processRecurringTasks } from './services/recurringTaskService';
+
+// Load environment variables
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// Create HTTP server for Socket.IO
+const httpServer = createServer(app);
+const io = new Server(httpServer, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST'],
+    credentials: true,
+  },
+});
+
+// Socket.io connection handling
+io.on('connection', (socket) => {
+  console.log('Client connected:', socket.id);
+
+  // Join user-specific room for notifications
+  socket.on('join', (userId: string) => {
+    socket.join(`user:${userId}`);
+    console.log(`User ${userId} joined their notification room`);
+  });
+
+  // Chat: Join conversation room
+  socket.on('join_conversation', ({ conversationId, userId }: { conversationId: string; userId: string }) => {
+    socket.join(`conversation:${conversationId}`);
+    console.log(`User ${userId} joined conversation ${conversationId}`);
+  });
+
+  // Chat: Leave conversation room
+  socket.on('leave_conversation', ({ conversationId, userId }: { conversationId: string; userId: string }) => {
+    socket.leave(`conversation:${conversationId}`);
+    console.log(`User ${userId} left conversation ${conversationId}`);
+  });
+
+  // Chat: Typing indicator
+  socket.on('typing_start', ({ conversationId, userId, userName }: { conversationId: string; userId: string; userName: string }) => {
+    socket.to(`conversation:${conversationId}`).emit('typing', {
+      conversationId,
+      userId,
+      userName,
+      isTyping: true,
+    });
+  });
+
+  socket.on('typing_stop', ({ conversationId, userId }: { conversationId: string; userId: string }) => {
+    socket.to(`conversation:${conversationId}`).emit('typing', {
+      conversationId,
+      userId,
+      isTyping: false,
+    });
+  });
+
+  socket.on('disconnect', () => {
+    console.log('Client disconnected:', socket.id);
+  });
+});
+
+// Make io available to routes/controllers
+app.set('io', io);
+
+// Trust proxy - Configure securely for Render
+// Render uses a reverse proxy, so we need to trust it, but we should limit to 1 hop
+// Setting to 1 means we only trust the first proxy (Render's load balancer)
+// This prevents IP spoofing while still working with Render's infrastructure
+app.set('trust proxy', 1);
+
+// Handle preflight OPTIONS requests FIRST - before ANY other middleware
+app.options('*', (req, res) => {
+  const origin = req.headers.origin;
+  console.log(`[CORS] 🔄 Preflight OPTIONS request from: ${origin}`);
+  
+  // Allow all origins (for development and production)
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    console.log(`[CORS] ✅ Preflight allowed for: ${origin}`);
+    return res.status(200).end();
+  }
+  
+  // No origin header - still respond
+  res.status(204).end();
+});
+
+// CORS configuration - Allow all origins
+const corsOptions = {
+  origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+    // Allow all origins
+    callback(null, true);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  exposedHeaders: ['Content-Range', 'X-Content-Range'],
+  maxAge: 86400, // 24 hours
+  preflightContinue: false,
+  optionsSuccessStatus: 200,
+};
+
+// Apply CORS middleware
+app.use(cors(corsOptions));
+
+// Additional CORS headers middleware - ensure headers are always set for all requests
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  
+  // Set CORS headers for all requests
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+  } else {
+    // If no origin, allow all (for same-origin requests)
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  
+  next();
+});
+
+// Security middleware - Configure helmet to work with CORS
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    crossOriginEmbedderPolicy: false,
+  })
+);
+
+// Rate limiting - More generous limits for task management app
+// Skip rate limiting for OPTIONS requests
+// Note: With trust proxy set to 1, we trust Render's proxy but validate IPs properly
+const generalLimiter = rateLimit({
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000'), // 1 minute
+  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '200'), // 200 requests per minute (increased)
+  standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
+  legacyHeaders: false,
+  skipSuccessfulRequests: true, // Don't count successful requests
+  skip: (req) => req.method === 'OPTIONS', // Skip OPTIONS requests
+  handler: (req, res) => {
+    const retryAfter = Math.ceil(parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000') / 1000);
+    res.set('Retry-After', String(retryAfter));
+    res.status(429).json({
+      error: 'Server is busy. Please wait a moment and try again.',
+      code: 'RATE_LIMIT_EXCEEDED',
+      retryAfter,
+    });
+  },
+});
+
+// More lenient limiter for auth/user endpoints (user switching)
+const authLimiter = rateLimit({
+  windowMs: 30000, // 30 seconds
+  max: 50, // 50 requests per 30 seconds
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  skip: (req) => req.method === 'OPTIONS', // Skip OPTIONS requests
+  handler: (req, res) => {
+    const retryAfter = 5; // 5 seconds
+    res.set('Retry-After', String(retryAfter));
+    res.status(429).json({
+      error: 'Too many authentication requests. Please wait a moment.',
+      code: 'AUTH_RATE_LIMIT',
+      retryAfter,
+    });
+  },
+});
+
+// Apply general limiter to all routes (OPTIONS already handled above)
+app.use(generalLimiter);
+
+// Body parsing middleware
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Serve static files (for test page) - handle both dev and production paths
+const publicPath = path.join(__dirname, '../public');
+const publicPathAlt = path.join(__dirname, '../../public');
+if (fs.existsSync(publicPath)) {
+  app.use(express.static(publicPath));
+  console.log(`[Server] Serving static files from: ${publicPath}`);
+} else if (fs.existsSync(publicPathAlt)) {
+  app.use(express.static(publicPathAlt));
+  console.log(`[Server] Serving static files from: ${publicPathAlt}`);
+} else {
+  console.warn('[Server] Public directory not found, static files not served');
+}
+
+// Serve uploads directory for attachments
+const uploadsPath = path.join(__dirname, '../uploads');
+const uploadsPathAlt = path.join(__dirname, '../../uploads');
+if (fs.existsSync(uploadsPath)) {
+  app.use('/uploads', express.static(uploadsPath));
+  console.log(`[Server] Serving uploads from: ${uploadsPath}`);
+} else if (fs.existsSync(uploadsPathAlt)) {
+  app.use('/uploads', express.static(uploadsPathAlt));
+  console.log(`[Server] Serving uploads from: ${uploadsPathAlt}`);
+} else {
+  // Create uploads directory if it doesn't exist
+  fs.mkdirSync(uploadsPathAlt, { recursive: true });
+  app.use('/uploads', express.static(uploadsPathAlt));
+  console.log(`[Server] Created and serving uploads from: ${uploadsPathAlt}`);
+}
+
+// API Documentation
+try {
+  const swaggerDocument = YAML.load(path.join(__dirname, '../swagger.yaml'));
+  app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+} catch (error) {
+  console.warn('Swagger documentation not found, skipping...');
+}
+
+// Root endpoint - show API information
+app.get('/', (req, res) => {
+  res.json({
+    message: 'TaskFlow Backend API',
+    version: '1.0.0',
+    status: 'running',
+    timestamp: new Date().toISOString(),
+    endpoints: {
+      health: 'GET /health',
+      routes: 'GET /api/routes',
+      testCors: 'GET /api/test-cors',
+      testSignup: 'POST /api/test-signup',
+      auth: {
+        login: 'POST /api/auth/login',
+        signup: 'POST /api/auth/signup',
+      },
+      api: {
+        users: 'GET /api/users',
+        departments: 'GET /api/departments',
+        tasks: 'GET /api/tasks',
+        dashboard: 'GET /api/dashboard',
+        personalTasks: 'GET /api/personal-tasks',
+      },
+    },
+    documentation: '/api/docs',
+  });
+});
+
+// Health check endpoint
+app.get('/health', (req, res) => {
+  res.json({ status: 'OK', timestamp: new Date().toISOString() });
+});
+
+// CORS test endpoint - simple GET to verify CORS works
+app.get('/api/test-cors', (req, res) => {
+  const origin = req.headers.origin;
+  console.log(`[CORS Test] Request from origin: ${origin}`);
+  res.json({ 
+    message: 'CORS is working!',
+    origin: origin,
+    timestamp: new Date().toISOString(),
+    corsHeaders: {
+      'Access-Control-Allow-Origin': res.getHeader('Access-Control-Allow-Origin'),
+      'Access-Control-Allow-Credentials': res.getHeader('Access-Control-Allow-Credentials'),
+    }
+  });
+});
+
+// Test signup endpoint - no auth required, creates test account
+app.post('/api/test-signup', async (req, res) => {
+  try {
+    const { name, email, password } = req.body;
+    
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'Name, email, and password are required' });
+    }
+
+    // Check if user exists
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) {
+      return res.status(400).json({ error: 'User already exists', email });
+    }
+
+    // Create test user
+    const user = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password, // Plaintext
+        role: 'assignee',
+        active: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+      },
+    });
+
+    res.status(201).json({ 
+      message: 'Test account created successfully',
+      user 
+    });
+  } catch (error: any) {
+    console.error('Test signup error:', error);
+    res.status(500).json({ error: 'Failed to create test account', details: error.message });
+  }
+});
+
+// Seed database endpoint - requires secret key for security
+app.post('/api/seed', async (req, res) => {
+  try {
+    // Require secret key to prevent unauthorized seeding
+    const { secretKey } = req.body;
+    const expectedKey = process.env.SEED_SECRET_KEY || 'seed-me-please-2024';
+    
+    if (secretKey !== expectedKey) {
+      return res.status(401).json({ 
+        error: 'Unauthorized',
+        message: 'Invalid secret key. Set SEED_SECRET_KEY environment variable or use default: "seed-me-please-2024"'
+      });
+    }
+
+    console.log('🌱 Starting database seed via API...');
+    
+    // Dynamically import seed function
+    const seedModule = await import('./scripts/seed');
+    
+    // Return immediately to avoid timeout
+    res.status(202).json({ 
+      message: 'Seed process started',
+      note: 'This may take a few moments. Check server logs for progress.'
+    });
+
+    // Run seed in background (don't await to avoid timeout)
+    seedModule.main()
+      .then(() => {
+        console.log('✅ Seed completed successfully via API');
+      })
+      .catch((error: any) => {
+        console.error('❌ Seed failed:', error);
+      });
+
+  } catch (error: any) {
+    console.error('Seed endpoint error:', error);
+    res.status(500).json({ 
+      error: 'Failed to start seed process',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+});
+
+// Route verification endpoint (for debugging)
+app.get('/api/routes', (req, res) => {
+  res.json({
+    routes: [
+      '/api/auth',
+      '/api/users',
+      '/api/departments',
+      '/api/tasks',
+      '/api/admin/templates',
+      '/api/dashboard',
+      '/api/documents',
+      '/api/settings',
+      '/api/personal-tasks',
+      '/api/test-cors',
+      '/api/test-signup',
+    ],
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// API routes
+// Apply more lenient limiter to auth routes (user switching)
+app.use('/api/auth', authLimiter);
+app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
+app.use('/api/departments', departmentRoutes);
+app.use('/api/roles', roleRoutes);
+app.use('/api/tasks', taskRoutes);
+app.use('/api/admin/templates', approvalTemplateRoutes);
+app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/documents', documentRoutes);
+app.use('/api/settings', settingsRoutes);
+app.use('/api/projects', projectRoutes);
+app.use('/api/projects', projectPermissionRoutes); // Project permissions routes
+app.use('/api/task-folders', taskFolderRoutes);
+app.use('/api/task-folders', folderPermissionRoutes); // Folder permissions routes
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/organizations', organizationRoutes);
+app.use('/api/super-admin', superAdminRoutes);
+app.use('/api/super-admin/subscription-plans', subscriptionPlanRoutes);
+app.use('/api/subscriptions', subscriptionRoutes);
+app.use('/api/chat', chatRoutes);
+// Register personal tasks routes - FORCE REBUILD v2
+console.log('[Server] About to register personal tasks routes...');
+app.use('/api/personal-tasks', (req, res, next) => {
+  console.log(`[Server] Personal tasks route matched: ${req.method} ${req.originalUrl}`);
+  next();
+}, personalTaskRoutes);
+console.log('✅ Personal tasks routes registered at /api/personal-tasks (v2)');
+
+// Error handling middleware - MUST set CORS headers before sending error response
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  // Set CORS headers even on errors
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  
+  console.error('Error:', err.stack || err.message);
+  
+  // Only send response if headers haven't been sent
+  if (!res.headersSent) {
+    res.status(500).json({
+      error: 'Something went wrong!',
+      message: process.env.NODE_ENV === 'development' ? err.message : 'Internal server error',
+    });
+  }
+});
+
+// 404 handler - ignore favicon requests
+app.use('*', (req, res) => {
+  // Set CORS headers for 404 responses
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  
+  // Ignore favicon requests
+  if (req.originalUrl === '/favicon.ico') {
+    return res.status(204).end();
+  }
+  
+  console.log(`[404] Route not found: ${req.method} ${req.originalUrl}`);
+  const availableRoutes = [
+    'GET /',
+    'GET /health',
+    'GET /api/routes',
+    'GET /api/test-cors',
+    'POST /api/test-signup',
+    'POST /api/auth/login',
+    'POST /api/auth/signup',
+    'GET /api/users',
+    'GET /api/departments',
+    'GET /api/tasks',
+    'PATCH /api/tasks/:id',
+    'GET /api/dashboard',
+    'GET /api/personal-tasks',
+  ];
+  console.log(`[404] Available routes: ${availableRoutes.join(', ')}`);
+  res.status(404).json({ 
+    error: 'Route not found',
+    method: req.method,
+    path: req.originalUrl,
+    availableRoutes,
+    message: `The route ${req.method} ${req.originalUrl} was not found on this server.`,
+    hint: 'Try GET / or GET /api/routes to see available endpoints'
+  });
+});
+
+// Set up recurring tasks cron job
+// Runs daily at 2:00 AM UTC (adjust timezone as needed)
+cron.schedule('0 2 * * *', async () => {
+  console.log('[Cron] Starting recurring tasks processing...');
+  try {
+    const createdCount = await processRecurringTasks();
+    console.log(`[Cron] Recurring tasks processed. Created ${createdCount} new instances.`);
+  } catch (error) {
+    console.error('[Cron] Error processing recurring tasks:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
+// Also run on server start (for testing and immediate processing)
+if (process.env.NODE_ENV === 'development') {
+  console.log('[Dev] Running initial recurring tasks check...');
+  processRecurringTasks().then(count => {
+    console.log(`[Dev] Initial check complete. Created ${count} instances.`);
+  }).catch(err => {
+    console.error('[Dev] Error in initial recurring tasks check:', err);
+  });
+}
+
+// Start server
+const startServer = async () => {
+  try {
+    // Log all registered routes
+    console.log('\n📋 Registered API Routes:');
+    console.log('  - /api/auth');
+    console.log('  - /api/users');
+    console.log('  - /api/departments');
+    console.log('  - /api/tasks');
+    console.log('  - /api/admin/templates');
+    console.log('  - /api/dashboard');
+    console.log('  - /api/documents');
+    console.log('  - /api/settings');
+    console.log('  - /api/projects');
+    console.log('  - /api/task-folders');
+    console.log('  - /api/personal-tasks ✅');
+    console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
+    console.log('');
+    
+    httpServer.listen(PORT, () => {
+      console.log(`🚀 Nagrik TaskFlow Server running on port ${PORT}`);
+      console.log(`📚 API Documentation available at http://localhost:${PORT}/api/docs`);
+      console.log(`🔒 Environment: ${process.env.NODE_ENV || 'development'}`);
+      console.log(`🔗 Test personal tasks route: http://localhost:${PORT}/api/personal-tasks/test`);
+      console.log(`🔔 Socket.IO server initialized`);
+    });
+  } catch (error) {
+    console.error('Failed to start server:', error);
+    process.exit(1);
+  }
+};
+
+if (require.main === module) {
+  startServer();
+}
+
+export { app };

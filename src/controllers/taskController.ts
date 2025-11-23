@@ -1,0 +1,1955 @@
+import { Response } from 'express';
+import { AuthRequest } from '../middleware/auth';
+import prisma from '../database';
+import {
+  processTaskCompletion,
+  processApproval,
+  processRejection,
+} from '../services/approvalEngine';
+import {
+  calculateNextRecurrenceDate,
+  parseRecurrenceRule,
+} from '../services/recurringTaskService';
+import {
+  notifyTaskAssigned,
+  notifyTaskForwarded,
+  notifyStatusChange,
+  notifyCommentAdded,
+} from '../services/notificationService';
+import path from 'path';
+import fs from 'fs/promises';
+
+export const createTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const {
+      title,
+      description,
+      assigneeId,
+      assigneeType,
+      departmentId,
+      amount,
+      approvalType,
+      approvalTemplateId,
+      manualApprovers, // Array of { levelOrder: number, approverUserId: string }
+      startDate,
+      dueDate,
+      recurrenceType,
+      recurrenceRule,
+      projectId,      // Optional: Project ID
+      folderId,       // Optional: Folder ID (must belong to projectId if both provided)
+      flagId,         // Optional: Flag ID
+      flag,           // Optional: Flag name (alternative to flagId)
+      priorityFlag,   // Optional: Priority flag name (frontend sends this)
+    } = req.body;
+
+    if (!title || !approvalType) {
+      res.status(400).json({ error: 'Title and approvalType are required' });
+      return;
+    }
+
+    if (!['360', 'specific', 'predefined', 'none'].includes(approvalType)) {
+      res.status(400).json({ error: 'Invalid approvalType. Must be 360, specific, predefined, or none' });
+      return;
+    }
+
+    // Validate folder belongs to project if both provided
+    if (folderId && projectId) {
+      const folder = await prisma.taskFolder.findUnique({
+        where: { id: folderId },
+      });
+      if (folder && folder.projectId !== projectId) {
+        res.status(400).json({ error: 'Folder does not belong to the specified project' });
+        return;
+      }
+    }
+
+    // Resolve flag ID from flag name or priorityFlag
+    let resolvedFlagId: string | null = null;
+    if (flagId) {
+      resolvedFlagId = flagId;
+    } else if (flag || priorityFlag) {
+      const flagName = flag || priorityFlag;
+      if (flagName && flagName !== 'NONE' && flagName !== 'none' && flagName !== '') {
+        const flagRecord = await prisma.flag.findUnique({
+          where: { name: flagName },
+        });
+        if (flagRecord) {
+          resolvedFlagId = flagRecord.id;
+        } else {
+          console.warn(`Flag not found: ${flagName}`);
+        }
+      }
+    }
+
+    // Create task
+    const task = await prisma.task.create({
+      data: {
+        title,
+        description,
+        creatorId: req.user!.userId,
+        assigneeId,
+        assigneeType,
+        departmentId,
+        amount: amount ? parseFloat(amount) : null,
+        approvalType,
+        approvalTemplateId: approvalType === 'predefined' ? approvalTemplateId : null,
+        status: 'open',
+        startDate: startDate ? (() => {
+          // Handle date-only strings (YYYY-MM-DD) by creating at UTC midnight to avoid timezone issues
+          if (typeof startDate === 'string') {
+            if (!startDate.includes('T')) {
+              // Date-only string (YYYY-MM-DD)
+              const [year, month, day] = startDate.split('-').map(Number);
+              if (year && month && day) {
+                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+              }
+            } else {
+              // ISO string with time - extract date part to avoid timezone conversion
+              const datePart = startDate.split('T')[0];
+              const [year, month, day] = datePart.split('-').map(Number);
+              if (year && month && day) {
+                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+              }
+            }
+          }
+          // For Date objects, extract date components in UTC
+          try {
+            const d = new Date(startDate);
+            if (isNaN(d.getTime())) return null;
+            const year = d.getUTCFullYear();
+            const month = d.getUTCMonth();
+            const day = d.getUTCDate();
+            return new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+          } catch {
+            return null;
+          }
+        })() : null,
+        dueDate: dueDate ? (() => {
+          // Handle date-only strings (YYYY-MM-DD) by creating at UTC midnight to avoid timezone issues
+          if (typeof dueDate === 'string') {
+            if (!dueDate.includes('T')) {
+              // Date-only string (YYYY-MM-DD)
+              const [year, month, day] = dueDate.split('-').map(Number);
+              if (year && month && day) {
+                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+              }
+            } else {
+              // ISO string with time - extract date part to avoid timezone conversion
+              const datePart = dueDate.split('T')[0];
+              const [year, month, day] = datePart.split('-').map(Number);
+              if (year && month && day) {
+                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+              }
+            }
+          }
+          // For Date objects, extract date components in UTC
+          try {
+            const d = new Date(dueDate);
+            if (isNaN(d.getTime())) return null;
+            const year = d.getUTCFullYear();
+            const month = d.getUTCMonth();
+            const day = d.getUTCDate();
+            return new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+          } catch {
+            return null;
+          }
+        })() : null,
+        // Handle recurrence fields
+        recurrenceType: recurrenceType && recurrenceType !== 'none' ? recurrenceType : null,
+        recurrenceRule: recurrenceRule ? (typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule)) : null,
+        nextRecurrenceDate: (() => {
+          if (!recurrenceType || recurrenceType === 'none' || !recurrenceRule) {
+            return null;
+          }
+          const rule = parseRecurrenceRule(typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule));
+          if (!rule) return null;
+          
+          const baseDate = startDate ? (() => {
+            if (typeof startDate === 'string') {
+              if (!startDate.includes('T')) {
+                const [year, month, day] = startDate.split('-').map(Number);
+                if (year && month && day) {
+                  return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+                }
+              } else {
+                const datePart = startDate.split('T')[0];
+                const [year, month, day] = datePart.split('-').map(Number);
+                if (year && month && day) {
+                  return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+                }
+              }
+            }
+            try {
+              const d = new Date(startDate);
+              if (isNaN(d.getTime())) return null;
+              const year = d.getUTCFullYear();
+              const month = d.getUTCMonth();
+              const day = d.getUTCDate();
+              return new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+            } catch {
+              return null;
+            }
+          })() : new Date();
+          
+          if (!baseDate) return null;
+          return calculateNextRecurrenceDate(baseDate, recurrenceType, rule);
+        })(),
+        projectId: projectId || null,
+        folderId: folderId || null,
+        flagId: resolvedFlagId,
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        approvalTemplate: true,
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+      },
+    });
+
+    // If specific approval type, create manual approvers
+    if (approvalType === 'specific' && manualApprovers && Array.isArray(manualApprovers)) {
+      for (const approver of manualApprovers) {
+        await prisma.taskApprover.create({
+          data: {
+            taskId: task.id,
+            levelOrder: approver.levelOrder,
+            approverUserId: approver.approverUserId,
+            status: 'pending',
+          },
+        });
+      }
+    }
+
+    // Create notification if task is assigned
+    if (task.assigneeId && task.assignee) {
+      try {
+        const io = req.app.get('io');
+        await notifyTaskAssigned(
+          task.assigneeId,
+          task.id,
+          task.title,
+          req.user!.userId,
+          io
+        );
+      } catch (error) {
+        // Log error but don't fail task creation
+        console.error('Failed to create assignment notification:', error);
+      }
+    }
+
+    res.status(201).json(task);
+  } catch (error: any) {
+    console.error('Create task error:', error);
+    res.status(500).json({ error: 'Failed to create task' });
+  }
+};
+
+export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { status, assigneeId, creatorId, projectId, folderId } = req.query;
+
+    const where: any = {};
+    if (status) where.status = status;
+    if (assigneeId) where.assigneeId = assigneeId;
+    if (creatorId) where.creatorId = creatorId;
+    if (projectId) where.projectId = projectId;
+    if (folderId) where.folderId = folderId;
+
+    // Get all user IDs that exist to filter out orphaned tasks
+    const existingUserIds = await prisma.user.findMany({
+      select: { id: true },
+    });
+    const userIdSet = new Set(existingUserIds.map(u => u.id));
+
+    // Build where clause that ensures creator exists
+    const whereWithValidCreator = {
+      ...where,
+      creatorId: {
+        in: Array.from(userIdSet),
+      },
+    };
+
+    const tasks = await prisma.task.findMany({
+      where: whereWithValidCreator,
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        flag: { select: { id: true, name: true, color: true } }, // Include flag relation
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+        approvers: {
+          select: {
+            id: true,
+            levelOrder: true,
+            status: true,
+            approver: { select: { id: true, name: true, email: true } },
+          },
+        },
+        comments: {
+          select: {
+            id: true,
+            content: true,
+            createdAt: true,
+            user: { select: { id: true, name: true, email: true } },
+          },
+          take: 1,
+          orderBy: { createdAt: 'desc' },
+        },
+        _count: {
+          select: {
+            approvers: true,
+            comments: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // Add pending approvers count and latest comment manually (MongoDB doesn't support where in _count)
+    const tasksWithCounts = await Promise.all(
+      tasks.map(async (task) => {
+        const pendingApproversCount = await prisma.taskApprover.count({
+          where: {
+            taskId: task.id,
+            status: 'pending',
+          },
+        });
+        
+        // Get latest comment
+        const latestComment = await prisma.comment.findFirst({
+          where: { taskId: task.id },
+          orderBy: { createdAt: 'desc' },
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+        });
+        
+        return {
+          ...task,
+          // Include flag name for frontend (frontend expects flag as string name, not object)
+          flag: task.flag?.name || null, // Convert flag object to flag name string
+          // Ensure dates are properly serialized as date-only strings (YYYY-MM-DD)
+          createdAt: task.createdAt ? new Date(task.createdAt).toISOString() : null,
+          updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
+          startDate: task.startDate ? (() => {
+            const d = new Date(task.startDate);
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+          })() : null,
+          dueDate: task.dueDate ? (() => {
+            const d = new Date(task.dueDate);
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+          })() : null,
+          latestComment: latestComment ? {
+            id: latestComment.id,
+            content: latestComment.content,
+            createdAt: latestComment.createdAt ? new Date(latestComment.createdAt).toISOString() : null,
+            user: latestComment.user,
+          } : null,
+          _count: {
+            ...task._count,
+            pendingApprovers: pendingApproversCount,
+          },
+        };
+      })
+    );
+
+    res.json(tasksWithCounts);
+  } catch (error: any) {
+    console.error('Get tasks error:', error);
+    console.error('Error details:', error.message, error.stack);
+    res.status(500).json({ error: 'Failed to fetch tasks', details: error.message });
+  }
+};
+
+export const getTaskById = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+        approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
+        nodes: {
+          include: {
+            fromUser: { select: { id: true, name: true, email: true } },
+            toUser: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { forwardedAt: 'asc' },
+        },
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+        comments: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        attachments: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        checklistItems: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Ensure dates are properly serialized
+    const serializedTask = {
+      ...task,
+      createdAt: task.createdAt ? new Date(task.createdAt).toISOString() : null,
+      updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
+      // Serialize nested dates
+      nodes: task.nodes?.map((node: any) => ({
+        ...node,
+        forwardedAt: node.forwardedAt ? new Date(node.forwardedAt).toISOString() : null,
+      })),
+      approvers: task.approvers?.map((approver: any) => ({
+        ...approver,
+        actionAt: approver.actionAt ? new Date(approver.actionAt).toISOString() : null,
+      })),
+      comments: task.comments?.map((comment: any) => ({
+        ...comment,
+        createdAt: comment.createdAt ? new Date(comment.createdAt).toISOString() : null,
+      })),
+      attachments: task.attachments?.map((attachment: any) => ({
+        ...attachment,
+        createdAt: attachment.createdAt ? new Date(attachment.createdAt).toISOString() : null,
+      })),
+    };
+
+    res.json(serializedTask);
+  } catch (error: any) {
+    console.error('Get task error:', error);
+    res.status(500).json({ error: 'Failed to fetch task' });
+  }
+};
+
+// Get task timeline (activities)
+export const getTaskTimeline = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        nodes: {
+          include: {
+            fromUser: { select: { id: true, name: true, email: true } },
+            toUser: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { forwardedAt: 'asc' },
+        },
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+        comments: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        attachments: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+        activities: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Build timeline from task data
+    const timeline: any[] = [];
+
+    // Task created
+    timeline.push({
+      id: `created-${task.id}`,
+      action: 'created',
+      user: task.creator,
+      timestamp: task.createdAt,
+      type: 'activity',
+      description: `${task.creator.name} created this task`,
+    });
+
+    // Task assigned
+    if (task.assignee) {
+      timeline.push({
+        id: `assigned-${task.id}`,
+        action: 'assigned',
+        user: task.creator,
+        targetUser: task.assignee,
+        timestamp: task.createdAt,
+        type: 'activity',
+        description: `Assigned to ${task.assignee.name}`,
+      });
+    }
+
+    // Status changes
+    if (task.status !== 'open') {
+      timeline.push({
+        id: `status-${task.id}-${task.status}`,
+        action: 'status_changed',
+        user: task.assignee || task.creator,
+        timestamp: task.updatedAt,
+        type: 'activity',
+        description: `Status changed to ${task.status}`,
+        status: task.status,
+      });
+    }
+
+    // Forward nodes
+    task.nodes.forEach((node) => {
+      timeline.push({
+        id: `forward-${node.id}`,
+        action: 'forwarded',
+        user: node.fromUser,
+        targetUser: node.toUser,
+        timestamp: node.forwardedAt,
+        type: 'activity',
+        description: `${node.fromUser.name} forwarded to ${node.toUser.name}`,
+      });
+    });
+
+    // Approval workflow
+    if (task.approvers.length > 0) {
+      timeline.push({
+        id: `approval-workflow-${task.id}`,
+        action: 'approval_workflow_created',
+        user: task.creator,
+        timestamp: task.createdAt,
+        type: 'activity',
+        description: `Approval workflow created with ${task.approvers.length} approver(s)`,
+      });
+
+      // Approval actions
+      task.approvers.forEach((approver) => {
+        if (approver.status === 'approved' && approver.actionAt) {
+          timeline.push({
+            id: `approved-${approver.id}`,
+            action: 'approved',
+            user: approver.approver,
+            timestamp: approver.actionAt,
+            type: 'activity',
+            description: `${approver.approver.name} approved at level ${approver.levelOrder}`,
+            levelOrder: approver.levelOrder,
+          });
+        } else if (approver.status === 'rejected' && approver.actionAt) {
+          timeline.push({
+            id: `rejected-${approver.id}`,
+            action: 'rejected',
+            user: approver.approver,
+            timestamp: approver.actionAt,
+            type: 'activity',
+            description: `${approver.approver.name} rejected at level ${approver.levelOrder}`,
+            levelOrder: approver.levelOrder,
+          });
+        }
+      });
+    }
+
+    // Comments
+    task.comments.forEach((comment) => {
+      timeline.push({
+        id: `comment-${comment.id}`,
+        action: 'commented',
+        user: comment.user,
+        timestamp: comment.createdAt,
+        type: 'comment',
+        content: comment.content,
+        description: `${comment.user.name} commented`,
+      });
+    });
+
+    // Attachments
+    task.attachments.forEach((attachment) => {
+      timeline.push({
+        id: `attachment-${attachment.id}`,
+        action: 'attachment_added',
+        user: attachment.user,
+        timestamp: attachment.createdAt,
+        type: 'activity',
+        description: `${attachment.user.name} added attachment: ${attachment.filename}`,
+        filename: attachment.filename,
+      });
+    });
+
+    // Task Activities (field changes)
+    task.activities.forEach((activity: {
+      id: string;
+      action: string;
+      fieldName: string | null;
+      oldValue: string | null;
+      newValue: string | null;
+      description: string;
+      createdAt: Date;
+      user: { id: string; name: string; email: string };
+    }) => {
+      timeline.push({
+        id: `activity-${activity.id}`,
+        action: activity.action,
+        user: activity.user,
+        timestamp: activity.createdAt,
+        type: 'activity',
+        description: activity.description,
+        fieldName: activity.fieldName,
+        oldValue: activity.oldValue,
+        newValue: activity.newValue,
+      });
+    });
+
+    // Sort by timestamp and ensure dates are properly serialized
+    timeline.sort((a, b) => {
+      const dateA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
+      const dateB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
+      if (isNaN(dateA) || isNaN(dateB)) return 0;
+      return dateB - dateA;
+    });
+
+    // Serialize all dates to ISO strings
+    const serializedTimeline = timeline.map((item) => ({
+      ...item,
+      timestamp: item.timestamp ? new Date(item.timestamp).toISOString() : null,
+    }));
+
+    res.json(serializedTimeline);
+  } catch (error: any) {
+    console.error('Get timeline error:', error);
+    res.status(500).json({ error: 'Failed to fetch timeline' });
+  }
+};
+
+// Get task approvers
+export const getTaskApprovers = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const approvers = await prisma.taskApprover.findMany({
+      where: { taskId: id },
+      include: {
+        approver: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { levelOrder: 'asc' },
+    });
+
+    res.json(approvers);
+  } catch (error: any) {
+    console.error('Get approvers error:', error);
+    res.status(500).json({ error: 'Failed to fetch approvers' });
+  }
+};
+
+// Get task attachments
+export const getTaskAttachments = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const attachments = await prisma.attachment.findMany({
+      where: { taskId: id },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.json(attachments);
+  } catch (error: any) {
+    console.error('Get attachments error:', error);
+    res.status(500).json({ error: 'Failed to fetch attachments' });
+  }
+};
+
+// Upload attachment
+export const uploadAttachment = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, taskId } = req.params;
+    const actualTaskId = taskId || id;
+    const file = (req as any).file;
+
+    if (!file) {
+      res.status(400).json({ error: 'No file uploaded' });
+      return;
+    }
+
+    // Validate file size (2MB limit)
+    const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
+    if (file.size > MAX_FILE_SIZE) {
+      // Clean up uploaded file
+      await fs.unlink(file.path).catch(() => {});
+      res.status(400).json({ error: `File size exceeds 2MB limit. File size: ${(file.size / 1024 / 1024).toFixed(2)}MB` });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id: actualTaskId },
+      include: {
+        creator: { select: { id: true, name: true } },
+      },
+    });
+
+    if (!task) {
+      await fs.unlink(file.path).catch(() => {});
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { id: true, name: true, email: true },
+    });
+
+    const relativePath = path
+      .relative(path.join(__dirname, '../..'), file.path)
+      .replace(/\\/g, '/');
+
+    const attachment = await prisma.attachment.create({
+      data: {
+        taskId: actualTaskId,
+        userId: req.user!.userId,
+        filename: file.originalname,
+        filepath: `/${relativePath}`,
+        fileSize: file.size,
+        mimeType: file.mimetype,
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: actualTaskId,
+        userId: req.user!.userId,
+        action: 'attachment_added',
+        fieldName: null,
+        oldValue: null,
+        newValue: file.originalname,
+        description: `${user?.name || 'Someone'} uploaded ${file.originalname}`,
+      },
+    });
+
+    res.status(201).json(attachment);
+  } catch (error: any) {
+    console.error('Upload attachment error:', error);
+    res.status(500).json({ error: 'Failed to upload attachment', details: error.message });
+  }
+};
+
+// Delete attachment
+export const deleteAttachment = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, taskId, attachmentId } = req.params;
+    const actualTaskId = taskId || id;
+
+    const attachment = await prisma.attachment.findUnique({
+      where: { id: attachmentId },
+    });
+
+    if (!attachment || attachment.taskId !== actualTaskId) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    // Check permissions - only creator, assignee, or admin can delete
+    const task = await prisma.task.findUnique({
+      where: { id: actualTaskId },
+      select: { creatorId: true, assigneeId: true },
+    });
+
+    const isCreator = task?.creatorId === req.user!.userId;
+    const isAssignee = task?.assigneeId === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isAttachmentOwner = attachment.userId === req.user!.userId;
+
+    if (!isCreator && !isAssignee && !isAdmin && !isAttachmentOwner) {
+      res.status(403).json({ error: 'You do not have permission to delete this attachment' });
+      return;
+    }
+
+    await prisma.attachment.delete({
+      where: { id: attachmentId },
+    });
+
+    // Delete file from filesystem
+    if (attachment.filepath) {
+      const absolutePath = path.join(__dirname, '../..', attachment.filepath);
+      await fs.unlink(absolutePath).catch(() => {
+        console.warn(`Failed to delete file: ${absolutePath}`);
+      });
+    }
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: actualTaskId,
+        userId: req.user!.userId,
+        action: 'attachment_removed',
+        fieldName: null,
+        oldValue: attachment.filename,
+        newValue: null,
+        description: `Attachment ${attachment.filename} was removed`,
+      },
+    });
+
+    res.json({ success: true, message: 'Attachment deleted successfully' });
+  } catch (error: any) {
+    console.error('Delete attachment error:', error);
+    res.status(500).json({ error: 'Failed to delete attachment', details: error.message });
+  }
+};
+
+export const forwardTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { toUserId } = req.body;
+
+    if (!toUserId) {
+      res.status(400).json({ error: 'toUserId is required' });
+      return;
+    }
+
+    // Verify target user exists
+    const targetUser = await prisma.user.findUnique({
+      where: { id: toUserId },
+      select: { id: true, name: true, email: true, active: true },
+    });
+
+    if (!targetUser) {
+      res.status(400).json({ error: 'Target user not found' });
+      return;
+    }
+
+    if (!targetUser.active) {
+      res.status(400).json({ error: 'Target user is inactive' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if user is current assignee, creator, or admin
+    const isAssignee = task.assigneeId === req.user!.userId;
+    const isCreator = task.creatorId === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isApprover = await prisma.taskApprover.findFirst({
+      where: {
+        taskId: id,
+        approverUserId: req.user!.userId,
+        status: 'pending',
+      },
+    });
+
+    if (!isAssignee && !isCreator && !isAdmin && !isApprover) {
+      res.status(403).json({ error: 'Only assignee, creator, admin, or current approver can forward task' });
+      return;
+    }
+
+    // Get old assignee name for activity log
+    const oldAssigneeName = task.assignee?.name || 'Unassigned';
+
+    // Create forward node
+    const node = await prisma.taskNode.create({
+      data: {
+        taskId: id,
+        fromUserId: req.user!.userId,
+        toUserId,
+      },
+      include: {
+        fromUser: { select: { id: true, name: true, email: true } },
+        toUser: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Update task assignee
+    const updatedTask = await prisma.task.update({
+      where: { id },
+      data: {
+        assigneeId: toUserId,
+        status: task.status === 'open' ? 'in_progress' : task.status,
+      },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create activity log entry for forwarding
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'forwarded',
+        fieldName: 'assignee',
+        oldValue: oldAssigneeName,
+        newValue: targetUser.name,
+        description: `Task forwarded from ${oldAssigneeName} to ${targetUser.name}`,
+      },
+    });
+
+    // Send notification to new assignee
+    try {
+      const io = req.app.get('io');
+      // Fetch user name from database for notification
+      const fromUser = await prisma.user.findUnique({
+        where: { id: req.user!.userId },
+        select: { name: true, email: true },
+      });
+      await notifyTaskForwarded(
+        toUserId,
+        id,
+        updatedTask.title,
+        fromUser?.name || fromUser?.email || 'Someone',
+        io
+      );
+    } catch (error) {
+      console.error('Failed to send forward notification:', error);
+    }
+
+    res.json(node);
+  } catch (error: any) {
+    console.error('Forward task error:', error);
+    console.error('Error details:', error.message, error.stack);
+    res.status(500).json({ 
+      error: 'Failed to forward task', 
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined 
+    });
+  }
+};
+
+export const completeTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if user is assignee
+    if (task.assigneeId !== req.user!.userId) {
+      res.status(403).json({ error: 'Only assignee can complete task' });
+      return;
+    }
+
+    // Get old status before completion
+    const oldStatus = task.status;
+
+    const io = req.app.get('io');
+    const result = await processTaskCompletion(id, req.user!.userId, io);
+
+    if (!result.success) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const updatedTask = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+      },
+    });
+
+    // Create activity log entry for task completion
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'submitted_for_approval',
+        fieldName: 'status',
+        oldValue: oldStatus,
+        newValue: 'pending_approval',
+        description: `Task submitted for approval with ${result.approvers.length} approver(s)`,
+      },
+    });
+
+    res.json({ task: updatedTask, approvers: result.approvers });
+  } catch (error: any) {
+    console.error('Complete task error:', error);
+    res.status(500).json({ error: 'Failed to complete task' });
+  }
+};
+
+export const approveTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    // Get task before approval to check current status
+    const taskBefore = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+      },
+    });
+
+    if (!taskBefore) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const io = req.app.get('io');
+    const result = await processApproval(id, req.user!.userId, io);
+
+    if (!result.success) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+      },
+    });
+
+    // Find the approver that was just approved
+    const approvedApprover = taskBefore.approvers.find(
+      (a) => a.approverUserId === req.user!.userId && a.status === 'pending'
+    );
+
+    // Create activity log entry
+    if (result.isComplete) {
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: 'completed',
+          fieldName: 'status',
+          oldValue: taskBefore.status,
+          newValue: 'completed',
+          description: `Task approved and completed by ${req.user!.email}`,
+        },
+      });
+    } else {
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: 'approved',
+          fieldName: 'approval',
+          oldValue: 'pending',
+          newValue: 'approved',
+          description: `Approved at level ${approvedApprover?.levelOrder || 'unknown'}`,
+        },
+      });
+    }
+
+    res.json({
+      task,
+      isComplete: result.isComplete,
+      message: result.isComplete ? 'Task approved and completed' : 'Approval recorded',
+    });
+  } catch (error: any) {
+    console.error('Approve task error:', error);
+    res.status(500).json({ error: 'Failed to approve task' });
+  }
+};
+
+export const rejectTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { forwardToUserId, reason } = req.body;
+
+    // Get task before rejection
+    const taskBefore = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!taskBefore) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const io = req.app.get('io');
+    const result = await processRejection(id, req.user!.userId, forwardToUserId, reason, io);
+
+    if (!result.success) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        nodes: {
+          include: {
+            fromUser: { select: { id: true, name: true, email: true } },
+            toUser: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { forwardedAt: 'desc' },
+        },
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create activity log entry for rejection
+    const targetUserName = task?.assignee?.name || 'Unknown';
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'rejected',
+        fieldName: 'status',
+        oldValue: taskBefore.status,
+        newValue: 'open',
+        description: `Task rejected and forwarded back to ${targetUserName}${reason ? `: ${reason}` : ''}`,
+      },
+    });
+
+    res.json({
+      task,
+      message: 'Task rejected and forwarded back',
+    });
+  } catch (error: any) {
+    console.error('Reject task error:', error);
+    res.status(500).json({ error: 'Failed to reject task' });
+  }
+};
+
+export const getResubmissionTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+    
+    // Get tasks that require resubmission and are assigned to current user
+    const tasks = await prisma.task.findMany({
+      where: {
+        requiresResubmission: true,
+        assigneeId: userId,
+        status: {
+          in: ['open', 'in_progress'],
+        },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+        nodes: {
+          include: {
+            fromUser: { select: { id: true, name: true, email: true } },
+            toUser: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { forwardedAt: 'desc' },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    res.json(tasks);
+  } catch (error: any) {
+    console.error('Get resubmission tasks error:', error);
+    res.status(500).json({ error: 'Failed to fetch resubmission tasks' });
+  }
+};
+
+// Get waiting-on tasks - tasks that current user forwarded and are waiting for response
+export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Find all task nodes where current user forwarded tasks to others
+    // This includes tasks even if they were forwarded again by admin or others
+    // The key is: if user X forwarded to Y, X should see it in waiting-on regardless of current assignee
+    const forwardedNodes = await prisma.taskNode.findMany({
+      where: {
+        fromUserId: userId,
+      },
+      include: {
+        task: {
+          include: {
+            creator: { select: { id: true, name: true, email: true } },
+            assignee: { select: { id: true, name: true, email: true } },
+            department: { select: { id: true, name: true } },
+          },
+        },
+        toUser: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { forwardedAt: 'desc' },
+    });
+
+    // Filter to only include tasks that are still active (not completed)
+    // IMPORTANT: Don't filter by current assignee - user should see tasks they forwarded
+    // even if admin forwarded it to someone else, because ultimately X needs to review
+    const waitingOnItems = forwardedNodes
+      .filter((node) => {
+        const status = node.task.status;
+        return status !== 'completed' && status !== 'rejected';
+      })
+      .map((node) => ({
+        id: node.id,
+        task: {
+          id: node.task.id,
+          title: node.task.title,
+          status: node.task.status,
+          creator: node.task.creator,
+          assignee: node.task.assignee,
+          department: node.task.department,
+          createdAt: node.task.createdAt,
+        },
+        forwardedAt: node.forwardedAt,
+        toUser: node.toUser,
+      }));
+
+    res.json(waitingOnItems);
+  } catch (error: any) {
+    console.error('Get waiting-on tasks error:', error);
+    res.status(500).json({ error: 'Failed to fetch waiting-on tasks' });
+  }
+};
+
+export const resubmitTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.userId;
+
+    // Verify task requires resubmission and is assigned to current user
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        approvers: {
+          where: { status: 'rejected' },
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { actionAt: 'desc' },
+        },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    if (!task.requiresResubmission) {
+      res.status(400).json({ error: 'Task does not require resubmission' });
+      return;
+    }
+
+    if (task.assigneeId !== userId) {
+      res.status(403).json({ error: 'Only the assignee can resubmit this task' });
+      return;
+    }
+
+    // Find who rejected the task (most recent rejection)
+    const rejectedBy = task.approvers.find(a => a.status === 'rejected' && a.actionAt);
+    const rejectedByUserId = rejectedBy?.approverUserId;
+
+    if (!rejectedByUserId) {
+      res.status(400).json({ error: 'Cannot determine who rejected this task' });
+      return;
+    }
+
+    // Clear resubmission flag
+    await prisma.task.update({
+      where: { id },
+      data: {
+        requiresResubmission: false,
+        rejectionReason: null,
+        status: 'in_progress', // Set to in_progress so user can complete it
+      },
+    });
+
+    // Create a single approver entry for the person who rejected
+    // This ensures resubmission goes back to the same person
+    await prisma.taskApprover.create({
+      data: {
+        taskId: id,
+        levelOrder: 1,
+        approverUserId: rejectedByUserId,
+        status: 'pending',
+      },
+    });
+
+    // Create activity log entry
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: userId,
+        action: 'resubmitted',
+        fieldName: 'status',
+        oldValue: 'open',
+        newValue: 'in_progress',
+        description: `Task resubmitted for approval by ${rejectedBy?.approver.name || 'previous approver'}`,
+      },
+    });
+
+    const updatedTask = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+      },
+    });
+
+    res.json({
+      task: updatedTask,
+      message: 'Task resubmitted successfully. Complete the task to send it back for approval.',
+    });
+  } catch (error: any) {
+    console.error('Resubmit task error:', error);
+    res.status(500).json({ error: 'Failed to resubmit task', details: error.message });
+  }
+};
+
+// General task update endpoint
+export const updateTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const {
+      title,
+      description,
+      assigneeId,
+      departmentId,
+      amount,
+      startDate,
+      dueDate,
+      flagId,
+      flag, // Accept flag name as alternative to flagId
+    } = req.body;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check permissions: only assignee or admin can update
+    const isAssignee = task.assigneeId === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isCreator = task.creatorId === req.user!.userId;
+
+    if (!isAssignee && !isAdmin && !isCreator) {
+      res.status(403).json({ error: 'Only assignee, creator, or admin can update task' });
+      return;
+    }
+
+    // Get old task data to detect changes
+    const oldTask = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!oldTask) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Build update data and track changes
+    const updateData: any = {};
+    const activities: Array<{
+      action: string;
+      fieldName: string;
+      oldValue: string | null;
+      newValue: string | null;
+      description: string;
+    }> = [];
+
+    // Helper to format date for display
+    const formatDateForDisplay = (date: Date | string | null): string => {
+      if (!date) return '—';
+      try {
+        const d = new Date(date);
+        return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      } catch {
+        return '—';
+      }
+    };
+
+    // Track title changes
+    if (title !== undefined && title !== oldTask.title) {
+      updateData.title = title;
+      activities.push({
+        action: 'title_changed',
+        fieldName: 'title',
+        oldValue: oldTask.title,
+        newValue: title,
+        description: `Title changed from "${oldTask.title}" to "${title}"`,
+      });
+    }
+
+    // Track assignee changes
+    if (assigneeId !== undefined) {
+      // Normalize assigneeId: convert empty string to null
+      const normalizedAssigneeId = assigneeId && assigneeId.trim() !== '' ? assigneeId : null;
+      const normalizedOldAssigneeId = oldTask.assigneeId || null;
+      
+      // Only track if actually changed
+      if (normalizedAssigneeId !== normalizedOldAssigneeId) {
+        updateData.assigneeId = normalizedAssigneeId;
+        
+        // Get old assignee name
+        let oldAssigneeName = 'Unassigned';
+        if (oldTask.assigneeId && oldTask.assignee) {
+          oldAssigneeName = oldTask.assignee.name;
+        } else if (oldTask.assigneeId) {
+          // Fetch if not included
+          const oldAssignee = await prisma.user.findUnique({
+            where: { id: oldTask.assigneeId },
+            select: { name: true },
+          });
+          oldAssigneeName = oldAssignee?.name || 'Unknown User';
+        }
+        
+        // Get new assignee name
+        let newAssigneeName = 'Unassigned';
+        if (normalizedAssigneeId) {
+          const newAssignee = await prisma.user.findUnique({
+            where: { id: normalizedAssigneeId },
+            select: { name: true },
+          });
+          if (!newAssignee) {
+            console.error(`User not found for assigneeId: ${normalizedAssigneeId}`);
+            newAssigneeName = 'Unknown User';
+          } else {
+            newAssigneeName = newAssignee.name;
+          }
+        }
+        
+        activities.push({
+          action: 'assignee_changed',
+          fieldName: 'assignee',
+          oldValue: oldAssigneeName,
+          newValue: newAssigneeName,
+          description: `Assignee changed from ${oldAssigneeName} to ${newAssigneeName}`,
+        });
+
+        // Create notification if task is assigned to a new user
+        if (normalizedAssigneeId && normalizedAssigneeId !== normalizedOldAssigneeId) {
+          try {
+            await notifyTaskAssigned(
+              normalizedAssigneeId,
+              id,
+              oldTask.title,
+              req.user!.userId
+            );
+          } catch (error) {
+            // Log error but don't fail task update
+            console.error('Failed to create assignment notification:', error);
+          }
+        }
+      }
+    }
+
+    // Track due date changes
+    if (dueDate !== undefined) {
+      const oldDueDate = oldTask.dueDate;
+      // Handle date string (YYYY-MM-DD) or ISO string or Date object
+      let newDueDate: Date | null = null;
+      if (dueDate) {
+        if (typeof dueDate === 'string') {
+          // Check if it's an ISO string with time or date-only string
+          if (dueDate.includes('T')) {
+            // ISO string - extract date part only to avoid timezone conversion
+            const datePart = dueDate.split('T')[0];
+            const [year, month, day] = datePart.split('-').map(Number);
+            if (year && month && day) {
+              newDueDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+            }
+          } else {
+            // Date-only string (YYYY-MM-DD), parse it and create at UTC midnight to avoid timezone issues
+            const [year, month, day] = dueDate.split('-').map(Number);
+            if (year && month && day) {
+              newDueDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+            }
+          }
+        } else {
+          // For Date objects, extract date components in UTC
+          try {
+            const d = new Date(dueDate);
+            if (!isNaN(d.getTime())) {
+              const year = d.getUTCFullYear();
+              const month = d.getUTCMonth();
+              const day = d.getUTCDate();
+              newDueDate = new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+            }
+          } catch {
+            newDueDate = null;
+          }
+        }
+        if (newDueDate && isNaN(newDueDate.getTime())) {
+          newDueDate = null;
+        }
+      }
+      const oldDateStr = formatDateForDisplay(oldDueDate);
+      const newDateStr = formatDateForDisplay(newDueDate);
+      
+      if (oldDateStr !== newDateStr) {
+        updateData.dueDate = newDueDate;
+        activities.push({
+          action: 'due_date_changed',
+          fieldName: 'dueDate',
+          oldValue: oldDateStr,
+          newValue: newDateStr,
+          description: `Due date changed from ${oldDateStr} to ${newDateStr}`,
+        });
+      }
+    }
+
+    // Track start date changes
+    if (startDate !== undefined) {
+      const oldStartDate = oldTask.startDate;
+      // Handle date string (YYYY-MM-DD) or ISO string or Date object
+      let newStartDate: Date | null = null;
+      if (startDate) {
+        if (typeof startDate === 'string') {
+          // Check if it's an ISO string with time or date-only string
+          if (startDate.includes('T')) {
+            // ISO string - extract date part only to avoid timezone conversion
+            const datePart = startDate.split('T')[0];
+            const [year, month, day] = datePart.split('-').map(Number);
+            if (year && month && day) {
+              newStartDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+            }
+          } else {
+            // Date-only string (YYYY-MM-DD), parse it and create at UTC midnight to avoid timezone issues
+            const [year, month, day] = startDate.split('-').map(Number);
+            if (year && month && day) {
+              newStartDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+            }
+          }
+        } else {
+          // For Date objects, extract date components in UTC
+          try {
+            const d = new Date(startDate);
+            if (!isNaN(d.getTime())) {
+              const year = d.getUTCFullYear();
+              const month = d.getUTCMonth();
+              const day = d.getUTCDate();
+              newStartDate = new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+            }
+          } catch {
+            newStartDate = null;
+          }
+        }
+        if (newStartDate && isNaN(newStartDate.getTime())) {
+          newStartDate = null;
+        }
+      }
+      const oldDateStr = formatDateForDisplay(oldStartDate);
+      const newDateStr = formatDateForDisplay(newStartDate);
+      
+      if (oldDateStr !== newDateStr) {
+        updateData.startDate = newStartDate;
+        activities.push({
+          action: 'start_date_changed',
+          fieldName: 'startDate',
+          oldValue: oldDateStr,
+          newValue: newDateStr,
+          description: `Start date changed from ${oldDateStr} to ${newDateStr}`,
+        });
+      }
+    }
+
+    // Track other field changes
+    if (description !== undefined && description !== oldTask.description) {
+      updateData.description = description;
+      activities.push({
+        action: 'description_changed',
+        fieldName: 'description',
+        oldValue: oldTask.description || '',
+        newValue: description || '',
+        description: 'Description updated',
+      });
+    }
+
+    if (amount !== undefined) {
+      const oldAmount = oldTask.amount;
+      const newAmount = amount ? parseFloat(amount) : null;
+      if (oldAmount !== newAmount) {
+        updateData.amount = newAmount;
+        activities.push({
+          action: 'amount_changed',
+          fieldName: 'amount',
+          oldValue: oldAmount ? `$${oldAmount.toLocaleString()}` : '—',
+          newValue: newAmount ? `$${newAmount.toLocaleString()}` : '—',
+          description: `Amount changed from ${oldAmount ? `$${oldAmount.toLocaleString()}` : '—'} to ${newAmount ? `$${newAmount.toLocaleString()}` : '—'}`,
+        });
+      }
+    }
+
+    if (departmentId !== undefined && departmentId !== oldTask.departmentId) {
+      updateData.departmentId = departmentId || null;
+      const oldDept = oldTask.departmentId ? await prisma.department.findUnique({
+        where: { id: oldTask.departmentId },
+        select: { name: true },
+      }) : null;
+      const newDept = departmentId ? await prisma.department.findUnique({
+        where: { id: departmentId },
+        select: { name: true },
+      }) : null;
+      
+      activities.push({
+        action: 'department_changed',
+        fieldName: 'department',
+        oldValue: oldDept?.name || '—',
+        newValue: newDept?.name || '—',
+        description: `Department changed from ${oldDept?.name || '—'} to ${newDept?.name || '—'}`,
+      });
+    }
+
+    // Track flag changes - handle both flagId and flag name
+    if (flagId !== undefined || flag !== undefined) {
+      let resolvedFlagId: string | null = null;
+      
+      // Handle explicit null/empty to clear flag
+      if (flag === null || flag === '' || flag === 'NONE') {
+        resolvedFlagId = null;
+      }
+      // If flag name is provided, find the flag by name
+      else if (flag !== undefined && flag !== null && flag !== 'NONE') {
+        const flagRecord = await prisma.flag.findUnique({
+          where: { name: flag },
+        });
+        if (flagRecord) {
+          resolvedFlagId = flagRecord.id;
+        } else {
+          console.warn(`Flag not found: ${flag}`);
+          // Don't update if flag name not found - keep existing flag
+          resolvedFlagId = oldTask.flagId;
+        }
+      } 
+      // If flagId is provided directly
+      else if (flagId !== undefined) {
+        resolvedFlagId = flagId || null;
+      }
+      
+      const oldFlagId = oldTask.flagId;
+      if (resolvedFlagId !== oldFlagId) {
+        updateData.flagId = resolvedFlagId;
+        
+        // Get flag names for activity log
+        const oldFlag = oldFlagId ? await prisma.flag.findUnique({
+          where: { id: oldFlagId },
+          select: { name: true },
+        }) : null;
+        const newFlag = resolvedFlagId ? await prisma.flag.findUnique({
+          where: { id: resolvedFlagId },
+          select: { name: true },
+        }) : null;
+        
+        activities.push({
+          action: 'flag_changed',
+          fieldName: 'flag',
+          oldValue: oldFlag?.name || 'None',
+          newValue: newFlag?.name || 'None',
+          description: `Flag changed from ${oldFlag?.name || 'None'} to ${newFlag?.name || 'None'}`,
+        });
+      }
+    }
+
+    // Update task
+    const updatedTask = await prisma.task.update({
+      where: { id },
+      data: updateData,
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+      },
+    });
+
+    // Create activity log entries for all changes
+    for (const activity of activities) {
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: activity.action,
+          fieldName: activity.fieldName,
+          oldValue: activity.oldValue,
+          newValue: activity.newValue,
+          description: activity.description,
+        },
+      });
+    }
+
+    res.json(updatedTask);
+  } catch (error: any) {
+    console.error('Update task error:', error);
+    res.status(500).json({ error: 'Failed to update task', details: error.message });
+  }
+};
+
+export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body;
+
+    if (!status) {
+      res.status(400).json({ error: 'Status is required' });
+      return;
+    }
+
+    // Validate status
+    const allowedStatuses = ['open', 'in_progress', 'rejected'];
+    if (!allowedStatuses.includes(status)) {
+      res.status(400).json({ error: 'Invalid status. Allowed: open, in_progress, rejected' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if user is assignee
+    if (task.assigneeId !== req.user!.userId) {
+      res.status(403).json({ error: 'Only assignee can update task status' });
+      return;
+    }
+
+    // Don't allow status change if task is already completed or in approval
+    if (['pending_approval', 'completed'].includes(task.status)) {
+      res.status(400).json({ error: 'Cannot change status of task in approval or completed' });
+      return;
+    }
+
+    // Only log if status actually changed
+    if (task.status !== status) {
+      const updatedTask = await prisma.task.update({
+        where: { id },
+        data: { status },
+        include: {
+          creator: { select: { id: true, name: true, email: true } },
+          assignee: { select: { id: true, name: true, email: true } },
+          department: true,
+        },
+      });
+
+      // Create activity log entry for status change
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: 'status_changed',
+          fieldName: 'status',
+          oldValue: task.status,
+          newValue: status,
+          description: `Status changed from ${task.status} to ${status}`,
+        },
+      });
+
+      res.json(updatedTask);
+    } else {
+      // Status unchanged, return current task
+      const currentTask = await prisma.task.findUnique({
+        where: { id },
+        include: {
+          creator: { select: { id: true, name: true, email: true } },
+          assignee: { select: { id: true, name: true, email: true } },
+          department: true,
+        },
+      });
+      res.json(currentTask);
+    }
+  } catch (error: any) {
+    console.error('Update task status error:', error);
+    res.status(500).json({ error: 'Failed to update task status' });
+  }
+};
+
+export const getApprovalBucket = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { all } = req.query;
+    const userId = req.user!.userId;
+
+    // If 'all' query param is true, return all approvers (pending, approved, rejected)
+    // Otherwise, return only pending (default behavior for backward compatibility)
+    const whereClause: any = {
+      approverUserId: userId,
+    };
+
+    if (all !== 'true') {
+      whereClause.status = 'pending';
+    }
+
+    const approvals = await prisma.taskApprover.findMany({
+      where: whereClause,
+      include: {
+        task: {
+          include: {
+            creator: { select: { id: true, name: true, email: true } },
+            assignee: { select: { id: true, name: true, email: true } },
+            department: true,
+            _count: {
+              select: {
+                approvers: true,
+                comments: true,
+              },
+            },
+          },
+        },
+        approver: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { task: { createdAt: 'desc' } },
+    });
+
+    res.json(approvals);
+  } catch (error: any) {
+    console.error('Get approval bucket error:', error);
+    res.status(500).json({ error: 'Failed to fetch approval bucket' });
+  }
+};
+
+export const addComment = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { content } = req.body;
+
+    if (!content) {
+      res.status(400).json({ error: 'Content is required' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true } },
+        assignee: { select: { id: true } },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const comment = await prisma.comment.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        content,
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Send notifications to task creator and assignee (if not the commenter)
+    try {
+      const io = req.app.get('io');
+      const userIdsToNotify: string[] = [];
+      if (task.creatorId && task.creatorId !== req.user!.userId) {
+        userIdsToNotify.push(task.creatorId);
+      }
+      if (task.assigneeId && task.assigneeId !== req.user!.userId && !userIdsToNotify.includes(task.assigneeId)) {
+        userIdsToNotify.push(task.assigneeId);
+      }
+
+      if (userIdsToNotify.length > 0) {
+        await Promise.all(
+          userIdsToNotify.map((userId) =>
+            notifyCommentAdded(
+              userId,
+              id,
+              task.title,
+              comment.user.name || comment.user.email,
+              io
+            )
+          )
+        );
+      }
+    } catch (error) {
+      console.error('Failed to send comment notifications:', error);
+    }
+
+    res.status(201).json(comment);
+  } catch (error: any) {
+    console.error('Add comment error:', error);
+    res.status(500).json({ error: 'Failed to add comment' });
+  }
+};
