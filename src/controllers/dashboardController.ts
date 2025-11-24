@@ -3,6 +3,7 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay } from 'date-fns';
+import { Task, TaskApprover, Comment, Department } from '@prisma/client';
 
 export const getDashboardStats = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -235,7 +236,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     console.log('[Admin Dashboard] Step 5: Total tasks counted', { totalTasks });
     
     // Unassigned tasks (tasks with no assignee)
-    let unassignedTasks = [];
+    let unassignedTasks: Task[] = [];
     try {
       unassignedTasks = await prisma.task.findMany({
         where: mergeTaskWhere({
@@ -258,7 +259,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     
     // Overdue tasks (past due date or > 7 days old and still open) - only assigned tasks
     const sevenDaysAgo = subDays(now, 7);
-    let overdueTasks = [];
+    let overdueTasks: Task[] = [];
     try {
       overdueTasks = await prisma.task.findMany({
         where: mergeTaskWhere({
@@ -308,7 +309,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
       approvalWhere.approverUserId = userId;
     }
     
-    let pendingApprovals = [];
+    let pendingApprovals: TaskApprover[] = [];
     try {
       pendingApprovals = await prisma.taskApprover.findMany({
         where: approvalWhere,
@@ -381,7 +382,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     ]);
 
     // Recent tasks
-    let recentTasks = [];
+    let recentTasks: Task[] = [];
     try {
       recentTasks = await prisma.task.findMany({
         where: taskWhere,
@@ -403,7 +404,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     }
 
     // Recent approvals (approved/rejected actions)
-    let recentApprovals = [];
+    let recentApprovals: TaskApprover[] = [];
     try {
       const recentApprovalWhere: any = {
         status: { in: ['approved', 'rejected'] },
@@ -440,7 +441,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     }
 
     // Recent comments
-    let recentComments = [];
+    let recentComments: Comment[] = [];
     try {
       const commentWhere: any = {};
       
@@ -601,7 +602,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     const tasksCompletedToday = completedToday;
 
     // Department performance
-    let departmentStats = [];
+    let departmentStats: Department[] = [];
     try {
       departmentStats = await prisma.department.findMany({
         where: {

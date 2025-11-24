@@ -48,6 +48,7 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
             id: true,
             name: true,
             color: true,
+            organizationId: true,
           },
         },
         department: {
@@ -107,6 +108,7 @@ export const getDocumentsByFolder = async (req: AuthRequest, res: Response): Pro
             id: true,
             name: true,
             color: true,
+            organizationId: true,
           },
         },
         department: {
@@ -160,6 +162,7 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
             id: true,
             name: true,
             color: true,
+            organizationId: true,
           },
         },
         folder: {
