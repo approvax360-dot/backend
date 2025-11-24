@@ -38,7 +38,7 @@ import { processRecurringTasks } from './services/recurringTaskService';
 dotenv.config();
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 3000;
 
 // Create HTTP server for Socket.IO
 const httpServer = createServer(app);
