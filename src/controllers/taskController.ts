@@ -54,6 +54,28 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // Get organization settings to check if back-dated entries are allowed
+    let allowBackDatedEntries = false;
+    if (req.user?.organizationId) {
+      try {
+        const organization = await prisma.organization.findUnique({
+          where: { id: req.user.organizationId },
+          select: { settings: true },
+        });
+        if (organization?.settings) {
+          try {
+            const settings = JSON.parse(organization.settings);
+            allowBackDatedEntries = settings.allowBackDatedEntries === true;
+          } catch {
+            // Invalid JSON, use default
+          }
+        }
+      } catch (error) {
+        // If error fetching org, continue with default (false)
+        console.error('Error fetching organization settings:', error);
+      }
+    }
+
     // Validate date ranges - start date cannot be greater than due date
     if (startDate && dueDate) {
       try {
@@ -72,6 +94,34 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       } catch (error) {
         res.status(400).json({ error: 'Invalid date values' });
         return;
+      }
+    }
+
+    // Validate back-dated entries if not allowed
+    if (!allowBackDatedEntries) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0); // Set to start of today for comparison
+      
+      if (startDate) {
+        const start = new Date(startDate);
+        start.setHours(0, 0, 0, 0);
+        if (start < today) {
+          res.status(400).json({ 
+            error: 'Back-dated start dates are not allowed. Please contact an administrator to enable this feature.' 
+          });
+          return;
+        }
+      }
+      
+      if (dueDate) {
+        const due = new Date(dueDate);
+        due.setHours(0, 0, 0, 0);
+        if (due < today) {
+          res.status(400).json({ 
+            error: 'Back-dated due dates are not allowed. Please contact an administrator to enable this feature.' 
+          });
+          return;
+        }
       }
     }
 
@@ -1842,18 +1892,42 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
     });
 
     // Create activity log entries for all changes
+    // Prevent duplicates by checking for recent identical activities
+    const recentTimeWindow = new Date(Date.now() - 5000); // 5 seconds ago
+    
     for (const activity of activities) {
-      await prisma.taskActivity.create({
-        data: {
+      // Check if a similar activity was created recently (within last 5 seconds)
+      const existingActivity = await prisma.taskActivity.findFirst({
+        where: {
           taskId: id,
           userId: req.user!.userId,
           action: activity.action,
           fieldName: activity.fieldName,
           oldValue: activity.oldValue,
           newValue: activity.newValue,
-          description: activity.description,
+          createdAt: {
+            gte: recentTimeWindow,
+          },
+        },
+        orderBy: {
+          createdAt: 'desc',
         },
       });
+
+      // Only create if no duplicate exists
+      if (!existingActivity) {
+        await prisma.taskActivity.create({
+          data: {
+            taskId: id,
+            userId: req.user!.userId,
+            action: activity.action,
+            fieldName: activity.fieldName,
+            oldValue: activity.oldValue,
+            newValue: activity.newValue,
+            description: activity.description,
+          },
+        });
+      }
     }
 
     res.json(updatedTask);
@@ -1914,17 +1988,39 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
       });
 
       // Create activity log entry for status change
-      await prisma.taskActivity.create({
-        data: {
+      // Prevent duplicates by checking for recent identical activities
+      const recentTimeWindow = new Date(Date.now() - 5000); // 5 seconds ago
+      const existingActivity = await prisma.taskActivity.findFirst({
+        where: {
           taskId: id,
           userId: req.user!.userId,
           action: 'status_changed',
           fieldName: 'status',
           oldValue: task.status,
           newValue: status,
-          description: `Status changed from ${task.status} to ${status}`,
+          createdAt: {
+            gte: recentTimeWindow,
+          },
+        },
+        orderBy: {
+          createdAt: 'desc',
         },
       });
+
+      // Only create if no duplicate exists
+      if (!existingActivity) {
+        await prisma.taskActivity.create({
+          data: {
+            taskId: id,
+            userId: req.user!.userId,
+            action: 'status_changed',
+            fieldName: 'status',
+            oldValue: task.status,
+            newValue: status,
+            description: `Status changed from ${task.status} to ${status}`,
+          },
+        });
+      }
 
       res.json(updatedTask);
     } else {
