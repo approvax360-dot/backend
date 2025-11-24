@@ -108,9 +108,19 @@ app.set('trust proxy', 1);
 app.options('*', (req, res) => {
   const origin = req.headers.origin;
   console.log(`[CORS] 🔄 Preflight OPTIONS request from: ${origin}`);
+  console.log(`[CORS] Request method: ${req.method}, URL: ${req.url}`);
   
   // Allow all origins (for development and production)
-  if (origin) {
+  // Explicitly allow the production domains
+  const allowedOrigins = [
+    'https://www.approvax360.cloud',
+    'https://approvax360.cloud',
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://localhost:5174',
+  ];
+  
+  if (origin && (allowedOrigins.includes(origin) || process.env.NODE_ENV === 'development')) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
@@ -118,9 +128,21 @@ app.options('*', (req, res) => {
     res.setHeader('Access-Control-Max-Age', '86400');
     console.log(`[CORS] ✅ Preflight allowed for: ${origin}`);
     return res.status(200).end();
+  } else if (origin) {
+    // Allow any origin in production (for flexibility)
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    console.log(`[CORS] ✅ Preflight allowed for: ${origin} (wildcard)`);
+    return res.status(200).end();
   }
   
-  // No origin header - still respond
+  // No origin header - still respond with CORS headers
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
   res.status(204).end();
 });
 
@@ -128,6 +150,10 @@ app.options('*', (req, res) => {
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
     // Allow all origins
+    // Explicitly log production origins for debugging
+    if (origin && (origin.includes('approvax360.cloud') || origin.includes('localhost'))) {
+      console.log(`[CORS] ✅ Allowing origin: ${origin}`);
+    }
     callback(null, true);
   },
   credentials: true,

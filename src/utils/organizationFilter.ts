@@ -1,0 +1,103 @@
+import { AuthRequest } from '../middleware/auth';
+import prisma from '../database';
+
+/**
+ * Get the user's organization ID from the request
+ * Super admins return null (to allow cross-org access if needed)
+ */
+export const getUserOrganizationId = (req: AuthRequest): string | null => {
+  // Super admins can access all organizations (return null to skip filtering)
+  if (req.user?.isSuperAdmin) {
+    return null; // Super admins see all data
+  }
+  return req.user?.organizationId || null;
+};
+
+/**
+ * Build organization filter for Prisma queries
+ * Returns empty object if user is super admin (no filter) or organizationId is null
+ */
+export const buildOrganizationFilter = (req: AuthRequest): { organizationId?: string } => {
+  const orgId = getUserOrganizationId(req);
+  if (!orgId) {
+    return {}; // No filter for super admins or users without org
+  }
+  return { organizationId: orgId };
+};
+
+/**
+ * Get all user IDs in the same organization
+ * Useful for filtering tasks, notifications, etc. by related users
+ */
+export const getOrganizationUserIds = async (req: AuthRequest): Promise<string[]> => {
+  const orgId = getUserOrganizationId(req);
+  if (!orgId) {
+    // Super admin or no org - return empty array (will need special handling)
+    return [];
+  }
+  
+  const users = await prisma.user.findMany({
+    where: { organizationId: orgId },
+    select: { id: true },
+  });
+  
+  return users.map(u => u.id);
+};
+
+/**
+ * Build task filter that includes tasks from users in the same organization
+ * Since Task model doesn't have direct organizationId, we filter via related entities
+ */
+export const buildTaskOrganizationFilter = async (req: AuthRequest): Promise<any> => {
+  const orgId = getUserOrganizationId(req);
+  
+  if (!orgId) {
+    // Super admin - no filter
+    return {};
+  }
+  
+  // Filter tasks by:
+  // 1. Tasks created by users in the same organization
+  // 2. Tasks assigned to users in the same organization
+  // 3. Tasks with departments in the same organization
+  // 4. Tasks in projects in the same organization
+  return {
+    OR: [
+      { creator: { organizationId: orgId } },
+      { assignee: { organizationId: orgId } },
+      { department: { organizationId: orgId } },
+      { project: { organizationId: orgId } },
+    ],
+  };
+};
+
+/**
+ * Verify that a resource belongs to the user's organization
+ * Returns true if user is super admin or resource belongs to user's org
+ */
+export const verifyOrganizationAccess = async (
+  req: AuthRequest,
+  resourceOrganizationId: string | null | undefined
+): Promise<boolean> => {
+  // Super admins have access to everything
+  if (req.user?.isSuperAdmin) {
+    return true;
+  }
+  
+  const userOrgId = getUserOrganizationId(req);
+  
+  // If user has no organization, deny access
+  if (!userOrgId) {
+    return false;
+  }
+  
+  // If resource has no organization, deny access (shouldn't happen in production)
+  if (!resourceOrganizationId) {
+    return false;
+  }
+  
+  // Check if resource belongs to user's organization
+  return resourceOrganizationId === userOrgId;
+};
+
+

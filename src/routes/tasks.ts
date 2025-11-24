@@ -24,6 +24,9 @@ import {
   uploadAttachment,
   deleteAttachment,
   getWaitingOnTasks,
+  exportTasks,
+  importTasks,
+  downloadTaskTemplate,
 } from '../controllers/taskController';
 
 const router = Router();
@@ -61,9 +64,31 @@ const upload = multer({
   },
 });
 
+// Configure multer for Excel import (increase limit to 10MB)
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10MB
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedMimes = [
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.ms-excel',
+      'application/excel',
+    ];
+    if (allowedMimes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only Excel files (.xlsx, .xls) are allowed'));
+    }
+  },
+});
+
 router.get('/approval/bucket', requireFeature('approval_bucket'), getApprovalBucket);
 router.get('/resubmission', getResubmissionTasks);
 router.get('/waiting-on', getWaitingOnTasks);
+router.get('/export', exportTasks);
+router.get('/import/template', downloadTaskTemplate);
 router.get('/', getTasks);
 // Specific routes must come before /:id route
 router.get('/:id/timeline', getTaskTimeline);
@@ -80,6 +105,7 @@ router.post('/:id/approve', approveTask);
 router.post('/:id/reject', rejectTask);
 router.post('/:id/resubmit', resubmitTask);
 router.post('/:id/comments', addComment);
+router.post('/import', excelUpload.single('file'), importTasks);
 router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format
 router.delete('/:id/attachments/:attachmentId', deleteAttachment);

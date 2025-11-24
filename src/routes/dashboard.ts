@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { authenticate } from '../middleware/auth';
-import { getDashboardStats } from '../controllers/dashboardController';
+import { authenticate, requireRole } from '../middleware/auth';
+import { getDashboardStats, getAdminDashboardStats } from '../controllers/dashboardController';
 
 const router = Router();
 
@@ -8,5 +8,6 @@ const router = Router();
 router.use(authenticate);
 
 router.get('/', getDashboardStats);
+router.get('/admin', requireRole(['admin']), getAdminDashboardStats);
 
 export default router;

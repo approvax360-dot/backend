@@ -1,12 +1,15 @@
 import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
+import { getOrganizationUserIds } from '../utils/organizationFilter';
 
 export const getNotifications = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
     const { read, type, limit } = req.query;
-
+    
+    // Ensure user belongs to the same organization (userId is already from authenticated user)
+    // Notifications are already scoped to the authenticated user, so they're implicitly organization-scoped
     const where: any = { userId };
     
     if (read !== undefined) {

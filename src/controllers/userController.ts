@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { checkUserLimit } from '../services/userLimitService';
+import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 
 export const getUsers = async (req: AuthRequest, res: Response): Promise<void> => {
   // Set CORS headers before any response
@@ -16,7 +17,20 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
   }
   
   try {
+    const orgFilter = buildOrganizationFilter(req);
+    const { includeInactive } = req.query;
+    
+    const where: any = {
+      ...orgFilter,
+    };
+    
+    // By default, exclude inactive users unless explicitly requested
+    if (includeInactive !== 'true') {
+      where.active = true;
+    }
+    
     const users = await prisma.user.findMany({
+      where,
       select: {
         id: true,
         name: true,
@@ -55,6 +69,7 @@ export const getUserById = async (req: AuthRequest, res: Response): Promise<void
         email: true,
         role: true,
         departmentId: true,
+        organizationId: true,
         active: true,
         createdAt: true,
         updatedAt: true,
@@ -69,6 +84,13 @@ export const getUserById = async (req: AuthRequest, res: Response): Promise<void
 
     if (!user) {
       res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, user.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: User belongs to a different organization' });
       return;
     }
 
@@ -181,6 +203,24 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
     const { id } = req.params;
     const { name, email, role, departmentId, active, password } = req.body;
 
+    // First, verify the user exists and belongs to the same organization
+    const existingUser = await prisma.user.findUnique({
+      where: { id },
+      select: { organizationId: true },
+    });
+
+    if (!existingUser) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, existingUser.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: User belongs to a different organization' });
+      return;
+    }
+
     const updateData: any = {};
     if (name !== undefined) updateData.name = name;
     if (email !== undefined) updateData.email = email;
@@ -226,11 +266,18 @@ export const deleteUser = async (req: AuthRequest, res: Response): Promise<void>
     // Check if user exists
     const user = await prisma.user.findUnique({
       where: { id },
-      select: { id: true, name: true, email: true },
+      select: { id: true, name: true, email: true, organizationId: true },
     });
 
     if (!user) {
       res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, user.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: User belongs to a different organization' });
       return;
     }
 

@@ -1,13 +1,20 @@
 import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
+import { buildOrganizationFilter, getUserOrganizationId, verifyOrganizationAccess } from '../utils/organizationFilter';
 
 export const createProject = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { name, description, color } = req.body;
+    const orgId = getUserOrganizationId(req);
 
     if (!name) {
       res.status(400).json({ error: 'Project name is required' });
+      return;
+    }
+
+    if (!orgId && !req.user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Organization required to create project' });
       return;
     }
 
@@ -17,6 +24,7 @@ export const createProject = async (req: AuthRequest, res: Response): Promise<vo
         description: description || null,
         color: color || '#6366f1',
         createdById: req.user!.userId,
+        organizationId: orgId || undefined,
       },
       include: {
         createdBy: { select: { id: true, name: true, email: true } },
@@ -33,8 +41,11 @@ export const createProject = async (req: AuthRequest, res: Response): Promise<vo
 export const getProjects = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { includeArchived } = req.query;
+    const orgFilter = buildOrganizationFilter(req);
 
-    const where: any = {};
+    const where: any = {
+      ...orgFilter,
+    };
     if (includeArchived !== 'true') {
       where.isArchived = false;
     }
@@ -88,6 +99,13 @@ export const getProjectById = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, project.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
+      return;
+    }
+
     res.json(project);
   } catch (error: any) {
     console.error('Get project error:', error);
@@ -102,10 +120,18 @@ export const updateProject = async (req: AuthRequest, res: Response): Promise<vo
 
     const project = await prisma.project.findUnique({
       where: { id },
+      select: { organizationId: true, createdById: true },
     });
 
     if (!project) {
       res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, project.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
       return;
     }
 
@@ -142,10 +168,18 @@ export const deleteProject = async (req: AuthRequest, res: Response): Promise<vo
 
     const project = await prisma.project.findUnique({
       where: { id },
+      select: { organizationId: true, createdById: true },
     });
 
     if (!project) {
       res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, project.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
       return;
     }
 
@@ -173,10 +207,18 @@ export const archiveProject = async (req: AuthRequest, res: Response): Promise<v
 
     const project = await prisma.project.findUnique({
       where: { id },
+      select: { organizationId: true, createdById: true },
     });
 
     if (!project) {
       res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, project.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
       return;
     }
 
@@ -222,19 +264,27 @@ export const duplicateProject = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
+    // Verify organization access
+    const hasAccess = await verifyOrganizationAccess(req, project.organizationId);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
+      return;
+    }
+
     // Only creator or admin can duplicate
     if (project.createdById !== req.user!.userId && req.user!.role !== 'admin') {
       res.status(403).json({ error: 'Not authorized to duplicate this project' });
       return;
     }
 
-    // Create new project
+    // Create new project with same organization
     const newProject = await prisma.project.create({
       data: {
         name: name || `${project.name} (Copy)`,
         description: project.description,
         color: project.color,
         createdById: req.user!.userId,
+        organizationId: project.organizationId || undefined,
         isArchived: false,
       },
     });

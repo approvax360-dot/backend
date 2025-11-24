@@ -6,6 +6,7 @@ import {
   calculateUnreadCount,
   formatMessageForSocket,
 } from '../services/chatService';
+import { getOrganizationUserIds } from '../utils/organizationFilter';
 
 /**
  * Get user's conversations with last message and unread counts
@@ -14,17 +15,32 @@ export const getConversations = async (req: AuthRequest, res: Response): Promise
   try {
     const userId = req.user!.userId;
     const now = new Date();
+    const orgUserIds = await getOrganizationUserIds(req);
 
     // Get all conversations where user is a participant
+    // Also filter to only include conversations with participants from the same organization
+    const whereClause: any = {
+      userId,
+      archived: false,
+      OR: [
+        { snoozedUntil: null },
+        { snoozedUntil: { lt: now } }, // Include if snooze expired
+      ],
+    };
+
+    // If user has organization, only show conversations with users from same org
+    if (orgUserIds.length > 0) {
+      whereClause.conversation = {
+        participants: {
+          some: {
+            userId: { in: orgUserIds },
+          },
+        },
+      };
+    }
+
     const participants = await prisma.conversationParticipant.findMany({
-      where: {
-        userId,
-        archived: false,
-        OR: [
-          { snoozedUntil: null },
-          { snoozedUntil: { lt: now } }, // Include if snooze expired
-        ],
-      },
+      where: whereClause,
       include: {
         conversation: {
           include: {

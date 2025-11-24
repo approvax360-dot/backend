@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
+import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
 import {
   processTaskCompletion,
   processApproval,
@@ -18,6 +19,7 @@ import {
 } from '../services/notificationService';
 import path from 'path';
 import fs from 'fs/promises';
+import * as XLSX from 'xlsx';
 
 export const createTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -52,6 +54,35 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // Validate date ranges - start date cannot be greater than due date
+    if (startDate && dueDate) {
+      try {
+        const start = new Date(startDate);
+        const end = new Date(dueDate);
+        if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+          res.status(400).json({ error: 'Invalid date format' });
+          return;
+        }
+        if (start > end) {
+          res.status(400).json({ 
+            error: 'Start date cannot be greater than due date' 
+          });
+          return;
+        }
+      } catch (error) {
+        res.status(400).json({ error: 'Invalid date values' });
+        return;
+      }
+    }
+
+    // Validate assignee if required for approval workflows
+    if (!assigneeId && approvalType !== 'none' && approvalType !== '360') {
+      res.status(400).json({ 
+        error: 'Assignee is required for tasks with approval workflow' 
+      });
+      return;
+    }
+
     // Validate folder belongs to project if both provided
     if (folderId && projectId) {
       const folder = await prisma.taskFolder.findUnique({
@@ -59,6 +90,49 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       });
       if (folder && folder.projectId !== projectId) {
         res.status(400).json({ error: 'Folder does not belong to the specified project' });
+        return;
+      }
+    }
+
+    // Organization validation - ensure all related entities belong to the same organization
+    const userOrgId = req.user?.organizationId;
+    if (!userOrgId && !req.user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Organization required to create task' });
+      return;
+    }
+
+    // Verify assignee belongs to same organization
+    if (assigneeId && userOrgId) {
+      const assignee = await prisma.user.findUnique({
+        where: { id: assigneeId },
+        select: { organizationId: true },
+      });
+      if (assignee && assignee.organizationId !== userOrgId) {
+        res.status(403).json({ error: 'Assignee must belong to the same organization' });
+        return;
+      }
+    }
+
+    // Verify department belongs to same organization
+    if (departmentId && userOrgId) {
+      const department = await prisma.department.findUnique({
+        where: { id: departmentId },
+        select: { organizationId: true },
+      });
+      if (department && department.organizationId !== userOrgId) {
+        res.status(403).json({ error: 'Department must belong to the same organization' });
+        return;
+      }
+    }
+
+    // Verify project belongs to same organization
+    if (projectId && userOrgId) {
+      const project = await prisma.project.findUnique({
+        where: { id: projectId },
+        select: { organizationId: true },
+      });
+      if (project && project.organizationId !== userOrgId) {
+        res.status(403).json({ error: 'Project must belong to the same organization' });
         return;
       }
     }
@@ -257,10 +331,27 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     if (projectId) where.projectId = projectId;
     if (folderId) where.folderId = folderId;
 
+    // Add organization filtering
+    const orgTaskFilter = await buildTaskOrganizationFilter(req);
+    if (Object.keys(orgTaskFilter).length > 0) {
+      // Combine organization filter with existing filters
+      where.AND = [
+        ...(where.AND || []),
+        orgTaskFilter,
+      ];
+    }
+
     // Get all user IDs that exist to filter out orphaned tasks
-    const existingUserIds = await prisma.user.findMany({
-      select: { id: true },
-    });
+    // If user has organization, only get users from same org
+    const orgUserIds = await getOrganizationUserIds(req);
+    const existingUserIds = orgUserIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: orgUserIds } },
+          select: { id: true },
+        })
+      : await prisma.user.findMany({
+          select: { id: true },
+        });
     const userIdSet = new Set(existingUserIds.map(u => u.id));
 
     // Build where clause that ensures creator exists
@@ -377,10 +468,10 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
     const task = await prisma.task.findUnique({
       where: { id },
       include: {
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
-        department: true,
-        project: { select: { id: true, name: true, color: true } },
+        creator: { select: { id: true, name: true, email: true, organizationId: true } },
+        assignee: { select: { id: true, name: true, email: true, organizationId: true } },
+        department: { select: { id: true, name: true, organizationId: true } },
+        project: { select: { id: true, name: true, color: true, organizationId: true } },
         folder: { select: { id: true, name: true, color: true } },
         approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
         nodes: {
@@ -419,6 +510,18 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Verify organization access - check if task belongs to user's organization
+    const taskOrgId = task.creator?.organizationId || 
+                      task.assignee?.organizationId || 
+                      task.department?.organizationId || 
+                      task.project?.organizationId;
+    
+    const hasAccess = await verifyOrganizationAccess(req, taskOrgId || null);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied: Task belongs to a different organization' });
       return;
     }
 
@@ -1951,5 +2054,338 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
   } catch (error: any) {
     console.error('Add comment error:', error);
     res.status(500).json({ error: 'Failed to add comment' });
+  }
+};
+
+export const exportTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const orgFilter = await buildTaskOrganizationFilter(req);
+
+    // Fetch tasks with all necessary relations
+    const tasks = await prisma.task.findMany({
+      where: orgFilter,
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true } },
+        flag: { select: { id: true, name: true } },
+        taskStatus: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // Prepare data for Excel
+    const excelData = tasks.map((task: any) => ({
+      'Task ID': task.id,
+      'Title': task.title,
+      'Description': task.description || '',
+      'Status': task.taskStatus?.name || task.status,
+      'Approval Type': task.approvalType,
+      'Priority Flag': task.flag?.name || 'None',
+      'Creator': task.creator?.name || task.creator?.email || '',
+      'Creator Email': task.creator?.email || '',
+      'Assignee': task.assignee?.name || task.assignee?.email || '',
+      'Assignee Email': task.assignee?.email || '',
+      'Assignee Type': task.assigneeType || '',
+      'Department': task.department?.name || '',
+      'Project': task.project?.name || '',
+      'Folder': task.folder?.name || '',
+      'Amount': task.amount || '',
+      'Start Date': task.startDate ? new Date(task.startDate).toISOString().split('T')[0] : '',
+      'Due Date': task.dueDate ? new Date(task.dueDate).toISOString().split('T')[0] : '',
+      'Recurrence Type': task.recurrenceType || '',
+      'Recurrence Rule': task.recurrenceRule || '',
+      'Requires Resubmission': task.requiresResubmission ? 'Yes' : 'No',
+      'Rejection Reason': task.rejectionReason || '',
+      'Created At': task.createdAt ? new Date(task.createdAt).toISOString() : '',
+      'Updated At': task.updatedAt ? new Date(task.updatedAt).toISOString() : '',
+    }));
+
+    // Create workbook and worksheet
+    const workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.json_to_sheet(excelData);
+    
+    // Set column widths
+    const columnWidths = [
+      { wch: 36 }, // Task ID
+      { wch: 40 }, // Title
+      { wch: 50 }, // Description
+      { wch: 15 }, // Status
+      { wch: 15 }, // Approval Type
+      { wch: 15 }, // Priority Flag
+      { wch: 25 }, // Creator
+      { wch: 30 }, // Creator Email
+      { wch: 25 }, // Assignee
+      { wch: 30 }, // Assignee Email
+      { wch: 15 }, // Assignee Type
+      { wch: 20 }, // Department
+      { wch: 20 }, // Project
+      { wch: 20 }, // Folder
+      { wch: 12 }, // Amount
+      { wch: 12 }, // Start Date
+      { wch: 12 }, // Due Date
+      { wch: 15 }, // Recurrence Type
+      { wch: 30 }, // Recurrence Rule
+      { wch: 20 }, // Requires Resubmission
+      { wch: 40 }, // Rejection Reason
+      { wch: 20 }, // Created At
+      { wch: 20 }, // Updated At
+    ];
+    worksheet['!cols'] = columnWidths;
+
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Tasks');
+
+    // Generate Excel file buffer
+    const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+
+    // Set response headers
+    const filename = `tasks_export_${new Date().toISOString().split('T')[0]}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
+    res.send(excelBuffer);
+  } catch (error: any) {
+    console.error('Export tasks error:', error);
+    res.status(500).json({ error: 'Failed to export tasks', details: error.message });
+  }
+};
+
+export const importTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: 'Excel file is required' });
+      return;
+    }
+
+    const userOrgId = req.user?.organizationId;
+    if (!userOrgId && !req.user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Organization access required' });
+      return;
+    }
+
+    // Read Excel file
+    const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    const data = XLSX.utils.sheet_to_json(worksheet);
+
+    if (!Array.isArray(data) || data.length === 0) {
+      res.status(400).json({ error: 'Excel file is empty or invalid' });
+      return;
+    }
+
+    // Get organization users, departments, projects for validation
+    const orgUsers = await prisma.user.findMany({
+      where: { organizationId: userOrgId },
+      select: { id: true, name: true, email: true },
+    });
+
+    const orgDepartments = await prisma.department.findMany({
+      where: { organizationId: userOrgId },
+      select: { id: true, name: true },
+    });
+
+    const orgProjects = await prisma.project.findMany({
+      where: { organizationId: userOrgId },
+      select: { id: true, name: true },
+    });
+
+    const results = {
+      success: [] as string[],
+      errors: [] as Array<{ row: number; error: string }>,
+    };
+
+    // Process each row
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i] as any;
+      const rowNumber = i + 2; // Excel row number (1-indexed, +1 for header)
+
+      try {
+        // Validate required fields
+        if (!row['Title'] || !row['Approval Type']) {
+          results.errors.push({
+            row: rowNumber,
+            error: 'Title and Approval Type are required',
+          });
+          continue;
+        }
+
+        // Find assignee by email or name
+        let assigneeId: string | null = null;
+        if (row['Assignee Email']) {
+          const assignee = orgUsers.find((u) => u.email === row['Assignee Email']);
+          if (assignee) assigneeId = assignee.id;
+        } else if (row['Assignee']) {
+          const assignee = orgUsers.find((u) => u.name === row['Assignee']);
+          if (assignee) assigneeId = assignee.id;
+        }
+
+        // Find department
+        let departmentId: string | null = null;
+        if (row['Department']) {
+          const dept = orgDepartments.find((d) => d.name === row['Department']);
+          if (dept) departmentId = dept.id;
+        }
+
+        // Find project
+        let projectId: string | null = null;
+        if (row['Project']) {
+          const proj = orgProjects.find((p) => p.name === row['Project']);
+          if (proj) projectId = proj.id;
+        }
+
+        // Parse dates
+        let startDate: Date | null = null;
+        let dueDate: Date | null = null;
+        if (row['Start Date']) {
+          const parsed = new Date(row['Start Date']);
+          if (!isNaN(parsed.getTime())) startDate = parsed;
+        }
+        if (row['Due Date']) {
+          const parsed = new Date(row['Due Date']);
+          if (!isNaN(parsed.getTime())) dueDate = parsed;
+        }
+
+        // Create task
+        const task = await prisma.task.create({
+          data: {
+            title: row['Title'],
+            description: row['Description'] || null,
+            creatorId: req.user!.id,
+            assigneeId: assigneeId || null,
+            assigneeType: row['Assignee Type'] || (assigneeId ? 'user' : null),
+            departmentId: departmentId || null,
+            projectId: projectId || null,
+            amount: row['Amount'] ? parseFloat(row['Amount']) : null,
+            approvalType: row['Approval Type'],
+            status: row['Status'] || 'open',
+            startDate: startDate,
+            dueDate: dueDate,
+            recurrenceType: row['Recurrence Type'] || null,
+            recurrenceRule: row['Recurrence Rule'] || null,
+            requiresResubmission: row['Requires Resubmission'] === 'Yes',
+            rejectionReason: row['Rejection Reason'] || null,
+            // organizationId is inferred from creator's organization
+          },
+        });
+
+        results.success.push(`Row ${rowNumber}: Task "${task.title}" created successfully`);
+      } catch (error: any) {
+        results.errors.push({
+          row: rowNumber,
+          error: error.message || 'Unknown error',
+        });
+      }
+    }
+
+    res.json({
+      message: `Import completed: ${results.success.length} successful, ${results.errors.length} errors`,
+      success: results.success,
+      errors: results.errors,
+    });
+  } catch (error: any) {
+    console.error('Import tasks error:', error);
+    res.status(500).json({ error: 'Failed to import tasks', details: error.message });
+  }
+};
+
+export const downloadTaskTemplate = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    // Create template with headers and one example row
+    const templateData = [
+      {
+        'Title': 'Example Task Title',
+        'Description': 'This is an example task description',
+        'Status': 'open',
+        'Approval Type': '360',
+        'Priority Flag': 'HIGH',
+        'Creator': '', // Will be set to current user
+        'Creator Email': '', // Will be set to current user
+        'Assignee': 'John Doe', // Use name or email
+        'Assignee Email': 'john.doe@example.com',
+        'Assignee Type': 'user',
+        'Department': 'IT Department',
+        'Project': 'Project Name',
+        'Folder': 'Folder Name',
+        'Amount': '1000.00',
+        'Start Date': '2024-01-15',
+        'Due Date': '2024-01-30',
+        'Recurrence Type': 'none',
+        'Recurrence Rule': '',
+        'Requires Resubmission': 'No',
+        'Rejection Reason': '',
+      },
+    ];
+
+    // Create workbook and worksheet
+    const workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.json_to_sheet(templateData);
+    
+    // Set column widths
+    const columnWidths = [
+      { wch: 40 }, // Title
+      { wch: 50 }, // Description
+      { wch: 15 }, // Status
+      { wch: 15 }, // Approval Type
+      { wch: 15 }, // Priority Flag
+      { wch: 25 }, // Creator
+      { wch: 30 }, // Creator Email
+      { wch: 25 }, // Assignee
+      { wch: 30 }, // Assignee Email
+      { wch: 15 }, // Assignee Type
+      { wch: 20 }, // Department
+      { wch: 20 }, // Project
+      { wch: 20 }, // Folder
+      { wch: 12 }, // Amount
+      { wch: 12 }, // Start Date
+      { wch: 12 }, // Due Date
+      { wch: 15 }, // Recurrence Type
+      { wch: 30 }, // Recurrence Rule
+      { wch: 20 }, // Requires Resubmission
+      { wch: 40 }, // Rejection Reason
+    ];
+    worksheet['!cols'] = columnWidths;
+
+    // Add instructions sheet
+    const instructions = [
+      { 'Column': 'Title', 'Required': 'Yes', 'Description': 'Task title (required)' },
+      { 'Column': 'Description', 'Required': 'No', 'Description': 'Task description' },
+      { 'Column': 'Status', 'Required': 'No', 'Description': 'open, in_progress, pending_approval, completed, rejected (default: open)' },
+      { 'Column': 'Approval Type', 'Required': 'Yes', 'Description': '360, specific, predefined, or none (required)' },
+      { 'Column': 'Priority Flag', 'Required': 'No', 'Description': 'HIGH, BLOCKED, CLIENT_WAIT, INTERNAL_WAIT, or NONE' },
+      { 'Column': 'Assignee', 'Required': 'No', 'Description': 'Assignee name (use Assignee Email if available)' },
+      { 'Column': 'Assignee Email', 'Required': 'No', 'Description': 'Assignee email address (preferred over name)' },
+      { 'Column': 'Assignee Type', 'Required': 'No', 'Description': 'user or department' },
+      { 'Column': 'Department', 'Required': 'No', 'Description': 'Department name (must exist in your organization)' },
+      { 'Column': 'Project', 'Required': 'No', 'Description': 'Project name (must exist in your organization)' },
+      { 'Column': 'Folder', 'Required': 'No', 'Description': 'Folder name (must belong to the specified project)' },
+      { 'Column': 'Amount', 'Required': 'No', 'Description': 'Numeric amount' },
+      { 'Column': 'Start Date', 'Required': 'No', 'Description': 'YYYY-MM-DD format' },
+      { 'Column': 'Due Date', 'Required': 'No', 'Description': 'YYYY-MM-DD format' },
+      { 'Column': 'Recurrence Type', 'Required': 'No', 'Description': 'none, daily, weekly, monthly' },
+      { 'Column': 'Recurrence Rule', 'Required': 'No', 'Description': 'JSON string for recurrence configuration' },
+      { 'Column': 'Requires Resubmission', 'Required': 'No', 'Description': 'Yes or No' },
+      { 'Column': 'Rejection Reason', 'Required': 'No', 'Description': 'Reason for rejection if applicable' },
+    ];
+    const instructionsSheet = XLSX.utils.json_to_sheet(instructions);
+    instructionsSheet['!cols'] = [{ wch: 20 }, { wch: 10 }, { wch: 60 }];
+
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Tasks');
+    XLSX.utils.book_append_sheet(workbook, instructionsSheet, 'Instructions');
+
+    // Generate Excel file buffer
+    const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+
+    // Set response headers
+    const filename = `task_import_template.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
+    res.send(excelBuffer);
+  } catch (error: any) {
+    console.error('Download template error:', error);
+    res.status(500).json({ error: 'Failed to download template', details: error.message });
   }
 };
