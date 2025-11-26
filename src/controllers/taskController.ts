@@ -1916,17 +1916,17 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
 
       // Only create if no duplicate exists
       if (!existingActivity) {
-        await prisma.taskActivity.create({
-          data: {
-            taskId: id,
-            userId: req.user!.userId,
-            action: activity.action,
-            fieldName: activity.fieldName,
-            oldValue: activity.oldValue,
-            newValue: activity.newValue,
-            description: activity.description,
-          },
-        });
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: activity.action,
+          fieldName: activity.fieldName,
+          oldValue: activity.oldValue,
+          newValue: activity.newValue,
+          description: activity.description,
+        },
+      });
       }
     }
 
@@ -2009,17 +2009,17 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
 
       // Only create if no duplicate exists
       if (!existingActivity) {
-        await prisma.taskActivity.create({
-          data: {
-            taskId: id,
-            userId: req.user!.userId,
-            action: 'status_changed',
-            fieldName: 'status',
-            oldValue: task.status,
-            newValue: status,
-            description: `Status changed from ${task.status} to ${status}`,
-          },
-        });
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId: req.user!.userId,
+          action: 'status_changed',
+          fieldName: 'status',
+          oldValue: task.status,
+          newValue: status,
+          description: `Status changed from ${task.status} to ${status}`,
+        },
+      });
       }
 
       res.json(updatedTask);

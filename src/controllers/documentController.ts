@@ -24,11 +24,31 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
     }
 
     // Add organization filtering via project
+    // BUT: Only apply if projectId is not specified (to avoid conflicts)
+    // OR: If projectId is specified, verify it belongs to user's org
     const orgFilter = buildOrganizationFilter(req);
     if (orgFilter.organizationId) {
-      where.project = {
-        organizationId: orgFilter.organizationId,
-      };
+      // If a specific project is selected, verify it belongs to the org
+      if (projectId && projectId !== 'all') {
+        const project = await prisma.project.findUnique({
+          where: { id: projectId },
+          select: { organizationId: true },
+        });
+        
+        // If project exists but doesn't belong to user's org, deny access
+        if (project && project.organizationId && project.organizationId !== orgFilter.organizationId) {
+          res.status(403).json({ error: 'Access denied: Project belongs to a different organization' });
+          return;
+        }
+        
+        // If project doesn't have organizationId, allow access (backward compatibility)
+        // Don't add organization filter in this case
+      } else {
+        // No specific project - filter by organization
+        where.project = {
+          organizationId: orgFilter.organizationId,
+        };
+      }
     }
 
     const documents = await prisma.document.findMany({
