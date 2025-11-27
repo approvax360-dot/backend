@@ -522,62 +522,72 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     // Average approval time (in hours) - calculate from approved tasks
     let avgApprovalTime = 0;
     try {
-      const approvedApproverWhere: any = {
-        status: 'approved',
-        actionAt: { not: null }, // Only get approvals that have been acted upon
+      // First, get tasks created in the last month that match our filter
+      const taskFilter: any = {
+        createdAt: { gte: monthStart },
       };
       
-      // Filter by task creation date (TaskApprover doesn't have createdAt)
       if (orgUserIds.length > 0) {
-        approvedApproverWhere.task = {
-          AND: [
-            { creatorId: { in: orgUserIds } },
-            { createdAt: { gte: monthStart } }, // Use task.createdAt
-          ],
-        };
+        taskFilter.creatorId = { in: orgUserIds };
       } else if (!req.user?.isSuperAdmin) {
-        approvedApproverWhere.approverUserId = userId;
-        approvedApproverWhere.task = {
-          createdAt: { gte: monthStart }, // Use task.createdAt
-        };
-      } else {
-        approvedApproverWhere.task = {
-          createdAt: { gte: monthStart }, // Use task.createdAt
-        };
+        taskFilter.creatorId = userId;
       }
       
-      const approvedApprovers = await prisma.taskApprover.findMany({
-        where: approvedApproverWhere,
-        select: {
-          actionAt: true,
-          task: {
-            select: {
-              createdAt: true, // Get task.createdAt, not approver.createdAt
+      // Get task IDs first
+      const tasksInPeriod = await prisma.task.findMany({
+        where: taskFilter,
+        select: { id: true },
+      });
+      
+      const taskIds = tasksInPeriod.map(t => t.id);
+      
+      if (taskIds.length === 0) {
+        avgApprovalTime = 0;
+      } else {
+        // Now query approvers for these tasks
+        const approvedApproverWhere: any = {
+          status: 'approved',
+          actionAt: { not: null },
+          taskId: { in: taskIds },
+        };
+        
+        if (!req.user?.isSuperAdmin && orgUserIds.length === 0) {
+          approvedApproverWhere.approverUserId = userId;
+        }
+        
+        const approvedApprovers = await prisma.taskApprover.findMany({
+          where: approvedApproverWhere,
+          include: {
+            task: {
+              select: {
+                createdAt: true,
+              },
             },
           },
-        },
-        take: 100,
-      });
+          take: 100,
+        });
 
-      // Calculate using task.createdAt and actionAt
-      if (approvedApprovers.length > 0) {
-        // Filter out any records with missing data (skip problematic old data)
-        const validApprovers = approvedApprovers.filter(
-          (approver) => approver.actionAt && approver.task?.createdAt
-        );
-        
-        if (validApprovers.length > 0) {
-          const totalHours = validApprovers.reduce((sum, approver) => {
-            if (approver.actionAt && approver.task?.createdAt) {
-              const hours = 
-                (new Date(approver.actionAt).getTime() - 
-                 new Date(approver.task.createdAt).getTime()) / 
-                (1000 * 60 * 60);
-              return sum + hours;
-            }
-            return sum;
-          }, 0);
-          avgApprovalTime = Math.round(totalHours / validApprovers.length);
+        // Calculate using task.createdAt and actionAt
+        if (approvedApprovers.length > 0) {
+          // Filter out any records with missing data (skip problematic old data)
+          const validApprovers = approvedApprovers.filter(
+            (approver) => approver.actionAt && approver.task?.createdAt
+          );
+          
+          if (validApprovers.length > 0) {
+            const totalHours = validApprovers.reduce((sum, approver) => {
+              if (approver.actionAt && approver.task?.createdAt) {
+                const hours = 
+                  (new Date(approver.actionAt).getTime() - 
+                   new Date(approver.task.createdAt).getTime()) / 
+                  (1000 * 60 * 60);
+                return sum + hours;
+              }
+              return sum;
+            }, 0);
+            
+            avgApprovalTime = Math.round(totalHours / validApprovers.length);
+          }
         }
       }
     } catch (error) {
