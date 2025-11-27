@@ -812,6 +812,12 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
     // Get Socket.IO instance for notifications
     const io = req.app.get('io');
 
+    // Fetch approver user details for notification
+    const approverUser = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { name: true, email: true },
+    });
+
     // Update approver status
     await prisma.documentApprover.update({
       where: { id: approver.id },
@@ -850,7 +856,7 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
               userId: document.createdById,
               type: 'document_changes_requested',
               title: 'Changes Requested',
-              message: `${req.user!.name || 'An approver'} has requested changes to "${document.title}". ${comments ? `Comments: ${comments}` : ''}`,
+              message: `${approverUser?.name || approverUser?.email || 'An approver'} has requested changes to "${document.title}". ${comments ? `Comments: ${comments}` : ''}`,
               link: `/documents/${id}`,
               metadata: { documentId: id, requestedBy: req.user!.userId, comments },
             },
