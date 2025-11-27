@@ -1374,6 +1374,7 @@ export const getResubmissionTasks = async (req: AuthRequest, res: Response): Pro
 };
 
 // Get waiting-on tasks - tasks that current user forwarded and are waiting for response
+// Also includes tasks that user created and assigned to someone
 export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -1391,6 +1392,8 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
             creator: { select: { id: true, name: true, email: true } },
             assignee: { select: { id: true, name: true, email: true } },
             department: { select: { id: true, name: true } },
+            project: { select: { id: true, name: true, color: true } },
+            folder: { select: { id: true, name: true, color: true } },
           },
         },
         toUser: { select: { id: true, name: true, email: true } },
@@ -1398,10 +1401,30 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
       orderBy: { forwardedAt: 'desc' },
     });
 
+    // Also find tasks where user is creator and task is assigned to someone
+    // These are tasks assigned during creation (not forwarded)
+    const assignedTasks = await prisma.task.findMany({
+      where: {
+        creatorId: userId,
+        assigneeId: { not: null },
+        status: { notIn: ['completed', 'rejected'] },
+        // Exclude tasks that already have a TaskNode (forwarded tasks)
+        nodes: { none: {} },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
     // Filter to only include tasks that are still active (not completed)
     // IMPORTANT: Don't filter by current assignee - user should see tasks they forwarded
     // even if admin forwarded it to someone else, because ultimately X needs to review
-    const waitingOnItems = forwardedNodes
+    const waitingOnItemsFromForwarded = forwardedNodes
       .filter((node) => {
         const status = node.task.status;
         return status !== 'completed' && status !== 'rejected';
@@ -1415,13 +1438,43 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
           creator: node.task.creator,
           assignee: node.task.assignee,
           department: node.task.department,
+          project: node.task.project,
+          folder: node.task.folder,
+          dueDate: node.task.dueDate,
           createdAt: node.task.createdAt,
         },
         forwardedAt: node.forwardedAt,
         toUser: node.toUser,
       }));
 
-    res.json(waitingOnItems);
+    // Map assigned tasks to waiting-on format
+    const waitingOnItemsFromAssigned = assignedTasks.map((task) => ({
+      id: `assigned-${task.id}`, // Use a unique ID format for assigned tasks
+      task: {
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        creator: task.creator,
+        assignee: task.assignee,
+        department: task.department,
+        project: task.project,
+        folder: task.folder,
+        dueDate: task.dueDate,
+        createdAt: task.createdAt,
+      },
+      forwardedAt: task.createdAt, // Use createdAt as the "forwardedAt" equivalent
+      toUser: task.assignee, // The assignee is the person we're waiting on
+    }));
+
+    // Combine both lists and sort by date (most recent first)
+    const allWaitingOnItems = [...waitingOnItemsFromForwarded, ...waitingOnItemsFromAssigned]
+      .sort((a, b) => {
+        const dateA = new Date(a.forwardedAt).getTime();
+        const dateB = new Date(b.forwardedAt).getTime();
+        return dateB - dateA;
+      });
+
+    res.json(allWaitingOnItems);
   } catch (error: any) {
     console.error('Get waiting-on tasks error:', error);
     res.status(500).json({ error: 'Failed to fetch waiting-on tasks' });

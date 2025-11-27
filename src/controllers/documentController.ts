@@ -675,37 +675,65 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    if (document.status !== 'draft') {
-      res.status(400).json({ error: 'Document is already submitted' });
+    // Allow resubmission if status is 'changes_requested' or 'draft'
+    if (document.status !== 'draft' && document.status !== 'changes_requested') {
+      res.status(400).json({ error: 'Document is already submitted and cannot be resubmitted' });
       return;
     }
 
-    // Create approvers from attendees (only internal users with userId)
-    const approvers = document.participants
-      .filter((p) => p.userId)
-      .map((p, index) => ({
-        // documentId is automatically set by Prisma in nested create
-        levelOrder: index + 1,
-        approverUserId: p.userId!,
-        status: 'pending' as const,
-      }));
+    // Prepare update data
+    const updateData: any = {
+      status: 'submitted',
+      submittedAt: new Date(),
+    };
 
-    // Check if there are any approvers
-    if (approvers.length === 0) {
-      res.status(400).json({ error: 'No internal participants found. Please add at least one internal user as an attendee to submit for approval.' });
-      return;
+    // If resubmitting after changes requested, only reset approvers who suggested changes
+    if (document.status === 'changes_requested') {
+      // Reset only approvers who have 'changes_requested' status back to 'pending'
+      // All other approvers keep their current status (approved, pending, etc.)
+      await prisma.documentApprover.updateMany({
+        where: { 
+          documentId: id,
+          status: 'changes_requested'
+        },
+        data: {
+          status: 'pending',
+          actionAt: null,
+          comments: null,
+        },
+      });
+      
+      // Clear rejection fields
+      updateData.rejectedAt = null;
+      updateData.rejectionReason = null;
+    } else {
+      // Only create approvers if this is a new submission (draft status)
+      // Create approvers from attendees (only internal users with userId)
+      const approvers = document.participants
+        .filter((p) => p.userId)
+        .map((p, index) => ({
+          // documentId is automatically set by Prisma in nested create
+          levelOrder: index + 1,
+          approverUserId: p.userId!,
+          status: 'pending' as const,
+        }));
+
+      // Check if there are any approvers
+      if (approvers.length === 0) {
+        res.status(400).json({ error: 'No internal participants found. Please add at least one internal user as an attendee to submit for approval.' });
+        return;
+      }
+
+      // Add approvers creation to update data
+      updateData.approvers = approvers.length > 0 ? {
+        create: approvers,
+      } : undefined;
     }
 
-    // Update document status and create approvers
-    const updated = await prisma.document.update({
+    // Update document status (and create approvers if new submission)
+    await prisma.document.update({
       where: { id },
-      data: {
-        status: 'submitted',
-        submittedAt: new Date(),
-        approvers: approvers.length > 0 ? {
-          create: approvers,
-        } : undefined,
-      },
+      data: updateData,
     });
 
     // Create tasks from action items
@@ -744,14 +772,14 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
   }
 };
 
-// Approve/Reject document
+// Approve/Suggest Changes document
 export const approveDocument = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { action, comments } = req.body; // action: 'approve' | 'reject'
+    const { action, comments } = req.body; // action: 'approve' | 'suggest_changes'
 
-    if (!['approve', 'reject'].includes(action)) {
-      res.status(400).json({ error: 'Action must be approve or reject' });
+    if (!['approve', 'suggest_changes'].includes(action)) {
+      res.status(400).json({ error: 'Action must be approve or suggest_changes' });
       return;
     }
 
@@ -763,6 +791,9 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
             approverUserId: req.user!.userId,
             status: 'pending',
           },
+        },
+        createdBy: {
+          select: { id: true, name: true, email: true },
         },
       },
     });
@@ -778,11 +809,14 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
+    // Get Socket.IO instance for notifications
+    const io = req.app.get('io');
+
     // Update approver status
     await prisma.documentApprover.update({
       where: { id: approver.id },
       data: {
-        status: action === 'approve' ? 'approved' : 'rejected',
+        status: action === 'approve' ? 'approved' : 'changes_requested',
         actionAt: new Date(),
         comments: comments || null,
       },
@@ -794,18 +828,39 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
     });
 
     const allApproved = allApprovers.every((a) => a.status === 'approved');
-    const anyRejected = allApprovers.some((a) => a.status === 'rejected');
+    const anyChangesRequested = allApprovers.some((a) => a.status === 'changes_requested');
 
     // Update document status
-    if (anyRejected) {
+    if (anyChangesRequested) {
       await prisma.document.update({
         where: { id },
         data: {
-          status: 'rejected',
+          status: 'changes_requested',
           rejectedAt: new Date(),
           rejectionReason: comments || null,
         },
       });
+
+      // Notify the creator that changes have been requested
+      if (document.createdBy && io) {
+        try {
+          const { createNotification } = await import('../services/notificationService');
+          await createNotification(
+            {
+              userId: document.createdById,
+              type: 'document_changes_requested',
+              title: 'Changes Requested',
+              message: `${req.user!.name || 'An approver'} has requested changes to "${document.title}". ${comments ? `Comments: ${comments}` : ''}`,
+              link: `/documents/${id}`,
+              metadata: { documentId: id, requestedBy: req.user!.userId, comments },
+            },
+            io
+          );
+        } catch (notifError) {
+          console.error('Error sending notification:', notifError);
+          // Don't fail the request if notification fails
+        }
+      }
     } else if (allApproved) {
       await prisma.document.update({
         where: { id },

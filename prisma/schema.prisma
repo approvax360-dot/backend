@@ -578,7 +578,7 @@ model Document {
   conclusion      String?           // Meeting conclusion
   
   // Status & Workflow
-  status          String            @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected'
+  status          String            @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?
@@ -672,7 +672,7 @@ model DocumentApprover {
   levelOrder     Int       // 1, 2, 3... (order in approval queue)
   approverUserId String
   approver       User      @relation(fields: [approverUserId], references: [id])
-  status         String    @default("pending") // 'pending' | 'approved' | 'rejected'
+  status         String    @default("pending") // 'pending' | 'approved' | 'rejected' | 'changes_requested'
   actionAt       DateTime?
   comments       String?
 
