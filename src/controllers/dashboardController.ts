@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
+import { buildTaskAccessFilter } from '../utils/taskAccessFilter';
 import { subDays, startOfDay, endOfDay } from 'date-fns';
 import { Task, TaskApprover, Comment, Department } from '@prisma/client';
 
@@ -129,6 +130,14 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
 export const getAdminDashboardStats = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const role = req.user!.role;
+    
+    // Only admin and HOD can access admin dashboard
+    if (role !== 'admin' && role !== 'hod') {
+      res.status(403).json({ error: 'Access denied: Admin or HOD role required' });
+      return;
+    }
+    
     console.log('[Admin Dashboard] Step 1: Getting org user IDs...');
     const orgUserIds = await getOrganizationUserIds(req);
     console.log('[Admin Dashboard] Step 2: Building org task filter...', { orgUserIdsCount: orgUserIds.length });
@@ -141,29 +150,46 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
       orgTaskFilter = {};
     }
     
-    console.log('[Admin Dashboard] Starting stats fetch', { userId, orgUserIdsCount: orgUserIds.length, isSuperAdmin: req.user?.isSuperAdmin });
+    // Build role-based access filter
+    const accessFilter = await buildTaskAccessFilter(req);
+    console.log('[Admin Dashboard] Step 4: Access filter built', { role, hasAccessFilter: Object.keys(accessFilter).length > 0 });
     
-    // Build task filter for organization - simplified approach
-    // For count queries, we don't need to filter null creators
-    // For findMany with includes, we'll add the null check separately
+    console.log('[Admin Dashboard] Starting stats fetch', { userId, role, orgUserIdsCount: orgUserIds.length, isSuperAdmin: req.user?.isSuperAdmin });
+    
+    // Build task filter based on role
     let taskWhere: any = {};
     
-    if (orgUserIds.length > 0) {
-      // User has organization - filter by org users
-      taskWhere = {
-        OR: [
-          { creatorId: { in: orgUserIds } },
-          { assigneeId: { in: orgUserIds } },
-        ],
-      };
-    } else if (req.user?.isSuperAdmin) {
-      // Super admin - no filter, see all tasks
-      taskWhere = {};
+    if (role === 'admin') {
+      // Admin sees all tasks (with organization filter if applicable)
+      if (orgUserIds.length > 0) {
+        taskWhere = {
+          OR: [
+            { creatorId: { in: orgUserIds } },
+            { assigneeId: { in: orgUserIds } },
+          ],
+        };
+      } else if (req.user?.isSuperAdmin) {
+        // Super admin - no filter, see all tasks
+        taskWhere = {};
+      } else {
+        // Regular admin without org - only their tasks
+        taskWhere = {
+          OR: [{ creatorId: userId }, { assigneeId: userId }],
+        };
+      }
     } else {
-      // Regular user without org - only their tasks
-      taskWhere = {
-        OR: [{ creatorId: userId }, { assigneeId: userId }],
-      };
+      // HOD: use accessFilter (department and team tasks)
+      taskWhere = accessFilter;
+      
+      // Also apply organization filter if needed
+      if (Object.keys(orgTaskFilter).length > 0) {
+        taskWhere = {
+          AND: [
+            accessFilter,
+            orgTaskFilter,
+          ],
+        };
+      }
     }
     
     // Separate filter for queries that include relations (need to filter null creators)
@@ -188,7 +214,16 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     const mergeTaskWhere = (additionalConditions: any) => {
       // For queries that include creator relation, we must ensure creatorId is in our filter
       // This guarantees creatorId is not null
-      if (orgUserIds.length > 0) {
+      if (role === 'hod') {
+        // For HOD, accessFilter already handles team members, so we can use it directly
+        // But we need to ensure creatorId is not null - accessFilter includes creatorId in teamMemberIds
+        return {
+          AND: [
+            taskWhere, // Already includes accessFilter
+            additionalConditions,
+          ],
+        };
+      } else if (orgUserIds.length > 0) {
         return {
           AND: [
             { creatorId: { in: orgUserIds } }, // Creator must be in org (not null)

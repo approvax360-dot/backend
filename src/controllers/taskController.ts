@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
+import { buildTaskAccessFilter, checkTaskAccess } from '../utils/taskAccessFilter';
 import {
   processTaskCompletion,
   processApproval,
@@ -374,6 +375,9 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
   try {
     const { status, assigneeId, creatorId, projectId, folderId } = req.query;
 
+    // Build role-based access filter
+    const accessFilter = await buildTaskAccessFilter(req);
+
     const where: any = {};
     if (status) where.status = status;
     if (assigneeId) where.assigneeId = assigneeId;
@@ -383,12 +387,23 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
 
     // Add organization filtering
     const orgTaskFilter = await buildTaskOrganizationFilter(req);
+    
+    // Combine all filters: access filter, organization filter, and query filters
+    const filterConditions: any[] = [];
+    
+    // Add access filter (role-based)
+    if (Object.keys(accessFilter).length > 0) {
+      filterConditions.push(accessFilter);
+    }
+    
+    // Add organization filter
     if (Object.keys(orgTaskFilter).length > 0) {
-      // Combine organization filter with existing filters
-      where.AND = [
-        ...(where.AND || []),
-        orgTaskFilter,
-      ];
+      filterConditions.push(orgTaskFilter);
+    }
+    
+    // Add query filters (status, assigneeId, etc.)
+    if (Object.keys(where).length > 0) {
+      filterConditions.push(where);
     }
 
     // Get all user IDs that exist to filter out orphaned tasks
@@ -404,12 +419,17 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         });
     const userIdSet = new Set(existingUserIds.map(u => u.id));
 
-    // Build where clause that ensures creator exists
-    const whereWithValidCreator = {
-      ...where,
-      creatorId: {
-        in: Array.from(userIdSet),
-      },
+    // Build final where clause
+    const whereWithValidCreator: any = {
+      AND: [
+        ...filterConditions,
+        // Ensure creator exists
+        {
+          creatorId: {
+            in: Array.from(userIdSet),
+          },
+        },
+      ],
     };
 
     const tasks = await prisma.task.findMany({
@@ -563,6 +583,15 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // Check role-based access
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
+      return;
+    }
+
     // Verify organization access - check if task belongs to user's organization
     const taskOrgId = task.creator?.organizationId || 
                       task.assignee?.organizationId || 
@@ -652,6 +681,15 @@ export const getTaskTimeline = async (req: AuthRequest, res: Response): Promise<
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check role-based access
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
       return;
     }
 
@@ -820,6 +858,15 @@ export const getTaskApprovers = async (req: AuthRequest, res: Response): Promise
   try {
     const { id } = req.params;
 
+    // Check role-based access
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
+      return;
+    }
+
     const approvers = await prisma.taskApprover.findMany({
       where: { taskId: id },
       include: {
@@ -839,6 +886,15 @@ export const getTaskApprovers = async (req: AuthRequest, res: Response): Promise
 export const getTaskAttachments = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
+
+    // Check role-based access
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
+      return;
+    }
 
     const attachments = await prisma.attachment.findMany({
       where: { taskId: id },
@@ -2160,6 +2216,15 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // Check role-based access
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
+      return;
+    }
+
     const comment = await prisma.comment.create({
       data: {
         taskId: id,
@@ -2208,11 +2273,26 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
 
 export const exportTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    // Build role-based access filter
+    const accessFilter = await buildTaskAccessFilter(req);
     const orgFilter = await buildTaskOrganizationFilter(req);
+
+    // Combine filters
+    const filterConditions: any[] = [];
+    if (Object.keys(accessFilter).length > 0) {
+      filterConditions.push(accessFilter);
+    }
+    if (Object.keys(orgFilter).length > 0) {
+      filterConditions.push(orgFilter);
+    }
+
+    const whereClause = filterConditions.length > 0
+      ? { AND: filterConditions }
+      : {};
 
     // Fetch tasks with all necessary relations
     const tasks = await prisma.task.findMany({
-      where: orgFilter,
+      where: whereClause,
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
