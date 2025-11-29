@@ -69,6 +69,7 @@ export const NotificationTypes = {
   APPROVAL_REQUIRED: 'approval_required',
   TASK_COMPLETED: 'task_completed',
   COMMENT_ADDED: 'comment_added',
+  COMMENT_MENTION: 'comment_mention',
   DOCUMENT_SUBMITTED: 'document_submitted',
   TASK_FORWARDED: 'task_forwarded',
   PERMISSION_GRANTED: 'permission_granted',
@@ -136,6 +137,23 @@ export const notifyCommentAdded = async (
     message: `${commenterName} commented on "${taskTitle}"`,
     link: `/tasks/${taskId}`,
     metadata: { taskId },
+  }, io);
+};
+
+export const notifyCommentMention = async (
+  userId: string,
+  taskId: string,
+  taskTitle: string,
+  commenterName: string,
+  io?: any
+) => {
+  return createNotification({
+    userId,
+    type: NotificationTypes.COMMENT_MENTION,
+    title: 'You were mentioned in a comment',
+    message: `${commenterName} mentioned you in a comment on task "${taskTitle}"`,
+    link: `/tasks/${taskId}`,
+    metadata: { taskId, commenterName },
   }, io);
 };
 

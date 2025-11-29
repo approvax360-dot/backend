@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { getOrganizationUsage } from '../services/userLimitService';
@@ -259,11 +260,13 @@ export const signupOrganization = async (
     // Create admin user
     let adminUser;
     try {
+      // Hash password before storing
+      const hashedPassword = await bcrypt.hash(adminPassword, 10);
       adminUser = await prisma.user.create({
         data: {
           name: adminName,
           email: adminEmail,
-          password: adminPassword, // TODO: Hash password in production
+          password: hashedPassword,
           role: 'admin',
           organizationId: organization.id,
           active: true,

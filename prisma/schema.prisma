@@ -810,6 +810,7 @@ model Organization {
   projects        Project[]
   departments     Department[]
   organizationFeatures OrganizationFeature[]
+  bankHolidays    BankHoliday[]
   
   @@index([status])
   @@index([plan])
@@ -849,6 +850,21 @@ model OrganizationFeature {
   @@unique([organizationId, featureKey])
   @@index([organizationId])
   @@map("organization_features")
+}
+
+model BankHoliday {
+  id             String       @id @default(uuid()) @map("_id")
+  name           String
+  date           DateTime
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  isRecurring    Boolean      @default(false) // If true, applies every year on same date
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+  @@index([date])
+  @@map("bank_holidays")
 }
 
 model SubscriptionPlan {

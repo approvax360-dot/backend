@@ -27,6 +27,8 @@ import {
   exportTasks,
   importTasks,
   downloadTaskTemplate,
+  notifyMentions,
+  deleteTask,
 } from '../controllers/taskController';
 
 const router = Router();
@@ -105,10 +107,12 @@ router.post('/:id/approve', approveTask);
 router.post('/:id/reject', rejectTask);
 router.post('/:id/resubmit', resubmitTask);
 router.post('/:id/comments', addComment);
+router.post('/:id/comments/mentions', notifyMentions);
 router.post('/import', excelUpload.single('file'), importTasks);
 router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format
 router.delete('/:id/attachments/:attachmentId', deleteAttachment);
 router.delete('/:taskId/attachments/:attachmentId', deleteAttachment); // Alternative route format
+router.delete('/:id', deleteTask); // Delete task (must be after specific routes but before PATCH)
 
 export default router;

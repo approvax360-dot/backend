@@ -1,6 +1,6 @@
 import prisma from '../database';
 import { Task } from '@prisma/client';
-import { addDays, addWeeks, addMonths, isBefore, parseISO, format } from 'date-fns';
+import { addDays, addWeeks, addMonths, isBefore, parseISO, format, getDay, getDate, startOfMonth, subDays } from 'date-fns';
 
 interface RecurrenceRule {
   interval?: number; // e.g., every 2 days, every 3 weeks
@@ -25,22 +25,164 @@ export const parseRecurrenceRule = (ruleString: string | null): RecurrenceRule |
 };
 
 /**
- * Calculate next recurrence date based on type and rule
+ * Check if a date is a working day (not a holiday or non-working Saturday)
  */
-export const calculateNextRecurrenceDate = (
+async function isValidWorkingDay(
+  date: Date,
+  organizationId: string | null
+): Promise<boolean> {
+  const dateStr = format(date, 'yyyy-MM-dd');
+  const dayOfWeek = getDay(date); // 0 = Sunday, 6 = Saturday
+
+  // Sunday is always a holiday
+  if (dayOfWeek === 0) return false;
+
+  if (!organizationId) {
+    // If no organization, only check Sunday
+    return true;
+  }
+
+  // Check if it's a holiday
+  const holidays = await prisma.bankHoliday.findMany({
+    where: {
+      OR: [
+        { organizationId: organizationId },
+        { organizationId: null }, // Global holidays
+      ],
+    },
+  });
+
+  // Check exact date match and recurring holidays
+  for (const holiday of holidays) {
+    const holidayDate = new Date(holiday.date);
+    const holidayDateStr = format(holidayDate, 'yyyy-MM-dd');
+    
+    // Check exact match
+    if (holidayDateStr === dateStr) return false;
+    
+    // Check recurring holidays (same month and day)
+    if (holiday.isRecurring) {
+      const holidayMonth = holidayDate.getMonth();
+      const holidayDay = holidayDate.getDate();
+      if (date.getMonth() === holidayMonth && date.getDate() === holidayDay) {
+        return false;
+      }
+    }
+  }
+
+  // Check Saturday configuration
+  if (dayOfWeek === 6) { // Saturday
+    const org = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { settings: true },
+    });
+
+    let saturdayConfig = 'none';
+    if (org?.settings) {
+      try {
+        const settings = JSON.parse(org.settings);
+        saturdayConfig = settings.saturdayWorking || 'none';
+      } catch {
+        // Invalid JSON, use default
+      }
+    }
+
+    // Reversed logic: config specifies NON-WORKING Saturdays
+    if (saturdayConfig === 'none') return true; // All Saturdays are working
+    if (saturdayConfig === 'all') return false; // All Saturdays are non-working
+
+    if (saturdayConfig === 'alternate') {
+      const monthStart = startOfMonth(date);
+      const daysFromStart = Math.floor((date.getTime() - monthStart.getTime()) / (1000 * 60 * 60 * 24));
+      const weekNumber = Math.floor(daysFromStart / 7);
+      return weekNumber % 2 !== 0; // Odd weeks = working, even weeks = non-working
+    }
+
+    if (saturdayConfig === '2nd_4th') {
+      const dayOfMonth = getDate(date);
+      const monthStart = startOfMonth(date);
+      const firstSaturday = 7 - getDay(monthStart);
+      const saturdayNumber = Math.floor((dayOfMonth - firstSaturday) / 7) + 1;
+      return !(saturdayNumber === 2 || saturdayNumber === 4);
+    }
+  }
+
+  // Monday to Friday are always working days (if not holidays)
+  return true;
+}
+
+/**
+ * Adjust date to working day based on recurrence type
+ * - For daily: skip non-working days (find next working day)
+ * - For others: move to one day prior if non-working
+ */
+async function adjustToWorkingDay(
+  date: Date,
+  recurrenceType: string,
+  organizationId: string | null
+): Promise<Date> {
+  const isValid = await isValidWorkingDay(date, organizationId);
+  
+  if (isValid) {
+    return date;
+  }
+
+  if (recurrenceType === 'daily') {
+    // For daily: skip to next working day
+    let nextDate = addDays(date, 1);
+    let attempts = 0;
+    const maxAttempts = 14; // Don't search more than 2 weeks ahead
+    
+    while (attempts < maxAttempts) {
+      if (await isValidWorkingDay(nextDate, organizationId)) {
+        return nextDate;
+      }
+      nextDate = addDays(nextDate, 1);
+      attempts++;
+    }
+    
+    // Fallback: return original date if no working day found
+    return date;
+  } else {
+    // For weekly/monthly: move to one day prior
+    let adjustedDate = subDays(date, 1);
+    let attempts = 0;
+    const maxAttempts = 7; // Don't search more than a week back
+    
+    while (attempts < maxAttempts) {
+      if (await isValidWorkingDay(adjustedDate, organizationId)) {
+        return adjustedDate;
+      }
+      adjustedDate = subDays(adjustedDate, 1);
+      attempts++;
+    }
+    
+    // Fallback: return original date if no working day found
+    return date;
+  }
+}
+
+/**
+ * Calculate next recurrence date based on type and rule
+ * Now includes working day adjustment based on organization settings
+ */
+export const calculateNextRecurrenceDate = async (
   currentDate: Date,
   recurrenceType: string,
-  rule: RecurrenceRule | null
-): Date | null => {
+  rule: RecurrenceRule | null,
+  organizationId: string | null = null
+): Promise<Date | null> => {
   if (!recurrenceType || recurrenceType === 'none' || !rule) {
     return null;
   }
 
   const interval = rule.interval || 1;
+  let nextDate: Date | null = null;
 
   switch (recurrenceType) {
     case 'daily':
-      return addDays(currentDate, interval);
+      nextDate = addDays(currentDate, interval);
+      break;
 
     case 'weekly':
       // For weekly, we need to find the next occurrence based on weekdays
@@ -49,26 +191,30 @@ export const calculateNextRecurrenceDate = (
           'MO': 1, 'TU': 2, 'WE': 3, 'TH': 4, 'FR': 5, 'SA': 6, 'SU': 0
         };
         
-        let nextDate = addDays(currentDate, 1);
+        let candidateDate = addDays(currentDate, 1);
         let attempts = 0;
         const maxAttempts = 14; // Don't search more than 2 weeks ahead
         
         while (attempts < maxAttempts) {
-          const dayOfWeek = nextDate.getDay();
+          const dayOfWeek = candidateDate.getDay();
           const dayName = Object.keys(weekdayMap).find(key => weekdayMap[key] === dayOfWeek);
           
           if (dayName && rule.weekdays.includes(dayName)) {
-            return nextDate;
+            nextDate = candidateDate;
+            break;
           }
           
-          nextDate = addDays(nextDate, 1);
+          candidateDate = addDays(candidateDate, 1);
           attempts++;
         }
         
-        // Fallback: if no weekday match found, use interval-based weekly
-        return addWeeks(currentDate, interval);
+        if (!nextDate) {
+          nextDate = addWeeks(currentDate, interval);
+        }
+      } else {
+        nextDate = addWeeks(currentDate, interval);
       }
-      return addWeeks(currentDate, interval);
+      break;
 
     case 'monthly':
       // For monthly, add interval months, then adjust to the specified day
@@ -79,13 +225,24 @@ export const calculateNextRecurrenceDate = (
         const month = nextMonth.getMonth();
         const daysInMonth = new Date(year, month + 1, 0).getDate();
         const day = Math.min(rule.monthlyDay, daysInMonth);
-        return new Date(year, month, day);
+        nextDate = new Date(year, month, day);
+      } else {
+        nextDate = nextMonth;
       }
-      return nextMonth;
+      break;
 
     default:
       return null;
   }
+
+  if (!nextDate) return null;
+
+  // Adjust to working day based on recurrence type
+  if (organizationId) {
+    return await adjustToWorkingDay(nextDate, recurrenceType, organizationId);
+  }
+
+  return nextDate;
 };
 
 /**
@@ -140,11 +297,12 @@ export const createRecurringTaskInstance = async (
       durationDays = Math.ceil((baseDueDate.getTime() - baseStartDate.getTime()) / (1000 * 60 * 60 * 24));
     }
 
-    // Calculate new dates based on recurrence
-    const nextRecurrenceDate = calculateNextRecurrenceDate(
+    // Calculate new dates based on recurrence (now includes working day adjustment)
+    const nextRecurrenceDate = await calculateNextRecurrenceDate(
       baseStartDate,
       parentTask.recurrenceType || 'none',
-      rule
+      rule,
+      parentTask.organizationId || null
     );
 
     if (!nextRecurrenceDate) {
@@ -153,7 +311,16 @@ export const createRecurringTaskInstance = async (
 
     const newStartDate = nextRecurrenceDate;
     // ✅ Use durationDays if available (from rule or calculated), otherwise null
-    const newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
+    let newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
+
+    // Adjust due date if it falls on a non-working day
+    if (newDueDate && parentTask.organizationId) {
+      newDueDate = await adjustToWorkingDay(
+        newDueDate,
+        parentTask.recurrenceType || 'none',
+        parentTask.organizationId
+      );
+    }
 
     // Create the new task instance
     const newTask = await prisma.task.create({
@@ -175,10 +342,11 @@ export const createRecurringTaskInstance = async (
         recurrenceRule: parentTask.recurrenceRule,
         parentTaskId: parentTask.id,
         // Calculate next recurrence date for this new instance
-        nextRecurrenceDate: calculateNextRecurrenceDate(
+        nextRecurrenceDate: await calculateNextRecurrenceDate(
           newStartDate,
           parentTask.recurrenceType || 'none',
-          rule
+          rule,
+          parentTask.organizationId || null
         ),
       },
       include: {
@@ -302,10 +470,11 @@ export const processRecurringTasks = async (): Promise<number> => {
           console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
           
           // Still update nextRecurrenceDate to prevent reprocessing
-          const nextDate = calculateNextRecurrenceDate(
+          const nextDate = await calculateNextRecurrenceDate(
             task.nextRecurrenceDate || new Date(),
             task.recurrenceType || 'none',
-            rule
+            rule,
+            task.organizationId || null
           );
           
           if (nextDate) {
@@ -333,10 +502,11 @@ export const processRecurringTasks = async (): Promise<number> => {
         createdCount++;
 
         // Update parent task's next recurrence date
-        const nextDate = calculateNextRecurrenceDate(
+        const nextDate = await calculateNextRecurrenceDate(
           task.nextRecurrenceDate || new Date(),
           task.recurrenceType || 'none',
-          rule
+          rule,
+          task.organizationId || null
         );
 
         if (nextDate) {

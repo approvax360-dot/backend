@@ -41,4 +41,14 @@ coverage/
 *.temp
 .cache/
 
+# Security - SSH keys and deployment keys
+*_deploy_key
+*_deploy_key.pub
+*.pem
+*.key
+id_rsa
+id_ed25519
+*.pub
+!package.json.pub
+
 

@@ -33,12 +33,13 @@ import superAdminRoutes from './routes/superAdmin';
 import subscriptionPlanRoutes from './routes/subscriptionPlans';
 import subscriptionRoutes from './routes/subscriptions';
 import chatRoutes from './routes/chat';
+import bankHolidaysRoutes from './routes/bankHolidays';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3001;
 
 // Create HTTP server for Socket.IO
 const httpServer = createServer(app);
@@ -116,7 +117,7 @@ app.options('*', (req, res) => {
     'https://www.approvax360.cloud',
     'https://approvax360.cloud',
     'http://localhost:5173',
-    'http://localhost:3000',
+    'http://localhost:3001',
     'http://localhost:5174',
   ];
   
@@ -453,6 +454,7 @@ app.use('/api/super-admin', superAdminRoutes);
 app.use('/api/super-admin/subscription-plans', subscriptionPlanRoutes);
 app.use('/api/subscriptions', subscriptionRoutes);
 app.use('/api/chat', chatRoutes);
+app.use('/api/bank-holidays', bankHolidaysRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {

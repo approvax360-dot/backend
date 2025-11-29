@@ -21,6 +21,12 @@ export const requireFeature = (featureKey: string) => {
         isSuperAdmin: req.user?.isSuperAdmin,
       });
 
+      // Super admins bypass feature checks (check before organizationId validation)
+      if (req.user?.isSuperAdmin) {
+        console.log('[Feature Check] BYPASSED: Super admin access');
+        return next();
+      }
+
       if (!organizationId) {
         console.log('[Feature Check] FAILED: No organizationId for user', { userId, email });
         res.status(403).json({ 
@@ -28,12 +34,6 @@ export const requireFeature = (featureKey: string) => {
           debug: { userId, email, hasOrganizationId: false }
         });
         return;
-      }
-
-      // Super admins bypass feature checks
-      if (req.user?.isSuperAdmin) {
-        console.log('[Feature Check] BYPASSED: Super admin access');
-        return next();
       }
 
       const feature = await prisma.organizationFeature.findUnique({

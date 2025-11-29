@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import bcrypt from 'bcryptjs';
 import prisma from '../database';
 
 // Simple token generation - just base64 encode user ID
@@ -174,8 +175,19 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    // Simple password comparison (direct comparison)
-    if (user.password !== password) {
+    // Password comparison with bcrypt support and backward compatibility
+    let passwordValid = false;
+    
+    // Check if stored password is a bcrypt hash (starts with $2a$, $2b$, or $2y$)
+    if (user.password.startsWith('$2')) {
+      // Password is hashed, use bcrypt comparison
+      passwordValid = await bcrypt.compare(password, user.password);
+    } else {
+      // Legacy plaintext password, compare directly (for backward compatibility during migration)
+      passwordValid = user.password === password;
+    }
+    
+    if (!passwordValid) {
       console.log(`Login attempt failed: Password mismatch for ${email}`);
       res.status(401).json({ error: 'Invalid credentials' });
       return;
