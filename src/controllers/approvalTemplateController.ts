@@ -266,8 +266,18 @@ export const deleteTemplate = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    await prisma.approvalTemplate.delete({
-      where: { id },
+    // Delete related stages first, then delete the template
+    // This prevents Prisma relation constraint errors
+    await prisma.$transaction(async (tx) => {
+      // Delete all stages associated with this template
+      await tx.approvalTemplateStage.deleteMany({
+        where: { templateId: id },
+      });
+
+      // Now delete the template
+      await tx.approvalTemplate.delete({
+        where: { id },
+      });
     });
 
     res.json({ message: 'Template deleted successfully' });
