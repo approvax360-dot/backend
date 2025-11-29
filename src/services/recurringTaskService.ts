@@ -276,7 +276,10 @@ export const shouldContinueRecurrence = (
  * Create a new task instance from a recurring task
  */
 export const createRecurringTaskInstance = async (
-  parentTask: Task & { creator: { id: string; name: string; email: string } | null }
+  parentTask: Task & { 
+    creator: { id: string; name: string; email: string } | null;
+    organizationId: string | null;
+  }
 ): Promise<Task | null> => {
   try {
     const rule = parseRecurrenceRule(parentTask.recurrenceRule || null);
@@ -410,7 +413,26 @@ export const processRecurringTasks = async (): Promise<number> => {
         parentTaskId: null, // ✅ Only process parent tasks, not child instances
         status: { not: 'rejected' }, // Don't create instances for rejected tasks
       },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        creatorId: true,
+        assigneeId: true,
+        assigneeType: true,
+        departmentId: true,
+        amount: true,
+        approvalType: true,
+        approvalTemplateId: true,
+        status: true,
+        flagId: true,
+        startDate: true,
+        dueDate: true,
+        recurrenceType: true,
+        recurrenceRule: true,
+        parentTaskId: true,
+        nextRecurrenceDate: true,
+        organizationId: true, // ✅ Include organizationId
         creator: { select: { id: true, name: true, email: true } },
       },
     });
