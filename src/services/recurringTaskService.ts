@@ -25,6 +25,20 @@ export const parseRecurrenceRule = (ruleString: string | null): RecurrenceRule |
 };
 
 /**
+ * Get organizationId from task through relations
+ */
+function getTaskOrganizationId(task: {
+  creator?: { organizationId: string | null } | null;
+  department?: { organizationId: string | null } | null;
+  project?: { organizationId: string | null } | null;
+}): string | null {
+  return task.creator?.organizationId || 
+         task.department?.organizationId || 
+         task.project?.organizationId || 
+         null;
+}
+
+/**
  * Check if a date is a working day (not a holiday or non-working Saturday)
  */
 async function isValidWorkingDay(
@@ -277,8 +291,9 @@ export const shouldContinueRecurrence = (
  */
 export const createRecurringTaskInstance = async (
   parentTask: Task & { 
-    creator: { id: string; name: string; email: string } | null;
-    organizationId: string | null;
+    creator: { id: string; name: string; email: string; organizationId: string | null } | null;
+    department?: { organizationId: string | null } | null;
+    project?: { organizationId: string | null } | null;
   }
 ): Promise<Task | null> => {
   try {
@@ -301,11 +316,12 @@ export const createRecurringTaskInstance = async (
     }
 
     // Calculate new dates based on recurrence (now includes working day adjustment)
+    const organizationId = getTaskOrganizationId(parentTask);
     const nextRecurrenceDate = await calculateNextRecurrenceDate(
       baseStartDate,
       parentTask.recurrenceType || 'none',
       rule,
-      parentTask.organizationId || null
+      organizationId
     );
 
     if (!nextRecurrenceDate) {
@@ -317,11 +333,11 @@ export const createRecurringTaskInstance = async (
     let newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
 
     // Adjust due date if it falls on a non-working day
-    if (newDueDate && parentTask.organizationId) {
+    if (newDueDate && organizationId) {
       newDueDate = await adjustToWorkingDay(
         newDueDate,
         parentTask.recurrenceType || 'none',
-        parentTask.organizationId
+        organizationId
       );
     }
 
@@ -349,7 +365,7 @@ export const createRecurringTaskInstance = async (
           newStartDate,
           parentTask.recurrenceType || 'none',
           rule,
-          parentTask.organizationId || null
+          organizationId
         ),
       },
       include: {
@@ -432,8 +448,9 @@ export const processRecurringTasks = async (): Promise<number> => {
         recurrenceRule: true,
         parentTaskId: true,
         nextRecurrenceDate: true,
-        organizationId: true, // ✅ Include organizationId
-        creator: { select: { id: true, name: true, email: true } },
+        creator: { select: { id: true, name: true, email: true, organizationId: true } },
+        department: { select: { id: true, name: true, organizationId: true } },
+        project: { select: { id: true, name: true, organizationId: true } },
       },
     });
 
@@ -492,11 +509,12 @@ export const processRecurringTasks = async (): Promise<number> => {
           console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
           
           // Still update nextRecurrenceDate to prevent reprocessing
+          const taskOrgId = getTaskOrganizationId(task);
           const nextDate = await calculateNextRecurrenceDate(
             task.nextRecurrenceDate || new Date(),
             task.recurrenceType || 'none',
             rule,
-            task.organizationId || null
+            taskOrgId
           );
           
           if (nextDate) {
@@ -524,11 +542,12 @@ export const processRecurringTasks = async (): Promise<number> => {
         createdCount++;
 
         // Update parent task's next recurrence date
+        const taskOrgId = getTaskOrganizationId(task);
         const nextDate = await calculateNextRecurrenceDate(
           task.nextRecurrenceDate || new Date(),
           task.recurrenceType || 'none',
           rule,
-          task.organizationId || null
+          taskOrgId
         );
 
         if (nextDate) {
