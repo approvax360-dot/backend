@@ -197,12 +197,25 @@ export const importHolidays = async (req: AuthRequest, res: Response): Promise<v
       isRecurring: h.isRecurring || false,
     }));
 
-    await prisma.bankHoliday.createMany({
-      data: holidayData,
-      skipDuplicates: true,
-    });
+    // Replace createMany with individual creates to handle duplicates (MongoDB compatibility)
+    let importedCount = 0;
+    for (const holiday of holidayData) {
+      try {
+        await prisma.bankHoliday.create({
+          data: holiday,
+        });
+        importedCount++;
+      } catch (error: any) {
+        // Ignore duplicate key errors (P2002)
+        if (error.code === 'P2002') {
+          console.log(`Holiday already exists: ${holiday.date}`);
+          continue;
+        }
+        throw error;
+      }
+    }
 
-    res.json({ message: `${holidays.length} holidays imported successfully` });
+    res.json({ message: `${importedCount} holidays imported successfully` });
   } catch (error: any) {
     console.error('Import holidays error:', error);
     res.status(500).json({ error: 'Failed to import holidays' });
