@@ -7,7 +7,8 @@ export enum TaskStatus {
   APPROVED = 'approved',
   REJECTED = 'rejected',
   CANCELLED = 'cancelled',
-  PENDING_APPROVAL = "PENDING_APPROVAL"
+  PENDING_APPROVAL = "PENDING_APPROVAL",
+  OVERDUE = 'overdue'
 }
 
 export enum AssigneeType {

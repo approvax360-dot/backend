@@ -25,20 +25,6 @@ export const parseRecurrenceRule = (ruleString: string | null): RecurrenceRule |
 };
 
 /**
- * Get organizationId from task through relations
- */
-function getTaskOrganizationId(task: {
-  creator?: { organizationId: string | null } | null;
-  department?: { organizationId: string | null } | null;
-  project?: { organizationId: string | null } | null;
-}): string | null {
-  return task.creator?.organizationId || 
-         task.department?.organizationId || 
-         task.project?.organizationId || 
-         null;
-}
-
-/**
  * Check if a date is a working day (not a holiday or non-working Saturday)
  */
 async function isValidWorkingDay(
@@ -290,11 +276,7 @@ export const shouldContinueRecurrence = (
  * Create a new task instance from a recurring task
  */
 export const createRecurringTaskInstance = async (
-  parentTask: Task & { 
-    creator: { id: string; name: string; email: string; organizationId: string | null } | null;
-    department?: { organizationId: string | null } | null;
-    project?: { organizationId: string | null } | null;
-  }
+  parentTask: Task & { creator: { id: string; name: string; email: string } | null }
 ): Promise<Task | null> => {
   try {
     const rule = parseRecurrenceRule(parentTask.recurrenceRule || null);
@@ -316,12 +298,11 @@ export const createRecurringTaskInstance = async (
     }
 
     // Calculate new dates based on recurrence (now includes working day adjustment)
-    const organizationId = getTaskOrganizationId(parentTask);
     const nextRecurrenceDate = await calculateNextRecurrenceDate(
       baseStartDate,
       parentTask.recurrenceType || 'none',
       rule,
-      organizationId
+      parentTask.organizationId || null
     );
 
     if (!nextRecurrenceDate) {
@@ -333,11 +314,11 @@ export const createRecurringTaskInstance = async (
     let newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
 
     // Adjust due date if it falls on a non-working day
-    if (newDueDate && organizationId) {
+    if (newDueDate && parentTask.organizationId) {
       newDueDate = await adjustToWorkingDay(
         newDueDate,
         parentTask.recurrenceType || 'none',
-        organizationId
+        parentTask.organizationId
       );
     }
 
@@ -365,7 +346,7 @@ export const createRecurringTaskInstance = async (
           newStartDate,
           parentTask.recurrenceType || 'none',
           rule,
-          organizationId
+          parentTask.organizationId || null
         ),
       },
       include: {
@@ -429,28 +410,8 @@ export const processRecurringTasks = async (): Promise<number> => {
         parentTaskId: null, // ✅ Only process parent tasks, not child instances
         status: { not: 'rejected' }, // Don't create instances for rejected tasks
       },
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        creatorId: true,
-        assigneeId: true,
-        assigneeType: true,
-        departmentId: true,
-        amount: true,
-        approvalType: true,
-        approvalTemplateId: true,
-        status: true,
-        flagId: true,
-        startDate: true,
-        dueDate: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        parentTaskId: true,
-        nextRecurrenceDate: true,
-        creator: { select: { id: true, name: true, email: true, organizationId: true } },
-        department: { select: { id: true, name: true, organizationId: true } },
-        project: { select: { id: true, name: true, organizationId: true } },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
       },
     });
 
@@ -509,12 +470,11 @@ export const processRecurringTasks = async (): Promise<number> => {
           console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
           
           // Still update nextRecurrenceDate to prevent reprocessing
-          const taskOrgId = getTaskOrganizationId(task);
           const nextDate = await calculateNextRecurrenceDate(
             task.nextRecurrenceDate || new Date(),
             task.recurrenceType || 'none',
             rule,
-            taskOrgId
+            task.organizationId || null
           );
           
           if (nextDate) {
@@ -542,12 +502,11 @@ export const processRecurringTasks = async (): Promise<number> => {
         createdCount++;
 
         // Update parent task's next recurrence date
-        const taskOrgId = getTaskOrganizationId(task);
         const nextDate = await calculateNextRecurrenceDate(
           task.nextRecurrenceDate || new Date(),
           task.recurrenceType || 'none',
           rule,
-          taskOrgId
+          task.organizationId || null
         );
 
         if (nextDate) {

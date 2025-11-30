@@ -310,6 +310,25 @@ export const notifyStatusChange = async (
 };
 
 /**
+ * Helper to create task overdue notification
+ */
+export const notifyTaskOverdue = async (
+  userId: string,
+  taskId: string,
+  taskTitle: string,
+  io?: any
+) => {
+  return createNotification({
+    userId,
+    type: NotificationTypes.TASK_OVERDUE,
+    title: 'Task Overdue',
+    message: `Task "${taskTitle}" is now overdue`,
+    link: `/tasks/${taskId}`,
+    metadata: { taskId },
+  }, io);
+};
+
+/**
  * Emit notification via socket.io (if available)
  */
 export const emitNotification = (io: any, userId: string, notification: any) => {

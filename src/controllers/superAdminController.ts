@@ -1,5 +1,4 @@
 import { Response } from 'express';
-import bcrypt from 'bcryptjs';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { getPlanLimits } from '../services/subscriptionPlans';
@@ -284,13 +283,11 @@ export const createOrganization = async (
     let adminUser = null;
     if (adminName && adminEmail && adminPassword) {
       try {
-        // Hash password before storing
-        const hashedPassword = await bcrypt.hash(adminPassword, 10);
         adminUser = await prisma.user.create({
           data: {
             name: adminName,
             email: adminEmail,
-            password: hashedPassword,
+            password: adminPassword, // TODO: Hash password properly
             role: 'admin',
             organizationId: organization.id,
             active: true,
@@ -617,15 +614,12 @@ export const createOrganizationAdmin = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Hash password before storing
-    const hashedPassword = await bcrypt.hash(password, 10);
-
     // Create admin user
     const adminUser = await prisma.user.create({
       data: {
         name,
         email,
-        password: hashedPassword,
+        password, // TODO: Hash password properly
         role: 'admin',
         organizationId: id,
         active: true,
@@ -717,8 +711,7 @@ export const updateOrganizationAdmin = async (req: AuthRequest, res: Response): 
         res.status(400).json({ error: 'Password must be at least 6 characters long' });
         return;
       }
-      // Hash password before storing
-      updateData.password = await bcrypt.hash(password, 10);
+      updateData.password = password; // TODO: Hash password properly
     }
 
     // Update admin user

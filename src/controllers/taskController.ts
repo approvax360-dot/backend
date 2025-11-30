@@ -1101,15 +1101,10 @@ export const deleteAttachment = async (req: AuthRequest, res: Response): Promise
 export const forwardTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { toUserId, remark } = req.body;
+    const { toUserId } = req.body;
 
     if (!toUserId) {
       res.status(400).json({ error: 'toUserId is required' });
-      return;
-    }
-
-    if (!remark || remark.trim() === '') {
-      res.status(400).json({ error: 'Remark is required when forwarding a task' });
       return;
     }
 
@@ -1196,15 +1191,6 @@ export const forwardTask = async (req: AuthRequest, res: Response): Promise<void
         oldValue: oldAssigneeName,
         newValue: targetUser.name,
         description: `Task forwarded from ${oldAssigneeName} to ${targetUser.name}`,
-      },
-    });
-
-    // Create comment with the remark
-    await prisma.comment.create({
-      data: {
-        taskId: id,
-        userId: req.user!.userId,
-        content: `Forwarded to ${targetUser.name}: ${remark.trim()}`,
       },
     });
 

@@ -37,9 +37,10 @@ import bankHolidaysRoutes from './routes/bankHolidays';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
+import { updateOverdueTasks } from './services/overdueTaskService';
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 3000;
 
 // Create HTTP server for Socket.IO
 const httpServer = createServer(app);
@@ -117,7 +118,7 @@ app.options('*', (req, res) => {
     'https://www.approvax360.cloud',
     'https://approvax360.cloud',
     'http://localhost:5173',
-    'http://localhost:3001',
+    'http://localhost:3000',
     'http://localhost:5174',
   ];
   
@@ -546,6 +547,20 @@ cron.schedule('0 2 * * *', async () => {
   timezone: 'UTC'
 });
 
+// Set up overdue tasks cron job
+// Runs daily at 3:00 AM UTC (after recurring tasks)
+cron.schedule('0 3 * * *', async () => {
+  console.log('[Cron] Starting overdue tasks update...');
+  try {
+    const updatedCount = await updateOverdueTasks(io);
+    console.log(`[Cron] Overdue tasks updated. Marked ${updatedCount} tasks as overdue.`);
+  } catch (error) {
+    console.error('[Cron] Error updating overdue tasks:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
 // Also run on server start (for testing and immediate processing)
 if (process.env.NODE_ENV === 'development') {
   console.log('[Dev] Running initial recurring tasks check...');
@@ -553,6 +568,13 @@ if (process.env.NODE_ENV === 'development') {
     console.log(`[Dev] Initial check complete. Created ${count} instances.`);
   }).catch(err => {
     console.error('[Dev] Error in initial recurring tasks check:', err);
+  });
+
+  console.log('[Dev] Running initial overdue tasks check...');
+  updateOverdueTasks(io).then(count => {
+    console.log(`[Dev] Initial overdue check complete. Updated ${count} tasks.`);
+  }).catch(err => {
+    console.error('[Dev] Error in initial overdue tasks check:', err);
   });
 }
 
@@ -573,6 +595,7 @@ const startServer = async () => {
     console.log('  - /api/task-folders');
     console.log('  - /api/personal-tasks ✅');
     console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
+    console.log('  - Overdue tasks cron job: Daily at 3:00 AM UTC ⏰');
     console.log('');
     
     httpServer.listen(PORT, () => {
