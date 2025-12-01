@@ -30,7 +30,7 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
         },
         // Filter out tasks with null creatorId (required for activity log and relation)
         creatorId: {
-          not: null
+          not: null as any  // Type assertion for Prisma compatibility
         }
       },
       include: {
@@ -71,7 +71,8 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
       }
 
       // Send notification to assignee if exists
-      if (task.assigneeId && task.assignee) {
+      // Note: We only need assigneeId for notification, assignee relation is optional
+      if (task.assigneeId) {
         try {
           await notifyTaskOverdue(
             task.assigneeId,
