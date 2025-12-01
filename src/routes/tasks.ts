@@ -15,6 +15,7 @@ import {
   updateTask,
   updateTaskStatus,
   getApprovalBucket,
+  getTaskCounts,
   addComment,
   getResubmissionTasks,
   resubmitTask,
@@ -86,6 +87,7 @@ const excelUpload = multer({
   },
 });
 
+router.get('/counts', getTaskCounts);
 router.get('/approval/bucket', requireFeature('approval_bucket'), getApprovalBucket);
 router.get('/resubmission', getResubmissionTasks);
 router.get('/waiting-on', getWaitingOnTasks);

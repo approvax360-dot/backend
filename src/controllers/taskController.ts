@@ -879,16 +879,28 @@ export const getTaskTimeline = async (req: AuthRequest, res: Response): Promise<
       });
     });
 
+    // Deduplicate timeline items by id to prevent duplicates
+    const uniqueTimelineMap = new Map<string, any>();
+    timeline.forEach((item) => {
+      // Use id as key, or create a composite key if id might be missing
+      const key = item.id || `${item.action}-${item.timestamp}-${item.user?.id}`;
+      if (!uniqueTimelineMap.has(key)) {
+        uniqueTimelineMap.set(key, item);
+      }
+    });
+
+    const uniqueTimeline = Array.from(uniqueTimelineMap.values());
+
     // Sort by timestamp and ensure dates are properly serialized
-    timeline.sort((a, b) => {
+    uniqueTimeline.sort((a, b) => {
       const dateA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
       const dateB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
       if (isNaN(dateA) || isNaN(dateB)) return 0;
-      return dateB - dateA;
+      return dateB - dateA; // Most recent first
     });
 
     // Serialize all dates to ISO strings
-    const serializedTimeline = timeline.map((item) => ({
+    const serializedTimeline = uniqueTimeline.map((item) => ({
       ...item,
       timestamp: item.timestamp ? new Date(item.timestamp).toISOString() : null,
     }));
@@ -1101,7 +1113,7 @@ export const deleteAttachment = async (req: AuthRequest, res: Response): Promise
 export const forwardTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { toUserId } = req.body;
+    const { toUserId, instruction } = req.body; // Add instruction parameter
 
     if (!toUserId) {
       res.status(400).json({ error: 'toUserId is required' });
@@ -1193,6 +1205,22 @@ export const forwardTask = async (req: AuthRequest, res: Response): Promise<void
         description: `Task forwarded from ${oldAssigneeName} to ${targetUser.name}`,
       },
     });
+
+    // Create comment with instruction if provided
+    if (instruction && instruction.trim()) {
+      try {
+        await prisma.comment.create({
+          data: {
+            taskId: id,
+            userId: req.user!.userId,
+            content: `**Forwarding instructions:** ${instruction.trim()}`,
+          },
+        });
+      } catch (error) {
+        console.error('Failed to create forwarding instruction comment:', error);
+        // Don't fail the forward operation if comment creation fails
+      }
+    }
 
     // Send notification to new assignee
     try {
@@ -1374,7 +1402,7 @@ export const approveTask = async (req: AuthRequest, res: Response): Promise<void
 export const rejectTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { forwardToUserId, reason } = req.body;
+    const { forwardToUserId, reason, rejectionType } = req.body;
 
     // Get task before rejection
     const taskBefore = await prisma.task.findUnique({
@@ -1390,7 +1418,14 @@ export const rejectTask = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     const io = req.app.get('io');
-    const result = await processRejection(id, req.user!.userId, forwardToUserId, reason, io);
+    const result = await processRejection(
+      id, 
+      req.user!.userId, 
+      forwardToUserId, 
+      reason, 
+      rejectionType || 'reject',
+      io
+    );
 
     if (!result.success) {
       res.status(400).json({ error: result.error });
@@ -1511,7 +1546,7 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
       where: {
         creatorId: userId,
         assigneeId: { not: null },
-        status: { notIn: ['completed', 'rejected'] },
+        status: { notIn: ['completed', 'rejected', 'pending_approval'] }, // Exclude pending_approval
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -1562,13 +1597,15 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
       orderBy: { task: { createdAt: 'desc' } }, // Order by task creation date instead of TaskApprover.createdAt
     });
 
-    // Filter to only include tasks that are still active (not completed)
+    // Filter to only include tasks that are still active (not completed, rejected, or pending_approval)
     // IMPORTANT: Don't filter by current assignee - user should see tasks they forwarded
     // even if admin forwarded it to someone else, because ultimately X needs to review
+    // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
     const waitingOnItemsFromForwarded = forwardedNodes
       .filter((node) => {
         const status = node.task.status;
-        return status !== 'completed' && status !== 'rejected';
+        // Exclude completed, rejected, AND pending_approval (those go to approval bucket only)
+        return status !== 'completed' && status !== 'rejected' && status !== 'pending_approval';
       })
       .map((node) => ({
         id: node.id,
@@ -1608,11 +1645,14 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
     }));
 
     // NEW: Map pending approver tasks to waiting-on format
-    // Filter to only include tasks that are pending approval (not completed/rejected)
+    // Filter to only include tasks that are 'open' or 'in_progress' where user is approver
+    // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
     const waitingOnItemsFromApprovers = pendingApproverRecords
       .filter((approverRecord) => {
         const status = approverRecord.task.status;
-        return status === 'pending_approval' || status === 'in_progress';
+        // Only show tasks that are 'open' or 'in_progress' where user is approver
+        // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
+        return status === 'open' || status === 'in_progress';
       })
       .map((approverRecord) => ({
         id: `approver-${approverRecord.id}`, // Use a unique ID format for approver tasks
@@ -2285,6 +2325,119 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
   }
 };
 
+// Get task counts for badges (approval bucket, waiting on, resubmission)
+export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Approval bucket count (pending approvals) - only for tasks in approval workflow
+    const approvalBucketCount = await prisma.taskApprover.count({
+      where: {
+        approverUserId: userId,
+        status: 'pending',
+        task: {
+          status: { in: ['pending_approval', 'completed'] }, // Only tasks submitted for approval
+        },
+      },
+    });
+
+    // Waiting on count - must match getWaitingOnTasks logic:
+    // 1. Tasks forwarded by user (excluding pending_approval)
+    // 2. Tasks created by user and assigned (excluding pending_approval and those with nodes)
+    // 3. Tasks where user is pending approver with status 'open' or 'in_progress'
+    
+    // Count 1: Forwarded tasks (count unique task IDs, not all nodes)
+    // This matches getWaitingOnTasks which deduplicates by task ID
+    const forwardedNodesForCount = await prisma.taskNode.findMany({
+      where: {
+        fromUserId: userId,
+        task: {
+          status: { notIn: ['completed', 'rejected', 'pending_approval'] },
+        },
+      },
+      select: { taskId: true },
+    });
+
+    // Deduplicate by taskId (same logic as getWaitingOnTasks)
+    const uniqueForwardedTaskIds = new Set(forwardedNodesForCount.map(n => n.taskId));
+    const forwardedCount = uniqueForwardedTaskIds.size;
+
+    // Count 2: Tasks created by user and assigned (excluding those with forwarding nodes)
+    const allAssignedTasksForCount = await prisma.task.findMany({
+      where: {
+        creatorId: userId,
+        assigneeId: { not: null },
+        status: { notIn: ['completed', 'rejected', 'pending_approval'] },
+      },
+      select: { id: true },
+    });
+
+    // Get task IDs that have nodes (forwarded tasks) - exclude these
+    let taskIdsWithNodesForCount = new Set<string>();
+    if (allAssignedTasksForCount.length > 0) {
+      const tasksWithNodes = await prisma.taskNode.findMany({
+        where: {
+          taskId: { in: allAssignedTasksForCount.map(t => t.id) },
+        },
+        select: { taskId: true },
+      });
+      taskIdsWithNodesForCount = new Set(tasksWithNodes.map(n => n.taskId));
+    }
+
+    // Count 2: Tasks created by user and assigned (excluding those with forwarding nodes)
+    // Filtered list is used in deduplication below
+
+    // Count 3: Tasks where user is pending approver with status 'open' or 'in_progress'
+    // Fetch approver tasks to get task IDs for deduplication
+    const approverTasks = await prisma.taskApprover.findMany({
+      where: {
+        approverUserId: userId,
+        status: 'pending',
+        task: {
+          status: { in: ['open', 'in_progress'] },
+        },
+      },
+      select: { taskId: true },
+    });
+
+    // Combine counts and deduplicate by task ID (matching getWaitingOnTasks logic)
+    // There might be overlaps between forwarded/assigned and approver tasks
+    // So we need to count unique task IDs across all three categories
+    const allWaitingOnTaskIds = new Set<string>();
+    
+    // Add unique forwarded task IDs
+    uniqueForwardedTaskIds.forEach(taskId => allWaitingOnTaskIds.add(taskId));
+    
+    // Add assigned task IDs (already filtered to exclude those with nodes)
+    allAssignedTasksForCount
+      .filter(task => !taskIdsWithNodesForCount.has(task.id))
+      .forEach(task => allWaitingOnTaskIds.add(task.id));
+    
+    // Add approver task IDs
+    approverTasks.forEach(approver => allWaitingOnTaskIds.add(approver.taskId));
+    
+    const waitingOnCount = allWaitingOnTaskIds.size;
+
+    // Resubmission count (tasks requiring resubmission assigned to user)
+    const resubmissionCount = await prisma.task.count({
+      where: {
+        requiresResubmission: true,
+        assigneeId: userId,
+        status: { in: ['open', 'in_progress'] },
+      },
+    });
+
+    res.json({
+      approvalBucket: approvalBucketCount,
+      waitingOn: waitingOnCount,
+      resubmission: resubmissionCount,
+    });
+  } catch (error: any) {
+    console.error('Get task counts error:', error);
+    res.status(500).json({ error: 'Failed to fetch task counts' });
+  }
+};
+
 export const getApprovalBucket = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { all } = req.query;
@@ -2294,6 +2447,11 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
     // Otherwise, return only pending (default behavior for backward compatibility)
     const whereClause: any = {
       approverUserId: userId,
+      // Only show tasks that have been submitted for approval (pending_approval) or completed
+      // Remove 'in_progress' - tasks should only enter approval workflow when completed/submitted
+      task: {
+        status: { in: ['pending_approval', 'completed'] },
+      },
     };
 
     if (all !== 'true') {

@@ -27,6 +27,10 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
         // Exclude tasks already marked as overdue
         NOT: {
           status: 'overdue'
+        },
+        // Filter out tasks with null creatorId (required for activity log and relation)
+        creatorId: {
+          not: null
         }
       },
       include: {

@@ -42,6 +42,10 @@ router.delete('/folders/:id', deleteFolder);
 router.get('/project/:projectId/type/:documentTypeId', getDocumentsByProjectAndType);
 router.get('/type/:documentTypeId', getDocumentsByProjectAndType); // Allow fetching without project
 router.get('/folders/:folderId/documents', getDocumentsByFolder); // Legacy route
+// Handle /templates route before /:id to prevent matching "templates" as an ID
+router.get('/templates', (req, res) => {
+  res.status(404).json({ error: 'Document templates route not found. Use /admin/templates for approval templates.' });
+});
 router.get('/:id', getDocumentById);
 router.post('/', createDocument);
 router.put('/:id', updateDocument);
