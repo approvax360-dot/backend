@@ -286,7 +286,16 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
             rule,
             req.user?.organizationId || null
           );
+          
+          // Ensure nextRecurrenceDate is set for recurring tasks
+          if (!calculatedNextRecurrenceDate) {
+            console.warn(`[Create Task] Failed to calculate nextRecurrenceDate for recurring task. RecurrenceType: ${recurrenceType}, Rule: ${JSON.stringify(rule)}`);
+          }
+        } else {
+          console.warn('[Create Task] Invalid baseDate for recurring task calculation');
         }
+      } else {
+        console.warn('[Create Task] Failed to parse recurrenceRule for recurring task');
       }
     }
 
@@ -421,13 +430,44 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize } = req.query;
+
+    // Parse pagination params
+    const pageNum = parseInt(page as string, 10) || 1;
+    const pageSizeNum = Math.min(parseInt(pageSize as string, 10) || 50, 100); // Default 50, max 100
+    const skip = (pageNum - 1) * pageSizeNum;
 
     // Build role-based access filter
     const accessFilter = await buildTaskAccessFilter(req);
 
     const where: any = {};
-    if (status) where.status = status;
+    
+    // Handle status filter - exclude 'completed' by default unless explicitly requested
+    // This ensures pagination shows full 50 tasks when completed are hidden
+    if (status) {
+      if (Array.isArray(status)) {
+        // If array includes 'completed', use as-is; otherwise filter it out
+        if (status.includes('completed')) {
+          where.status = { in: status };
+        } else {
+          // Filter out 'completed' from the array
+          const filteredStatus = status.filter((s: string) => s !== 'completed');
+          where.status = filteredStatus.length > 0 ? { in: filteredStatus } : { not: 'completed' };
+        }
+      } else {
+        // Single status value
+        if (status === 'completed') {
+          where.status = status;
+        } else {
+          // Use the status as-is (it's not 'completed')
+          where.status = status;
+        }
+      }
+    } else {
+      // No status filter - exclude completed by default
+      where.status = { not: 'completed' };
+    }
+    
     if (assigneeId) where.assigneeId = assigneeId;
     if (creatorId) where.creatorId = creatorId;
     if (projectId) where.projectId = projectId;
@@ -480,8 +520,16 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       ],
     };
 
+    // Get total count for pagination (before applying skip/take)
+    const totalCount = await prisma.task.count({
+      where: whereWithValidCreator,
+    });
+
+    // Fetch tasks with pagination
     const tasks = await prisma.task.findMany({
       where: whereWithValidCreator,
+      skip,
+      take: pageSizeNum,
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
@@ -497,16 +545,6 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
             approver: { select: { id: true, name: true, email: true } },
           },
         },
-        comments: {
-          select: {
-            id: true,
-            content: true,
-            createdAt: true,
-            user: { select: { id: true, name: true, email: true } },
-          },
-          take: 1,
-          orderBy: { createdAt: 'desc' },
-        },
         _count: {
           select: {
             approvers: true,
@@ -517,61 +555,94 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       orderBy: { createdAt: 'desc' },
     });
 
-    // Add pending approvers count and latest comment manually (MongoDB doesn't support where in _count)
-    const tasksWithCounts = await Promise.all(
-      tasks.map(async (task) => {
-        const pendingApproversCount = await prisma.taskApprover.count({
-          where: {
-            taskId: task.id,
-            status: 'pending',
-          },
-        });
-        
-        // Get latest comment
-        const latestComment = await prisma.comment.findFirst({
-          where: { taskId: task.id },
-          orderBy: { createdAt: 'desc' },
-          include: {
-            user: { select: { id: true, name: true, email: true } },
-          },
-        });
-        
-        return {
-          ...task,
-          // Include flag name for frontend (frontend expects flag as string name, not object)
-          flag: task.flag?.name || null, // Convert flag object to flag name string
-          // Ensure dates are properly serialized as date-only strings (YYYY-MM-DD)
-          createdAt: task.createdAt ? new Date(task.createdAt).toISOString() : null,
-          updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
-          startDate: task.startDate ? (() => {
-            const d = new Date(task.startDate);
-            const year = d.getFullYear();
-            const month = String(d.getMonth() + 1).padStart(2, '0');
-            const day = String(d.getDate()).padStart(2, '0');
-            return `${year}-${month}-${day}`;
-          })() : null,
-          dueDate: task.dueDate ? (() => {
-            const d = new Date(task.dueDate);
-            const year = d.getFullYear();
-            const month = String(d.getMonth() + 1).padStart(2, '0');
-            const day = String(d.getDate()).padStart(2, '0');
-            return `${year}-${month}-${day}`;
-          })() : null,
-          latestComment: latestComment ? {
-            id: latestComment.id,
-            content: latestComment.content,
-            createdAt: latestComment.createdAt ? new Date(latestComment.createdAt).toISOString() : null,
-            user: latestComment.user,
-          } : null,
-          _count: {
-            ...task._count,
-            pendingApprovers: pendingApproversCount,
-          },
-        };
-      })
-    );
+    // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
+    const taskIds = tasks.map(t => t.id);
+    const allComments = taskIds.length > 0 ? await prisma.comment.findMany({
+      where: {
+        taskId: { in: taskIds },
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    }) : [];
 
-    res.json(tasksWithCounts);
+    // Group comments by taskId and get the latest one for each task
+    const latestCommentsMap = new Map<string, typeof allComments[0]>();
+    allComments.forEach(comment => {
+      if (!latestCommentsMap.has(comment.taskId)) {
+        latestCommentsMap.set(comment.taskId, comment);
+      }
+    });
+
+    // OPTIMIZATION: Batch fetch all pending approvers and count in JavaScript
+    // (MongoDB/Prisma groupBy may not work, so we fetch all and count)
+    const allPendingApprovers = taskIds.length > 0 ? await prisma.taskApprover.findMany({
+      where: {
+        taskId: { in: taskIds },
+        status: 'pending',
+      },
+      select: {
+        taskId: true,
+      },
+    }) : [];
+
+    // Create a map for quick lookup - count pending approvers per task
+    const pendingApproversMap = new Map<string, number>();
+    allPendingApprovers.forEach(approver => {
+      const currentCount = pendingApproversMap.get(approver.taskId) || 0;
+      pendingApproversMap.set(approver.taskId, currentCount + 1);
+    });
+
+    // Map tasks with pre-fetched data (no more N+1 queries!)
+    const tasksWithCounts = tasks.map((task) => {
+      const latestComment = latestCommentsMap.get(task.id);
+      const pendingApproversCount = pendingApproversMap.get(task.id) || 0;
+      
+      return {
+        ...task,
+        // Include flag name for frontend (frontend expects flag as string name, not object)
+        flag: task.flag?.name || null, // Convert flag object to flag name string
+        // Ensure dates are properly serialized as date-only strings (YYYY-MM-DD)
+        createdAt: task.createdAt ? new Date(task.createdAt).toISOString() : null,
+        updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
+        startDate: task.startDate ? (() => {
+          const d = new Date(task.startDate);
+          const year = d.getFullYear();
+          const month = String(d.getMonth() + 1).padStart(2, '0');
+          const day = String(d.getDate()).padStart(2, '0');
+          return `${year}-${month}-${day}`;
+        })() : null,
+        dueDate: task.dueDate ? (() => {
+          const d = new Date(task.dueDate);
+          const year = d.getFullYear();
+          const month = String(d.getMonth() + 1).padStart(2, '0');
+          const day = String(d.getDate()).padStart(2, '0');
+          return `${year}-${month}-${day}`;
+        })() : null,
+        latestComment: latestComment ? {
+          id: latestComment.id,
+          content: latestComment.content,
+          createdAt: latestComment.createdAt ? new Date(latestComment.createdAt).toISOString() : null,
+          user: latestComment.user,
+        } : null,
+        _count: {
+          ...task._count,
+          pendingApprovers: pendingApproversCount,
+        },
+      };
+    });
+
+    // Return paginated response
+    res.json({
+      tasks: tasksWithCounts,
+      pagination: {
+        page: pageNum,
+        pageSize: pageSizeNum,
+        total: totalCount,
+        totalPages: Math.ceil(totalCount / pageSizeNum),
+      },
+    });
   } catch (error: any) {
     console.error('Get tasks error:', error);
     console.error('Error details:', error.message, error.stack);
@@ -3092,7 +3163,11 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
  */
 export const testRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const now = new Date();
+    now.setHours(0, 0, 0, 0);
+    
     console.log('[Test Recurring] Manual trigger started at:', new Date().toISOString());
+    console.log('[Test Recurring] Current date (UTC midnight):', now.toISOString());
     
     // Get count of recurring tasks before processing
     const recurringTasksBefore = await prisma.task.count({
@@ -3103,6 +3178,52 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     });
     
     console.log(`[Test Recurring] Found ${recurringTasksBefore} parent recurring tasks`);
+    
+    // Get ALL recurring tasks with details for debugging
+    const allRecurringTasks = await prisma.task.findMany({
+      where: {
+        recurrenceType: { not: null, notIn: ['none', ''] },
+        parentTaskId: null,
+      },
+      select: {
+        id: true,
+        title: true,
+        recurrenceType: true,
+        recurrenceRule: true,
+        nextRecurrenceDate: true,
+        startDate: true,
+        status: true,
+        createdAt: true,
+      },
+      take: 20,
+    });
+    
+    // Get tasks with nextRecurrenceDate due today or past
+    const dueTasks = await prisma.task.findMany({
+      where: {
+        recurrenceType: { not: null, notIn: ['none', ''] },
+        parentTaskId: null,
+        nextRecurrenceDate: { lte: now },
+        status: { not: 'rejected' },
+      },
+      select: {
+        id: true,
+        title: true,
+        recurrenceType: true,
+        nextRecurrenceDate: true,
+        status: true,
+      },
+      take: 10,
+    });
+    
+    console.log(`[Test Recurring] Tasks due for recurrence:`, dueTasks.length);
+    console.log(`[Test Recurring] All recurring tasks:`, allRecurringTasks.map(t => ({
+      id: t.id,
+      title: t.title,
+      recurrenceType: t.recurrenceType,
+      nextRecurrenceDate: t.nextRecurrenceDate,
+      hasNextDate: !!t.nextRecurrenceDate,
+    })));
     
     // Process recurring tasks
     const createdCount = await processRecurringTasks();
@@ -3115,24 +3236,7 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
       },
     });
     
-    // Get tasks with nextRecurrenceDate due today or past
-    const dueTasks = await prisma.task.findMany({
-      where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
-        parentTaskId: null,
-        nextRecurrenceDate: { lte: new Date() },
-      },
-      select: {
-        id: true,
-        title: true,
-        recurrenceType: true,
-        nextRecurrenceDate: true,
-      },
-      take: 10,
-    });
-    
     console.log(`[Test Recurring] Created ${createdCount} instances`);
-    console.log(`[Test Recurring] Tasks due for recurrence:`, dueTasks.length);
     
     res.json({
       success: true,
@@ -3142,6 +3246,17 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
       recurringTasksAfter,
       dueTasks: dueTasks.length,
       dueTasksDetails: dueTasks,
+      allRecurringTasks: allRecurringTasks.map(t => ({
+        id: t.id,
+        title: t.title,
+        recurrenceType: t.recurrenceType,
+        nextRecurrenceDate: t.nextRecurrenceDate,
+        startDate: t.startDate,
+        status: t.status,
+        hasNextRecurrenceDate: !!t.nextRecurrenceDate,
+        isDue: t.nextRecurrenceDate ? new Date(t.nextRecurrenceDate) <= now : false,
+      })),
+      currentDate: now.toISOString(),
       timestamp: new Date().toISOString(),
     });
   } catch (error: any) {

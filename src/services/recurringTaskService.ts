@@ -424,6 +424,8 @@ export const processRecurringTasks = async (): Promise<number> => {
     const now = new Date();
     now.setHours(0, 0, 0, 0);
 
+    console.log(`[Recurring Tasks] Processing at ${now.toISOString()}`);
+
     // Find all tasks with recurrence that are due today or in the past
     // Only process parent tasks (not child instances)
     const recurringTasks = await prisma.task.findMany({
@@ -455,77 +457,122 @@ export const processRecurringTasks = async (): Promise<number> => {
       },
     });
 
+    console.log(`[Recurring Tasks] Found ${recurringTasks.length} tasks to process`);
+
     let createdCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
 
     for (const task of recurringTasks) {
-      const rule = parseRecurrenceRule(task.recurrenceRule || null);
-      
-      if (!rule) continue;
-
-      // Count existing child tasks to check occurrence limit
-      const childTasksCount = await prisma.task.count({
-        where: { parentTaskId: task.id },
-      });
-
-      if (!shouldContinueRecurrence(rule, childTasksCount)) {
-        // Recurrence has ended, update parent task
-        // Preserve updatedAt when clearing recurrence
-        const currentTask = await prisma.task.findUnique({
-          where: { id: task.id },
-          select: { updatedAt: true },
-        });
+      try {
+        const rule = parseRecurrenceRule(task.recurrenceRule || null);
         
-        await prisma.task.update({
-          where: { id: task.id },
-          data: {
-            recurrenceType: null,
-            recurrenceRule: null,
-            nextRecurrenceDate: null,
-            updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
-          },
-        });
-        continue;
-      }
+        if (!rule) {
+          console.warn(`[Recurring Tasks] Task ${task.id} has invalid recurrenceRule. Skipping.`);
+          skippedCount++;
+          continue;
+        }
 
-      // ✅ Check for duplicate instance before creating
-      // Prevent creating multiple instances for the same nextRecurrenceDate
-      const targetDate = task.nextRecurrenceDate || task.startDate;
-      if (targetDate) {
-        const dateStart = new Date(targetDate);
-        dateStart.setHours(0, 0, 0, 0);
-        const dateEnd = new Date(targetDate);
-        dateEnd.setHours(23, 59, 59, 999);
-
-        const existingInstance = await prisma.task.findFirst({
-          where: {
-            parentTaskId: task.id,
-            startDate: {
-              gte: dateStart,
-              lte: dateEnd,
-            },
-          },
+        // Count existing child tasks to check occurrence limit
+        const childTasksCount = await prisma.task.count({
+          where: { parentTaskId: task.id },
         });
 
-        if (existingInstance) {
-          console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
+        if (!shouldContinueRecurrence(rule, childTasksCount)) {
+          // Recurrence has ended, update parent task
+          // Preserve updatedAt when clearing recurrence
+          const currentTask = await prisma.task.findUnique({
+            where: { id: task.id },
+            select: { updatedAt: true },
+          });
           
+          await prisma.task.update({
+            where: { id: task.id },
+            data: {
+              recurrenceType: null,
+              recurrenceRule: null,
+              nextRecurrenceDate: null,
+              updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
+            },
+          });
+          continue;
+        }
+
+        // ✅ Check for duplicate instance before creating
+        // Prevent creating multiple instances for the same nextRecurrenceDate
+        const targetDate = task.nextRecurrenceDate || task.startDate;
+        if (targetDate) {
+          const dateStart = new Date(targetDate);
+          dateStart.setHours(0, 0, 0, 0);
+          const dateEnd = new Date(targetDate);
+          dateEnd.setHours(23, 59, 59, 999);
+
+          const existingInstance = await prisma.task.findFirst({
+            where: {
+              parentTaskId: task.id,
+              startDate: {
+                gte: dateStart,
+                lte: dateEnd,
+              },
+            },
+          });
+
+          if (existingInstance) {
+            console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
+            
+            // Get organizationId from relations
+            const organizationId = getTaskOrganizationId(task);
+            
+            // Still update nextRecurrenceDate to prevent reprocessing
+            const nextDate = await calculateNextRecurrenceDate(
+              task.nextRecurrenceDate || new Date(),
+              task.recurrenceType || 'none',
+              rule,
+              organizationId
+            );
+            
+            if (nextDate) {
+              const currentTask = await prisma.task.findUnique({
+                where: { id: task.id },
+                select: { updatedAt: true },
+              });
+              
+              await prisma.task.update({
+                where: { id: task.id },
+                data: {
+                  nextRecurrenceDate: nextDate,
+                  updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
+                },
+              });
+            }
+            continue;
+          }
+        }
+
+        // Create new instance
+        const newTask = await createRecurringTaskInstance(task as any);
+
+        if (newTask) {
+          createdCount++;
+
           // Get organizationId from relations
           const organizationId = getTaskOrganizationId(task);
-          
-          // Still update nextRecurrenceDate to prevent reprocessing
+
+          // Update parent task's next recurrence date
           const nextDate = await calculateNextRecurrenceDate(
             task.nextRecurrenceDate || new Date(),
             task.recurrenceType || 'none',
             rule,
             organizationId
           );
-          
+
           if (nextDate) {
+            // ✅ Preserve original updatedAt when updating system field
             const currentTask = await prisma.task.findUnique({
               where: { id: task.id },
               select: { updatedAt: true },
             });
-            
+
             await prisma.task.update({
               where: { id: task.id },
               data: {
@@ -534,46 +581,15 @@ export const processRecurringTasks = async (): Promise<number> => {
               },
             });
           }
-          continue;
         }
-      }
-
-      // Create new instance
-      const newTask = await createRecurringTaskInstance(task as any);
-
-      if (newTask) {
-        createdCount++;
-
-        // Get organizationId from relations
-        const organizationId = getTaskOrganizationId(task);
-
-        // Update parent task's next recurrence date
-        const nextDate = await calculateNextRecurrenceDate(
-          task.nextRecurrenceDate || new Date(),
-          task.recurrenceType || 'none',
-          rule,
-          organizationId
-        );
-
-        if (nextDate) {
-          // ✅ Preserve original updatedAt when updating system field
-          const currentTask = await prisma.task.findUnique({
-            where: { id: task.id },
-            select: { updatedAt: true },
-          });
-
-          await prisma.task.update({
-            where: { id: task.id },
-            data: {
-              nextRecurrenceDate: nextDate,
-              updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
-            },
-          });
-        }
+      } catch (error) {
+        console.error(`[Recurring Tasks] Error processing task ${task.id}:`, error);
+        errorCount++;
+        // Continue processing other tasks even if one fails
       }
     }
 
-    console.log(`[Recurring Tasks] Processed ${recurringTasks.length} tasks, created ${createdCount} instances`);
+    console.log(`[Recurring Tasks] Processed ${recurringTasks.length} tasks: ${createdCount} created, ${skippedCount} skipped, ${errorCount} errors`);
     return createdCount;
   } catch (error) {
     console.error('Error processing recurring tasks:', error);
