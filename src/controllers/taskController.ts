@@ -3172,20 +3172,10 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     console.log('[Test Recurring] Manual trigger started at:', new Date().toISOString());
     console.log('[Test Recurring] Current date (UTC midnight):', now.toISOString());
     
-    // Get count of recurring tasks before processing
-    const recurringTasksBefore = await prisma.task.count({
+    // Fetch all tasks with recurrenceType and filter in JavaScript (Prisma 'in' operator doesn't work with MongoDB)
+    const allRecurringTasksRaw = await prisma.task.findMany({
       where: {
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
-        parentTaskId: null,
-      },
-    });
-    
-    console.log(`[Test Recurring] Found ${recurringTasksBefore} parent recurring tasks`);
-    
-    // Get ALL recurring tasks with details for debugging
-    const allRecurringTasks = await prisma.task.findMany({
-      where: {
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+        recurrenceType: { not: null },
         parentTaskId: null,
       },
       select: {
@@ -3197,26 +3187,27 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
         startDate: true,
         status: true,
         createdAt: true,
+        parentTaskId: true,
       },
-      take: 20,
     });
     
+    // Filter in JavaScript for valid recurrence types
+    const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
+    const allRecurringTasks = allRecurringTasksRaw.filter(task => 
+      task.recurrenceType && 
+      validRecurrenceTypes.includes(task.recurrenceType) &&
+      task.parentTaskId === null
+    );
+    
+    const recurringTasksBefore = allRecurringTasks.length;
+    console.log(`[Test Recurring] Found ${recurringTasksBefore} parent recurring tasks`);
+    
     // Get tasks with nextRecurrenceDate due today or past
-    const dueTasks = await prisma.task.findMany({
-      where: {
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
-        parentTaskId: null,
-        nextRecurrenceDate: { lte: now },
-        status: { not: 'rejected' },
-      },
-      select: {
-        id: true,
-        title: true,
-        recurrenceType: true,
-        nextRecurrenceDate: true,
-        status: true,
-      },
-      take: 10,
+    const dueTasks = allRecurringTasks.filter(task => {
+      if (!task.nextRecurrenceDate) return false;
+      const nextDate = new Date(task.nextRecurrenceDate);
+      nextDate.setHours(0, 0, 0, 0);
+      return nextDate <= now && task.status !== 'rejected';
     });
     
     console.log(`[Test Recurring] Tasks due for recurrence:`, dueTasks.length);
@@ -3231,13 +3222,17 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     // Process recurring tasks
     const createdCount = await processRecurringTasks();
     
-    // Get count after processing
-    const recurringTasksAfter = await prisma.task.count({
+    // Get count after processing (fetch and filter again)
+    const allRecurringTasksAfterRaw = await prisma.task.findMany({
       where: {
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+        recurrenceType: { not: null },
         parentTaskId: null,
       },
+      select: { recurrenceType: true },
     });
+    const recurringTasksAfter = allRecurringTasksAfterRaw.filter(task => 
+      task.recurrenceType && validRecurrenceTypes.includes(task.recurrenceType)
+    ).length;
     
     console.log(`[Test Recurring] Created ${createdCount} instances`);
     
