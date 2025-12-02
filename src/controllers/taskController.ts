@@ -446,21 +446,24 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     // This ensures pagination shows full 50 tasks when completed are hidden
     if (status) {
       if (Array.isArray(status)) {
+        // Convert to string array and filter
+        const statusArray = status.map(s => String(s)).filter(s => s !== '');
         // If array includes 'completed', use as-is; otherwise filter it out
-        if (status.includes('completed')) {
-          where.status = { in: status };
+        if (statusArray.includes('completed')) {
+          where.status = { in: statusArray };
         } else {
           // Filter out 'completed' from the array
-          const filteredStatus = status.filter((s: string) => s !== 'completed');
+          const filteredStatus = statusArray.filter((s: string) => s !== 'completed');
           where.status = filteredStatus.length > 0 ? { in: filteredStatus } : { not: 'completed' };
         }
       } else {
-        // Single status value
-        if (status === 'completed') {
-          where.status = status;
+        // Single status value - convert to string
+        const statusStr = String(status);
+        if (statusStr === 'completed') {
+          where.status = statusStr;
         } else {
           // Use the status as-is (it's not 'completed')
-          where.status = status;
+          where.status = statusStr;
         }
       }
     } else {
