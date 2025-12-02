@@ -3172,11 +3172,10 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     console.log('[Test Recurring] Manual trigger started at:', new Date().toISOString());
     console.log('[Test Recurring] Current date (UTC midnight):', now.toISOString());
     
-    // Fetch all tasks with recurrenceType and filter in JavaScript (Prisma 'in' operator doesn't work with MongoDB)
+    // Fetch all tasks with recurrenceType and filter in JavaScript (Prisma queries don't work well with MongoDB)
     const allRecurringTasksRaw = await prisma.task.findMany({
       where: {
         recurrenceType: { not: null },
-        parentTaskId: null,
       },
       select: {
         id: true,
@@ -3226,9 +3225,8 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     const allRecurringTasksAfterRaw = await prisma.task.findMany({
       where: {
         recurrenceType: { not: null },
-        parentTaskId: null,
       },
-      select: { recurrenceType: true },
+      select: { recurrenceType: true, parentTaskId: true },
     });
     const recurringTasksAfter = allRecurringTasksAfterRaw.filter(task => 
       task.recurrenceType && validRecurrenceTypes.includes(task.recurrenceType)

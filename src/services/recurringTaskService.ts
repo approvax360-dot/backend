@@ -428,12 +428,11 @@ export const processRecurringTasks = async (): Promise<number> => {
 
     // Find all tasks with recurrence that are due today or in the past
     // Only process parent tasks (not child instances)
-    // Note: Fetch all and filter in JavaScript because Prisma 'in' operator doesn't work with MongoDB
+    // Note: Fetch all and filter in JavaScript because Prisma queries don't work well with MongoDB
     const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
     const allRecurringTasksRaw = await prisma.task.findMany({
       where: {
         recurrenceType: { not: null },
-        parentTaskId: null,
         status: { not: 'rejected' },
       },
       include: {
@@ -458,8 +457,12 @@ export const processRecurringTasks = async (): Promise<number> => {
       },
     });
 
-    // Filter in JavaScript for valid recurrence types and due dates
+    // Filter in JavaScript for valid recurrence types, parent tasks, and due dates
     const recurringTasks = allRecurringTasksRaw.filter(task => {
+      // Only process parent tasks (not child instances)
+      if (task.parentTaskId !== null) {
+        return false;
+      }
       // Check valid recurrence type
       if (!task.recurrenceType || !validRecurrenceTypes.includes(task.recurrenceType)) {
         return false;
