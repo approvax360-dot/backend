@@ -3172,7 +3172,7 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     // Get count of recurring tasks before processing
     const recurringTasksBefore = await prisma.task.count({
       where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
         parentTaskId: null,
       },
     });
@@ -3182,7 +3182,7 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     // Get ALL recurring tasks with details for debugging
     const allRecurringTasks = await prisma.task.findMany({
       where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
         parentTaskId: null,
       },
       select: {
@@ -3201,7 +3201,7 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     // Get tasks with nextRecurrenceDate due today or past
     const dueTasks = await prisma.task.findMany({
       where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
         parentTaskId: null,
         nextRecurrenceDate: { lte: now },
         status: { not: 'rejected' },
@@ -3231,7 +3231,7 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     // Get count after processing
     const recurringTasksAfter = await prisma.task.count({
       where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
         parentTaskId: null,
       },
     });

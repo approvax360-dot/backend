@@ -430,7 +430,7 @@ export const processRecurringTasks = async (): Promise<number> => {
     // Only process parent tasks (not child instances)
     const recurringTasks = await prisma.task.findMany({
       where: {
-        recurrenceType: { not: null, notIn: ['none', ''] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
         nextRecurrenceDate: { lte: now },
         parentTaskId: null, // ✅ Only process parent tasks, not child instances
         status: { not: 'rejected' }, // Don't create instances for rejected tasks
