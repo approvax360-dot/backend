@@ -11,6 +11,7 @@ import {
 import {
   calculateNextRecurrenceDate,
   parseRecurrenceRule,
+  processRecurringTasks,
 } from '../services/recurringTaskService';
 import {
   notifyTaskAssigned,
@@ -3081,6 +3082,76 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
     res.status(500).json({ 
       error: 'Failed to delete task',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+};
+
+/**
+ * Test endpoint to manually trigger recurring task processing
+ * Useful for debugging and testing recurring task functionality
+ */
+export const testRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    console.log('[Test Recurring] Manual trigger started at:', new Date().toISOString());
+    
+    // Get count of recurring tasks before processing
+    const recurringTasksBefore = await prisma.task.count({
+      where: {
+        recurrenceType: { not: null, notIn: ['none', ''] },
+        parentTaskId: null,
+      },
+    });
+    
+    console.log(`[Test Recurring] Found ${recurringTasksBefore} parent recurring tasks`);
+    
+    // Process recurring tasks
+    const createdCount = await processRecurringTasks();
+    
+    // Get count after processing
+    const recurringTasksAfter = await prisma.task.count({
+      where: {
+        recurrenceType: { not: null, notIn: ['none', ''] },
+        parentTaskId: null,
+      },
+    });
+    
+    // Get tasks with nextRecurrenceDate due today or past
+    const dueTasks = await prisma.task.findMany({
+      where: {
+        recurrenceType: { not: null, notIn: ['none', ''] },
+        parentTaskId: null,
+        nextRecurrenceDate: { lte: new Date() },
+      },
+      select: {
+        id: true,
+        title: true,
+        recurrenceType: true,
+        nextRecurrenceDate: true,
+      },
+      take: 10,
+    });
+    
+    console.log(`[Test Recurring] Created ${createdCount} instances`);
+    console.log(`[Test Recurring] Tasks due for recurrence:`, dueTasks.length);
+    
+    res.json({
+      success: true,
+      message: `Processed recurring tasks. Created ${createdCount} instances.`,
+      createdCount,
+      recurringTasksBefore,
+      recurringTasksAfter,
+      dueTasks: dueTasks.length,
+      dueTasksDetails: dueTasks,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.error('[Test Recurring] Error:', error);
+    console.error('[Test Recurring] Stack:', error?.stack);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to process recurring tasks',
+      message: error.message,
+      details: process.env.NODE_ENV === 'development' ? error.stack : undefined,
     });
   }
 };

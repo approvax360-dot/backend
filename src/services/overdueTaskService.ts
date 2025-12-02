@@ -16,7 +16,9 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
     ));
 
     // Find tasks that should be marked as overdue
-    const tasksToUpdate = await prisma.task.findMany({
+    // Note: We filter out null creatorId after the query since Prisma doesn't support not: null directly
+    // We don't include creator relation to avoid Prisma errors when creatorId is null
+    const allTasks = await prisma.task.findMany({
       where: {
         status: {
           in: ['open', 'in_progress']
@@ -27,30 +29,55 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
         // Exclude tasks already marked as overdue
         NOT: {
           status: 'overdue'
-        },
-        // Filter out tasks with null creatorId (required for activity log and relation)
-        creatorId: {
-          not: null as any  // Type assertion for Prisma compatibility
         }
       },
       include: {
         assignee: {
           select: { id: true, name: true, email: true }
-        },
-        creator: {
-          select: { id: true, name: true, email: true }
         }
+        // Note: We don't include creator relation here because some tasks may have null creatorId
+        // and Prisma will error if we try to include a required relation that's null
       }
     });
+
+    // Filter out tasks with null creatorId (required for activity log)
+    const tasksToUpdate = allTasks.filter(task => task.creatorId !== null);
 
     let updatedCount = 0;
 
     for (const task of tasksToUpdate) {
-      // Update task status to overdue
-      await prisma.task.update({
-        where: { id: task.id },
-        data: { status: 'overdue' }
-      });
+      try {
+        // Check if task still exists before updating (in case it was deleted)
+        const existingTask = await prisma.task.findUnique({
+          where: { id: task.id },
+          select: { id: true, status: true }
+        });
+
+        if (!existingTask) {
+          console.log(`[Overdue Tasks] Task ${task.id} no longer exists, skipping...`);
+          continue;
+        }
+
+        // Skip if already marked as overdue (race condition protection)
+        if (existingTask.status === 'overdue') {
+          continue;
+        }
+
+        // Update task status to overdue
+        await prisma.task.update({
+          where: { id: task.id },
+          data: { status: 'overdue' }
+        });
+      } catch (error: any) {
+        // Handle case where task doesn't exist (P2025) or other errors
+        if (error.code === 'P2025') {
+          console.log(`[Overdue Tasks] Task ${task.id} not found, skipping...`);
+          continue;
+        }
+        // Log other errors but continue processing
+        console.error(`[Overdue Tasks] Error updating task ${task.id}:`, error.message);
+        continue;
+      }
 
       // Create activity log
       try {

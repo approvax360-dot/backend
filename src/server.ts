@@ -537,11 +537,14 @@ app.use('*', (req, res) => {
 // Runs daily at 2:00 AM UTC (adjust timezone as needed)
 cron.schedule('0 2 * * *', async () => {
   console.log('[Cron] Starting recurring tasks processing...');
+  console.log('[Cron] Current time:', new Date().toISOString());
   try {
     const createdCount = await processRecurringTasks();
     console.log(`[Cron] Recurring tasks processed. Created ${createdCount} new instances.`);
-  } catch (error) {
+  } catch (error: any) {
     console.error('[Cron] Error processing recurring tasks:', error);
+    console.error('[Cron] Error stack:', error?.stack);
+    console.error('[Cron] Error details:', JSON.stringify(error, Object.getOwnPropertyNames(error), 2));
   }
 }, {
   timezone: 'UTC'

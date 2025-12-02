@@ -30,6 +30,7 @@ import {
   downloadTaskTemplate,
   notifyMentions,
   deleteTask,
+  testRecurringTasks,
 } from '../controllers/taskController';
 
 const router = Router();
@@ -93,6 +94,7 @@ router.get('/resubmission', getResubmissionTasks);
 router.get('/waiting-on', getWaitingOnTasks);
 router.get('/export', exportTasks);
 router.get('/import/template', downloadTaskTemplate);
+router.post('/test-recurring', testRecurringTasks);
 router.get('/', getTasks);
 // Specific routes must come before /:id route
 router.get('/:id/timeline', getTaskTimeline);
