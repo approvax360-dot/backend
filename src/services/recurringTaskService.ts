@@ -293,12 +293,19 @@ function getTaskOrganizationId(task: {
  */
 export const createRecurringTaskInstance = async (
   parentTask: Task & {
-    creator: { id: string; name: string; email: string; organizationId: string | null } | null;
+    // Creator is optional since we removed it from the include to avoid null errors
+    creator?: { id: string; name: string; email: string; organizationId: string | null } | null;
     department?: { organizationId: string | null } | null;
     project?: { organizationId: string | null } | null;
   }
 ): Promise<Task | null> => {
   try {
+    // Ensure creatorId exists (should be filtered out before calling this, but double-check)
+    if (!parentTask.creatorId) {
+      console.warn(`[Recurring Tasks] Cannot create instance for task ${parentTask.id}: missing creatorId`);
+      return null;
+    }
+
     const rule = parseRecurrenceRule(parentTask.recurrenceRule || null);
     
     if (!rule || !shouldContinueRecurrence(rule, 0)) {
@@ -306,8 +313,11 @@ export const createRecurringTaskInstance = async (
     }
 
     // Calculate dates for the new instance
+    // ✅ Use parent's nextRecurrenceDate as the base, not original startDate
     const now = new Date();
-    const baseStartDate = parentTask.startDate ? new Date(parentTask.startDate) : now;
+    const baseStartDate = parentTask.nextRecurrenceDate 
+      ? new Date(parentTask.nextRecurrenceDate) 
+      : (parentTask.startDate ? new Date(parentTask.startDate) : now);
     const baseDueDate = parentTask.dueDate ? new Date(parentTask.dueDate) : null;
 
     // ✅ Use durationDays from recurrence rule if available, otherwise calculate from dates
@@ -317,22 +327,12 @@ export const createRecurringTaskInstance = async (
       durationDays = Math.ceil((baseDueDate.getTime() - baseStartDate.getTime()) / (1000 * 60 * 60 * 24));
     }
 
-    // Get organizationId from relations
+    // Get organizationId from relations (creator might not be included, but getTaskOrganizationId handles that)
     const organizationId = getTaskOrganizationId(parentTask);
 
-    // Calculate new dates based on recurrence (now includes working day adjustment)
-    const nextRecurrenceDate = await calculateNextRecurrenceDate(
-      baseStartDate,
-      parentTask.recurrenceType || 'none',
-      rule,
-      organizationId
-    );
-
-    if (!nextRecurrenceDate) {
-      return null;
-    }
-
-    const newStartDate = nextRecurrenceDate;
+    // ✅ For the new instance, use the parent's nextRecurrenceDate directly as the startDate
+    // This ensures the instance starts on the correct date
+    const newStartDate = baseStartDate; // This is now the parent's nextRecurrenceDate
     // ✅ Use durationDays if available (from rule or calculated), otherwise null
     let newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
 
@@ -364,7 +364,7 @@ export const createRecurringTaskInstance = async (
         recurrenceType: parentTask.recurrenceType,
         recurrenceRule: parentTask.recurrenceRule,
         parentTaskId: parentTask.id,
-        // Calculate next recurrence date for this new instance
+        // Calculate next recurrence date for this new instance (child instances can also recur)
         nextRecurrenceDate: await calculateNextRecurrenceDate(
           newStartDate,
           parentTask.recurrenceType || 'none',
@@ -430,20 +430,14 @@ export const processRecurringTasks = async (): Promise<number> => {
     // Only process parent tasks (not child instances)
     // Note: Fetch all and filter in JavaScript because Prisma queries don't work well with MongoDB
     const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
+    // Fetch all tasks with recurrenceType (without creator include to avoid null errors)
     const allRecurringTasksRaw = await prisma.task.findMany({
       where: {
         recurrenceType: { not: null },
         status: { not: 'rejected' },
       },
       include: {
-        creator: { 
-          select: { 
-            id: true, 
-            name: true, 
-            email: true,
-            organizationId: true 
-          } 
-        },
+        // Removed creator include to avoid errors when creatorId is null
         department: {
           select: {
             organizationId: true
@@ -457,10 +451,14 @@ export const processRecurringTasks = async (): Promise<number> => {
       },
     });
 
-    // Filter in JavaScript for valid recurrence types, parent tasks, and due dates
+    // Filter in JavaScript for valid recurrence types, parent tasks, due dates, and non-null creatorId
     const recurringTasks = allRecurringTasksRaw.filter(task => {
       // Only process parent tasks (not child instances)
       if (task.parentTaskId !== null) {
+        return false;
+      }
+      // Filter out tasks with null creatorId (can't create instances without a creator)
+      if (!task.creatorId) {
         return false;
       }
       // Check valid recurrence type
@@ -578,8 +576,10 @@ export const processRecurringTasks = async (): Promise<number> => {
           const organizationId = getTaskOrganizationId(task);
 
           // Update parent task's next recurrence date
+          // ✅ Use the new instance's startDate as the base (which is the parent's previous nextRecurrenceDate)
+          const instanceStartDate = newTask.startDate ? new Date(newTask.startDate) : (task.nextRecurrenceDate || new Date());
           const nextDate = await calculateNextRecurrenceDate(
-            task.nextRecurrenceDate || new Date(),
+            instanceStartDate,
             task.recurrenceType || 'none',
             rule,
             organizationId
