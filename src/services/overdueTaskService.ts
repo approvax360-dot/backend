@@ -15,7 +15,7 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
       0, 0, 0, 0
     ));
 
-    // Find tasks that should be marked as overdue
+    // Find tasks that might be overdue (due date exists and status allows)
     // Note: We filter out null creatorId after the query since Prisma doesn't support not: null directly
     // We don't include creator relation to avoid Prisma errors when creatorId is null
     const allTasks = await prisma.task.findMany({
@@ -24,7 +24,7 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
           in: ['open', 'in_progress']
         },
         dueDate: {
-          lt: todayUTC  // Due date is before today
+          not: null  // Must have a due date
         },
         // Exclude tasks already marked as overdue
         NOT: {
@@ -40,8 +40,22 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
       }
     });
 
-    // Filter out tasks with null creatorId (required for activity log)
-    const tasksToUpdate = allTasks.filter(task => task.creatorId !== null);
+    // Filter tasks that are actually overdue (due date is BEFORE today, not today)
+    // This ensures tasks due today are not marked as overdue
+    const tasksToUpdate = allTasks.filter(task => {
+      if (!task.creatorId || !task.dueDate) return false;
+      
+      // Normalize dueDate to start of day in UTC
+      const dueDateUTC = new Date(Date.UTC(
+        task.dueDate.getUTCFullYear(),
+        task.dueDate.getUTCMonth(),
+        task.dueDate.getUTCDate(),
+        0, 0, 0, 0
+      ));
+      
+      // Only overdue if due date is BEFORE today (strictly less than, not equal)
+      return dueDateUTC < todayUTC;
+    });
 
     let updatedCount = 0;
 

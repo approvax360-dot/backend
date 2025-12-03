@@ -313,28 +313,46 @@ export const createRecurringTaskInstance = async (
     }
 
     // Calculate dates for the new instance
-    // ✅ Use parent's nextRecurrenceDate as the base, not original startDate
     const now = new Date();
-    const baseStartDate = parentTask.nextRecurrenceDate 
+    now.setHours(0, 0, 0, 0); // Set to midnight for consistency
+
+    // Keep scheduled date for calculating next recurrence (but don't use as startDate)
+    const scheduledDate = parentTask.nextRecurrenceDate 
       ? new Date(parentTask.nextRecurrenceDate) 
       : (parentTask.startDate ? new Date(parentTask.startDate) : now);
     const baseDueDate = parentTask.dueDate ? new Date(parentTask.dueDate) : null;
 
-    // ✅ Use durationDays from recurrence rule if available, otherwise calculate from dates
+    // ✅ Use durationDays from recurrence rule if available
     let durationDays = rule.durationDays;
-    if (!durationDays && baseStartDate && baseDueDate) {
-      // Fallback: Calculate duration from existing dates
-      durationDays = Math.ceil((baseDueDate.getTime() - baseStartDate.getTime()) / (1000 * 60 * 60 * 24));
+    
+    // For daily recurring tasks: default to 1 day if not specified
+    if (!durationDays && parentTask.recurrenceType === 'daily') {
+      durationDays = 1;
+    }
+    
+    // For weekly/monthly/yearly: try to calculate from parent task dates as fallback
+    // (Frontend validation should ensure durationDays is provided, but this is a safety net)
+    if (!durationDays && scheduledDate && baseDueDate) {
+      durationDays = Math.ceil((baseDueDate.getTime() - scheduledDate.getTime()) / (1000 * 60 * 60 * 24));
+    }
+    
+    // For weekly/monthly/yearly: if still no durationDays, throw error
+    // This should be caught by frontend validation, but backend should also enforce it
+    if (!durationDays && parentTask.recurrenceType && parentTask.recurrenceType !== 'daily' && parentTask.recurrenceType !== 'none') {
+      throw new Error(`Task Completion Duration is required for ${parentTask.recurrenceType} recurring tasks. Please specify durationDays in the recurrence rule.`);
     }
 
     // Get organizationId from relations (creator might not be included, but getTaskOrganizationId handles that)
     const organizationId = getTaskOrganizationId(parentTask);
 
-    // ✅ For the new instance, use the parent's nextRecurrenceDate directly as the startDate
-    // This ensures the instance starts on the correct date
-    const newStartDate = baseStartDate; // This is now the parent's nextRecurrenceDate
-    // ✅ Use durationDays if available (from rule or calculated), otherwise null
-    let newDueDate = durationDays && durationDays > 0 ? addDays(newStartDate, durationDays) : null;
+    // ✅ For the new instance, use the actual creation date (when task recurs) as the startDate
+    // This ensures the task starts on the date it was created, not the scheduled date
+    const newStartDate = now; // Use creation date, not scheduled date
+    
+    // ✅ Calculate due date based on the new startDate (creation date)
+    // Ensure we always have a due date - if durationDays is still not set, default to 1 day as last resort
+    const finalDurationDays = durationDays && durationDays > 0 ? durationDays : 1;
+    let newDueDate = addDays(newStartDate, finalDurationDays);
 
     // Adjust due date if it falls on a non-working day
     if (newDueDate && organizationId) {
@@ -365,8 +383,9 @@ export const createRecurringTaskInstance = async (
         recurrenceRule: parentTask.recurrenceRule,
         parentTaskId: parentTask.id,
         // Calculate next recurrence date for this new instance (child instances can also recur)
+        // Use scheduled date to calculate next occurrence (not newStartDate)
         nextRecurrenceDate: await calculateNextRecurrenceDate(
-          newStartDate,
+          scheduledDate,
           parentTask.recurrenceType || 'none',
           rule,
           organizationId

@@ -48,3 +48,6 @@ echo ""
 echo "4. Checking PM2 process..."
 pm2 show approvax360-backend | grep -E "script path|exec cwd|status"
 
+
+
+
