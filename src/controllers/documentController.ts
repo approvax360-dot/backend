@@ -62,56 +62,175 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
       }
     }
 
-    const documents = await prisma.document.findMany({
-      where,
-      include: {
-        documentType: {
+    let documents;
+    try {
+      // Try to fetch documents with project relation
+      documents = await prisma.document.findMany({
+        where,
+        include: {
+          documentType: {
+            select: {
+              id: true,
+              name: true,
+              displayName: true,
+              icon: true,
+              color: true,
+            },
+          },
+          project: {
+            select: {
+              id: true,
+              name: true,
+              color: true,
+              organizationId: true,
+            },
+          },
+          department: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+          createdBy: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+            },
+          },
+          _count: {
+            select: {
+              agendaItems: true,
+              participants: true,
+              attachments: true,
+            },
+          },
+        },
+        orderBy: {
+          sequenceNumber: 'desc',
+        },
+      });
+    } catch (queryError: any) {
+      // If error is due to null/invalid project references, handle gracefully
+      if (queryError.message?.includes('Field project is required') || 
+          queryError.message?.includes('got `null` instead')) {
+        console.warn('Some documents have invalid project references. Filtering out orphaned documents...');
+        
+        // Step 1: Fetch documents without project relation to get all matching documents
+        const docsWithoutProject = await prisma.document.findMany({
+          where: {
+            documentTypeId: where.documentTypeId,
+            ...(where.projectId && { projectId: where.projectId }),
+            ...(where.departmentId && { departmentId: where.departmentId }),
+            // Don't include project filter here - we'll filter manually
+          },
           select: {
             id: true,
-            name: true,
-            displayName: true,
-            icon: true,
-            color: true,
+            projectId: true,
           },
-        },
-        project: {
-          select: {
-            id: true,
-            name: true,
-            color: true,
-            organizationId: true,
+        });
+        
+        // Step 2: Get all unique projectIds from documents
+        const projectIds = [...new Set(docsWithoutProject.map(d => d.projectId).filter(Boolean))];
+        
+        if (projectIds.length === 0) {
+          // No valid documents found
+          res.json([]);
+          return;
+        }
+        
+        // Step 3: Verify which projects exist
+        const projectIdParam = req.params.projectId;
+        const validProjects = await prisma.project.findMany({
+          where: {
+            id: { in: projectIds },
+            ...(orgFilter.organizationId && !projectIdParam && {
+              organizationId: orgFilter.organizationId,
+            }),
           },
-        },
-        department: {
-          select: {
-            id: true,
-            name: true,
+          select: { id: true },
+        });
+        
+        const validProjectIdSet = new Set(validProjects.map(p => p.id));
+        
+        // Step 4: Filter documents to only those with valid projects
+        const validDocumentIds = docsWithoutProject
+          .filter(d => d.projectId && validProjectIdSet.has(d.projectId))
+          .map(d => d.id);
+        
+        if (validDocumentIds.length === 0) {
+          // No valid documents after filtering
+          res.json([]);
+          return;
+        }
+        
+        // Step 5: Fetch full document data with relations, only for valid documents
+        documents = await prisma.document.findMany({
+          where: {
+            id: { in: validDocumentIds },
+            documentTypeId: where.documentTypeId,
+            ...(where.departmentId && { departmentId: where.departmentId }),
           },
-        },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
+          include: {
+            documentType: {
+              select: {
+                id: true,
+                name: true,
+                displayName: true,
+                icon: true,
+                color: true,
+              },
+            },
+            project: {
+              select: {
+                id: true,
+                name: true,
+                color: true,
+                organizationId: true,
+              },
+            },
+            department: {
+              select: {
+                id: true,
+                name: true,
+              },
+            },
+            createdBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
+            _count: {
+              select: {
+                agendaItems: true,
+                participants: true,
+                attachments: true,
+              },
+            },
           },
-        },
-        _count: {
-          select: {
-            agendaItems: true,
-            participants: true,
-            attachments: true,
+          orderBy: {
+            sequenceNumber: 'desc',
           },
-        },
-      },
-      orderBy: {
-        sequenceNumber: 'desc',
-      },
-    });
+        });
+      } else {
+        // Re-throw if it's a different error
+        throw queryError;
+      }
+    }
 
     res.json(documents);
   } catch (error: any) {
     console.error('Get documents error:', error);
-    res.status(500).json({ error: 'Failed to fetch documents' });
+    console.error('Error details:', {
+      message: error.message,
+      code: error.code,
+    });
+    res.status(500).json({ 
+      error: 'Failed to fetch documents',
+      ...(process.env.NODE_ENV === 'development' && { details: error.message })
+    });
   }
 };
 
