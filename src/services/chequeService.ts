@@ -178,6 +178,9 @@ export class ChequeService {
   static async markReadyForDispatch(chequeId: string, userId: string) {
     const cheque = await prisma.cheque.findUnique({
       where: { id: chequeId },
+      include: {
+        currentStage: true,
+      },
     });
 
     if (!cheque) {

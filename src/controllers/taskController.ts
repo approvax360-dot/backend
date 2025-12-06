@@ -24,6 +24,13 @@ import path from 'path';
 import fs from 'fs/promises';
 import * as XLSX from 'xlsx';
 
+// Helper function to safely convert query parameter to boolean
+const isQueryParamTrue = (value: any): boolean => {
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return false;
+};
+
 export const createTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const {
@@ -480,14 +487,14 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     const additionalFilters: any[] = [];
 
     // Handle overdue filter - use status = 'overdue' instead of checking dueDate
-    if (showOverdueOnly === 'true' || showOverdueOnly === true) {
+    if (isQueryParamTrue(showOverdueOnly)) {
       additionalFilters.push({
         status: 'overdue'
       });
     }
 
     // Handle parent recurring tasks filter - show only parent tasks that are recurring
-    if (showParentRecurringOnly === 'true' || showParentRecurringOnly === true) {
+    if (isQueryParamTrue(showParentRecurringOnly)) {
       console.log('[DEBUG Parent Filter] Filter enabled - parent recurring tasks only');
       
       // Debug: Check parent recurring tasks in user's organization
@@ -575,7 +582,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     }
 
     // Handle child tasks filter - filter tasks that have a parentTaskId (are child instances)
-    if (showChildTasksOnly === 'true' || showChildTasksOnly === true) {
+    if (isQueryParamTrue(showChildTasksOnly)) {
       additionalFilters.push({
         parentTaskId: { not: null }
       });
@@ -624,7 +631,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       
       // Flatten: if an AND condition contains another AND, extract its contents
       const flattenedConditions: any[] = [];
-      andConditions.forEach(condition => {
+      andConditions.forEach((condition: any) => {
         if (condition.AND && Array.isArray(condition.AND)) {
           // If it's an AND object, extract its contents
           console.log('[DEBUG Filters] Flattening nested AND condition');
@@ -673,7 +680,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     console.log('[DEBUG Filters] Final whereWithValidCreator:', JSON.stringify(whereWithValidCreator, null, 2));
 
     // Debug: Check if there are any parent recurring tasks at all (without other filters)
-    if (showParentRecurringOnly === 'true' || showParentRecurringOnly === true) {
+    if (isQueryParamTrue(showParentRecurringOnly)) {
       const debugCount = await prisma.task.count({
         where: {
           parentTaskId: null,
@@ -3456,6 +3463,7 @@ export const stopRecurringTask = async (req: AuthRequest, res: Response): Promis
         approvalTemplate: true,
         project: { select: { id: true, name: true, color: true } },
         folder: { select: { id: true, name: true, color: true } },
+        flag: { select: { name: true } },
       },
     });
 
