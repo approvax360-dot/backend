@@ -31,7 +31,19 @@ import {
   notifyMentions,
   deleteTask,
   testRecurringTasks,
+  stopRecurringTask,
+  recoverDeletedRecurringParents,
+  softDeleteRecurringTask,
+  restoreRecurringTask,
+  resetAllRecurringTasks,
+  forceStopAllRecurringTasks,
 } from '../controllers/taskController';
+import {
+  getChecklistItems,
+  createChecklistItem,
+  updateChecklistItem,
+  deleteChecklistItem,
+} from '../controllers/checklistController';
 
 const router = Router();
 
@@ -95,6 +107,12 @@ router.get('/waiting-on', getWaitingOnTasks);
 router.get('/export', exportTasks);
 router.get('/import/template', downloadTaskTemplate);
 router.post('/test-recurring', testRecurringTasks);
+router.post('/recover-deleted-parents', recoverDeletedRecurringParents); // Admin-only recovery endpoint
+router.post('/recurring/reset-all', resetAllRecurringTasks); // Admin-only: Soft delete all recurring tasks
+router.post('/recurring/force-stop-all', forceStopAllRecurringTasks); // Admin-only: HARD STOP all recurring tasks (destructive)
+router.post('/:id/stop-recurring', stopRecurringTask);
+router.post('/:id/recurring/soft-delete', softDeleteRecurringTask); // Admin-only: Soft delete single recurring task
+router.post('/:id/recurring/restore', restoreRecurringTask); // Admin-only: Restore soft-deleted recurring task
 router.get('/', getTasks);
 // Specific routes must come before /:id route
 router.get('/:id/timeline', getTaskTimeline);
@@ -117,6 +135,11 @@ router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format
 router.delete('/:id/attachments/:attachmentId', deleteAttachment);
 router.delete('/:taskId/attachments/:attachmentId', deleteAttachment); // Alternative route format
+// Checklist routes
+router.get('/:taskId/checklist', getChecklistItems);
+router.post('/:taskId/checklist', createChecklistItem);
+router.patch('/:taskId/checklist/:itemId', updateChecklistItem);
+router.delete('/:taskId/checklist/:itemId', deleteChecklistItem);
 router.delete('/:id', deleteTask); // Delete task (must be after specific routes but before PATCH)
 
 export default router;

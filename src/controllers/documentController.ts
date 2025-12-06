@@ -4,6 +4,17 @@ import prisma from '../database';
 import { createTaskFromActionItem } from '../services/documentService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 
+// Helper function to compute displayNumber from itemNumber and parent
+const computeDisplayNumber = (itemNumber: number, parentItemNumber?: number | null): string => {
+  if (parentItemNumber) {
+    // Action item: extract sub-index from itemNumber (e.g., 101 -> 1.1, 102 -> 1.2)
+    const subIndex = itemNumber % 100;
+    return `${parentItemNumber}.${subIndex}`;
+  }
+  // Main agenda item
+  return String(itemNumber);
+};
+
 // Get all documents by project and document type (projectId is optional)
 export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -238,11 +249,25 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
                 email: true,
               },
             },
+            reportTo: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
             decisionMaker: {
               select: {
                 id: true,
                 name: true,
                 email: true,
+              },
+            },
+            parentAgendaItem: {
+              select: {
+                id: true,
+                itemNumber: true,
+                title: true,
               },
             },
           },
@@ -327,10 +352,20 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
       // Continue without approvers if there's an error
     }
 
-    // Add approvers to document
+    // Compute displayNumber for agenda items if not present
+    const agendaItemsWithDisplay = document.agendaItems.map((item: any) => {
+      if (!item.displayNumber) {
+        const parentItemNumber = item.parentAgendaItem?.itemNumber;
+        item.displayNumber = computeDisplayNumber(item.itemNumber, parentItemNumber);
+      }
+      return item;
+    });
+
+    // Add approvers and updated agenda items to document
     const documentWithApprovers = {
       ...document,
       approvers,
+      agendaItems: agendaItemsWithDisplay,
     };
 
     res.json(documentWithApprovers);
@@ -429,13 +464,18 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
       }
     }
 
-    // Create document with relations
+    // Separate agenda items from action items
+    const allItems = agendaItems || [];
+    const mainAgendaItems = allItems.filter((item: any) => !item.parentAgendaItemId && item.category !== 'action_item');
+    const actionItems = allItems.filter((item: any) => item.parentAgendaItemId || item.category === 'action_item');
+
+    // Create document with main agenda items and participants first
     const document = await prisma.document.create({
       data: {
         projectId,
         documentTypeId,
         departmentId: departmentId || null,
-        folderId: folderId || null, // Optional: for backward compatibility
+        folderId: folderId || null,
         templateId: templateId || null,
         title,
         sequenceNumber,
@@ -457,17 +497,19 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
           })),
         },
         agendaItems: {
-          create: (agendaItems || []).map((item: any, index: number) => ({
+          create: mainAgendaItems.map((item: any, index: number) => ({
             itemNumber: index + 1,
+            displayNumber: String(index + 1),
             title: item.title,
             description: item.description || null,
             category: item.category || 'discussion',
-            actionRequired: item.actionRequired || false,
-            assignedToId: item.assignedToId || null,
-            dueDate: item.dueDate ? new Date(item.dueDate) : null,
-            status: item.status || 'open',
-            priority: item.priority || null,
-            autoCreateTask: item.autoCreateTask !== undefined ? item.autoCreateTask : true,
+            parentAgendaItemId: null,
+            assignedToId: null,
+            reportToId: null,
+            dueDate: null,
+            status: 'open',
+            priority: null,
+            autoCreateTask: false,
             decision: item.decision || null,
             decisionMakerId: item.decisionMakerId || null,
             decisionDate: item.decisionDate ? new Date(item.decisionDate) : null,
@@ -484,15 +526,127 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
             displayName: true,
           },
         },
-        agendaItems: true,
+        agendaItems: {
+          orderBy: { itemNumber: 'asc' },
+        },
         participants: true,
       },
     });
 
-    // Create tasks from action items if document is submitted
-    // (We'll handle this in submitDocument function)
+    // Now create action items with parent references
+    if (actionItems.length > 0) {
+      // Create a map of parent item numbers to their IDs
+      const parentMap = new Map<number, string>();
+      document.agendaItems.forEach((item) => {
+        parentMap.set(item.itemNumber, item.id);
+      });
 
-    res.status(201).json(document);
+      // Group action items by parent and create with hierarchical numbering
+      const actionItemsByParent = new Map<string, any[]>();
+      actionItems.forEach((item: any) => {
+        const parentKey = item.parentItemNumber || item.parentAgendaItemId || '';
+        if (!actionItemsByParent.has(parentKey)) {
+          actionItemsByParent.set(parentKey, []);
+        }
+        actionItemsByParent.get(parentKey)!.push(item);
+      });
+
+      // Create action items for each parent
+      for (const [parentKey, items] of actionItemsByParent.entries()) {
+        const parentItemNumber = parseInt(parentKey);
+        const parentId = parentMap.get(parentItemNumber);
+        if (!parentId) continue; // Skip if parent not found
+
+        const parentItem = document.agendaItems.find((item) => item.id === parentId);
+        if (!parentItem) continue;
+
+        // Create action items with numeric itemNumber: parent * 100 + subIndex
+        // This allows up to 99 action items per parent
+        await prisma.agendaItem.createMany({
+          data: items.map((item: any, subIndex: number) => {
+            const itemNumber = parentItem.itemNumber * 100 + (subIndex + 1);
+            const displayNumber = `${parentItem.itemNumber}.${subIndex + 1}`;
+            return {
+              documentId: document.id,
+              itemNumber,
+              displayNumber,
+              title: item.title,
+              description: item.description || null,
+              category: 'action_item',
+              parentAgendaItemId: parentId,
+              assignedToId: item.assignedToId || null,
+              reportToId: item.reportToId || null,
+              dueDate: item.dueDate ? new Date(item.dueDate) : null,
+              status: item.status || 'open',
+              priority: item.priority || null,
+              autoCreateTask: true,
+              decision: null,
+              decisionMakerId: null,
+              decisionDate: null,
+              followUpRequired: false,
+              followUpDate: null,
+            };
+          }),
+        });
+      }
+    }
+
+    // Fetch document with all agenda items (including action items)
+    const documentWithAllItems = await prisma.document.findUnique({
+      where: { id: document.id },
+      include: {
+        documentType: {
+          select: {
+            id: true,
+            name: true,
+            displayName: true,
+          },
+        },
+        agendaItems: {
+          include: {
+            assignedTo: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
+            reportTo: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
+            decisionMaker: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
+          },
+          orderBy: [
+            { itemNumber: 'asc' },
+          ],
+        },
+        participants: true,
+      },
+    });
+
+    // Compute displayNumber for agenda items if not present
+    if (documentWithAllItems) {
+      const agendaItemsWithDisplay = documentWithAllItems.agendaItems.map((item: any) => {
+        if (!item.displayNumber) {
+          const parentItemNumber = item.parentAgendaItem?.itemNumber;
+          item.displayNumber = computeDisplayNumber(item.itemNumber, parentItemNumber);
+        }
+        return item;
+      });
+      documentWithAllItems.agendaItems = agendaItemsWithDisplay;
+    }
+
+    res.status(201).json(documentWithAllItems);
   } catch (error: any) {
     console.error('Create document error:', error);
     res.status(500).json({ error: 'Failed to create document' });
@@ -522,6 +676,22 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
 
     if (!document) {
       res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    // Check permissions: only creator or admin can update
+    // For documents with 'changes_requested' status, allow creator to edit
+    const isCreator = document.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    
+    if (!isCreator && !isAdmin) {
+      res.status(403).json({ error: 'Only the document creator or admin can edit this document' });
+      return;
+    }
+
+    // Additional check: if status is 'changes_requested', only creator can edit (not admin unless they're also creator)
+    if (document.status === 'changes_requested' && !isCreator) {
+      res.status(403).json({ error: 'Only the document creator can edit when changes are requested' });
       return;
     }
 
@@ -583,33 +753,90 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
 
     // Update agenda items if provided
     if (agendaItems !== undefined) {
-      // Delete existing agenda items
+      // Delete existing agenda items (cascade will delete action items)
       await prisma.agendaItem.deleteMany({
         where: { documentId: id },
       });
 
-      // Create new agenda items
-      if (agendaItems.length > 0) {
-        await prisma.agendaItem.createMany({
-          data: agendaItems.map((item: any, index: number) => ({
-            documentId: id,
-            itemNumber: index + 1,
-            title: item.title,
-            description: item.description || null,
-            category: item.category || 'discussion',
-            actionRequired: item.actionRequired || false,
-            assignedToId: item.assignedToId || null,
-            dueDate: item.dueDate ? new Date(item.dueDate) : null,
-            status: item.status || 'open',
-            priority: item.priority || null,
-            autoCreateTask: item.autoCreateTask !== undefined ? item.autoCreateTask : true,
-            decision: item.decision || null,
-            decisionMakerId: item.decisionMakerId || null,
-            decisionDate: item.decisionDate ? new Date(item.decisionDate) : null,
-            followUpRequired: item.followUpRequired || false,
-            followUpDate: item.followUpDate ? new Date(item.followUpDate) : null,
-          })),
-        });
+      // Separate main agenda items from action items
+      const mainAgendaItems = agendaItems.filter((item: any) => !item.parentAgendaItemId && item.category !== 'action_item');
+      const actionItems = agendaItems.filter((item: any) => item.parentAgendaItemId || item.category === 'action_item');
+
+      // Create main agenda items first
+      if (mainAgendaItems.length > 0) {
+        const createdMainItems = await Promise.all(
+          mainAgendaItems.map((item: any, index: number) =>
+            prisma.agendaItem.create({
+              data: {
+                documentId: id,
+                itemNumber: index + 1,
+                displayNumber: String(index + 1),
+                title: item.title,
+                description: item.description || null,
+                category: item.category || 'discussion',
+                parentAgendaItemId: null,
+                assignedToId: null,
+                reportToId: null,
+                dueDate: null,
+                status: 'open',
+                priority: null,
+                autoCreateTask: false,
+                decision: item.decision || null,
+                decisionMakerId: item.decisionMakerId || null,
+                decisionDate: item.decisionDate ? new Date(item.decisionDate) : null,
+                followUpRequired: item.followUpRequired || false,
+                followUpDate: item.followUpDate ? new Date(item.followUpDate) : null,
+              },
+            })
+          )
+        );
+
+        // Create action items with parent references
+        if (actionItems.length > 0) {
+          // Group action items by parent item number
+          const actionItemsByParent = new Map<string, any[]>();
+          actionItems.forEach((item: any) => {
+            const parentKey = item.parentItemNumber || String(parseInt(item.parentAgendaItemId || '0'));
+            if (!actionItemsByParent.has(parentKey)) {
+              actionItemsByParent.set(parentKey, []);
+            }
+            actionItemsByParent.get(parentKey)!.push(item);
+          });
+
+          // Create action items for each parent
+          for (const [parentKey, items] of actionItemsByParent.entries()) {
+            const parentIndex = parseInt(parentKey) - 1;
+            const parentItem = createdMainItems[parentIndex];
+            if (!parentItem) continue;
+
+            await prisma.agendaItem.createMany({
+              data: items.map((item: any, subIndex: number) => {
+                const itemNumber = parentItem.itemNumber * 100 + (subIndex + 1);
+                const displayNumber = `${parentItem.itemNumber}.${subIndex + 1}`;
+                return {
+                  documentId: id,
+                  itemNumber,
+                  displayNumber,
+                  title: item.title,
+                  description: item.description || null,
+                  category: 'action_item',
+                  parentAgendaItemId: parentItem.id,
+                  assignedToId: item.assignedToId || null,
+                  reportToId: item.reportToId || null,
+                  dueDate: item.dueDate ? new Date(item.dueDate) : null,
+                  status: item.status || 'open',
+                  priority: item.priority || null,
+                  autoCreateTask: true,
+                  decision: null,
+                  decisionMakerId: null,
+                  decisionDate: null,
+                  followUpRequired: false,
+                  followUpDate: null,
+                };
+              }),
+            });
+          }
+        }
       }
     }
 
@@ -633,12 +860,31 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
                 email: true,
               },
             },
+            reportTo: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
             // Note: task relation removed - use taskId field to fetch task separately if needed
           },
         },
         participants: true,
       },
     });
+
+    // Compute displayNumber for agenda items if not present
+    if (documentWithRelations) {
+      const agendaItemsWithDisplay = documentWithRelations.agendaItems.map((item: any) => {
+        if (!item.displayNumber) {
+          const parentItemNumber = item.parentAgendaItem?.itemNumber;
+          item.displayNumber = computeDisplayNumber(item.itemNumber, parentItemNumber);
+        }
+        return item;
+      });
+      documentWithRelations.agendaItems = agendaItemsWithDisplay;
+    }
 
     res.json(documentWithRelations);
   } catch (error: any) {
@@ -736,9 +982,9 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       data: updateData,
     });
 
-    // Create tasks from action items
+    // Create tasks from action items (category='action_item')
     for (const agendaItem of document.agendaItems) {
-      if (agendaItem.assignedToId && agendaItem.autoCreateTask) {
+      if (agendaItem.category === 'action_item' && agendaItem.assignedToId) {
         await createTaskFromActionItem(agendaItem, document, req.user!.userId);
       }
     }
@@ -827,6 +1073,22 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
         comments: comments || null,
       },
     });
+
+    // If suggesting changes with comments, create a document comment so it appears in comments panel
+    if (action === 'suggest_changes' && comments && comments.trim()) {
+      try {
+        await prisma.documentComment.create({
+          data: {
+            documentId: id,
+            userId: req.user!.userId,
+            content: `[Suggested Changes] ${comments.trim()}`,
+          },
+        });
+      } catch (commentError) {
+        console.error('Failed to create comment for suggested changes:', commentError);
+        // Don't fail the request if comment creation fails
+      }
+    }
 
     // Check if all approvers have approved
     const allApprovers = await prisma.documentApprover.findMany({

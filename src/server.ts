@@ -34,6 +34,10 @@ import subscriptionPlanRoutes from './routes/subscriptionPlans';
 import subscriptionRoutes from './routes/subscriptions';
 import chatRoutes from './routes/chat';
 import bankHolidaysRoutes from './routes/bankHolidays';
+import chequeRoutes from './routes/cheques';
+import workflowTemplateRoutes from './routes/workflowTemplates';
+import vendorRoutes from './routes/vendors';
+import uploadRoutes from './routes/upload';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -456,6 +460,10 @@ app.use('/api/super-admin/subscription-plans', subscriptionPlanRoutes);
 app.use('/api/subscriptions', subscriptionRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/bank-holidays', bankHolidaysRoutes);
+app.use('/api/cheques', chequeRoutes);
+app.use('/api/workflow-templates', workflowTemplateRoutes);
+app.use('/api/vendors', vendorRoutes);
+app.use('/api/upload', uploadRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {

@@ -377,6 +377,8 @@ export const createRecurringTaskInstance = async (
         approvalTemplateId: parentTask.approvalTemplateId,
         status: 'open',
         flagId: parentTask.flagId,
+        projectId: parentTask.projectId,
+        folderId: parentTask.folderId,
         startDate: newStartDate,
         dueDate: newDueDate,
         recurrenceType: parentTask.recurrenceType,
@@ -454,9 +456,14 @@ export const processRecurringTasks = async (): Promise<number> => {
       where: {
         recurrenceType: { not: null },
         status: { not: 'rejected' },
+        ...({ recurrenceActive: true } as any), // ✅ Only process active recurring tasks
       },
       include: {
-        // Removed creator include to avoid errors when creatorId is null
+        creator: {
+          select: {
+            organizationId: true
+          }
+        },
         department: {
           select: {
             organizationId: true
@@ -474,6 +481,10 @@ export const processRecurringTasks = async (): Promise<number> => {
     const recurringTasks = allRecurringTasksRaw.filter(task => {
       // Only process parent tasks (not child instances)
       if (task.parentTaskId !== null) {
+        return false;
+      }
+      // ✅ Only process active recurring tasks (soft delete check)
+      if ((task as any).recurrenceActive === false) {
         return false;
       }
       // Filter out tasks with null creatorId (can't create instances without a creator)
@@ -557,7 +568,7 @@ export const processRecurringTasks = async (): Promise<number> => {
             console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
             
             // Get organizationId from relations
-            const organizationId = getTaskOrganizationId(task);
+            const organizationId = getTaskOrganizationId(task as any);
             
             // Still update nextRecurrenceDate to prevent reprocessing
             const nextDate = await calculateNextRecurrenceDate(
@@ -592,7 +603,7 @@ export const processRecurringTasks = async (): Promise<number> => {
           createdCount++;
 
           // Get organizationId from relations
-          const organizationId = getTaskOrganizationId(task);
+          const organizationId = getTaskOrganizationId(task as any);
 
           // Update parent task's next recurrence date
           // ✅ Use the new instance's startDate as the base (which is the parent's previous nextRecurrenceDate)

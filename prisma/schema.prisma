@@ -15,7 +15,8 @@ model User {
   name           String
   email          String      @unique
   password       String // NOTE: In production, use bcrypt.hash() - currently plaintext for prototype
-  role           String // 'admin' | 'creator' | 'hod' | 'cfo' | 'assignee' | 'reception' | 'accounts' | 'director'
+  role           String // 'admin' | 'creator' | 'hod' | 'cfo' | 'assignee' | 'reception' | 'accounts' | 'director' (primary role)
+  additionalRoles String[]   @default([]) // Additional roles for flexibility (e.g., ['hod', 'accounts'])
   departmentId   String?
   department     Department? @relation(fields: [departmentId], references: [id])
   organizationId String?
@@ -33,6 +34,7 @@ model User {
   comments       Comment[]
   attachments    Attachment[]
   checklistItems ChecklistItem[]
+  assignedChecklistItems ChecklistItem[] @relation("ChecklistItemAssignee")
 
   // Cheque Management Relations
   initiatedCheques   Cheque[]           @relation("ChequeInitiator")
@@ -42,6 +44,11 @@ model User {
   auditLogs          AuditLog[]         @relation("AuditPerformedBy")
   requestedOverrides HandoverOverride[] @relation("OverrideRequestedBy")
   approvedOverrides  HandoverOverride[] @relation("OverrideApprovedBy")
+  uploadedBatches    ChequeBatch[]       @relation("ChequeBatchUploader")
+  stageIssued        WorkflowStageInstance[] @relation("StageIssuedBy")
+  stageAccepted      WorkflowStageInstance[] @relation("StageAcceptedBy")
+  stageAssigned      WorkflowStageInstance[] @relation("StageAssignedTo")
+  workflowRoleAssignments WorkflowRoleAssignment[] @relation("WorkflowRoleUser")
   personalTasks      PersonalTask[]
   taskActivities     TaskActivity[]
 
@@ -52,6 +59,7 @@ model User {
   createdFolders     DocumentFolder[]   @relation("FolderCreator")
   actionItems         AgendaItem[]       @relation("ActionItemAssignee")
   decisionsMade       AgendaItem[]       @relation("DecisionMaker")
+  reportToItems       AgendaItem[]       @relation("ReportTo")
   documentParticipants DocumentParticipant[]
   documentApprovers   DocumentApprover[]
   documentComments    DocumentComment[]
@@ -178,6 +186,7 @@ model Task {
   recurrenceRule       String?           // JSON string with recurrence configuration
   nextRecurrenceDate   DateTime?         // When to create the next instance
   parentTaskId         String?           // Reference to parent recurring task
+  recurrenceActive     Boolean           @default(true) // Soft delete for recurring tasks
   parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childTasks           Task[]            @relation("RecurringTasks")
   
@@ -333,6 +342,8 @@ model ChecklistItem {
   task      Task     @relation(fields: [taskId], references: [id])
   userId    String
   user      User     @relation(fields: [userId], references: [id])
+  assigneeId String?
+  assignee   User?    @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
   title     String
   completed Boolean  @default(false)
   createdAt DateTime @default(now())
@@ -346,26 +357,41 @@ model ChecklistItem {
 // ============================================
 
 model Cheque {
-  id          String   @id @default(uuid()) @map("_id")
-  chequeNo    String   @unique
-  amount      Float
-  bank        String
-  branch      String
-  payerName   String
-  payeeName   String
-  dueDate     DateTime
-  status      String   @default("SIGNED") // SIGNED | READY_FOR_DISPATCH | WITH_RECEPTION | ISSUED | CANCELLED
-  initiatorId String
-  initiator   User     @relation("ChequeInitiator", fields: [initiatorId], references: [id])
-  attachments String? // JSON array of file paths
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id            String   @id @default(uuid()) @map("_id")
+  chequeNo      String   @unique
+  amount        Float
+  bank          String
+  branch        String
+  accountNumber String?  // Bank account number
+  payerName     String
+  payeeName     String
+  vendorName    String?  // Vendor name (can be same as payeeName)
+  vendorMobile  String?  // Vendor mobile for notifications
+  vendorEmail   String?  // Vendor email
+  chequeDate    DateTime // Date mentioned on cheque (changed from dueDate)
+  bankBalance   Float?   // Available bank balance for validation
+  status        String   @default("SIGNED") // SIGNED | READY_FOR_DISPATCH | WITH_RECEPTION | ISSUED | CANCELLED
+  initiatorId   String
+  initiator     User     @relation("ChequeInitiator", fields: [initiatorId], references: [id])
+  organizationId String? // Multi-tenant support
+  organization   Organization? @relation("ChequeOrganization", fields: [organizationId], references: [id], onDelete: Cascade)
+  batchId       String?  // For bulk uploads
+  batch         ChequeBatch? @relation("ChequeBatch", fields: [batchId], references: [id], onDelete: SetNull)
+  attachments   String? // JSON array of file paths
+  currentStageId String? // Current workflow stage
+  currentStage   WorkflowStageInstance? @relation("ChequeCurrentStage", fields: [currentStageId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
   custodyLogs     CustodyLog[]
   otps            Otp[]
   handoverRecords HandoverRecord[]
   auditLogs       AuditLog[]
+  stageInstances  WorkflowStageInstance[] @relation("ChequeStages")
 
+  @@index([organizationId])
+  @@index([batchId])
+  @@index([status])
   @@map("cheques")
 }
 
@@ -457,6 +483,129 @@ model HandoverOverride {
   updatedAt       DateTime  @updatedAt
 
   @@map("handover_overrides")
+}
+
+// ============================================
+// Vendor Management Model
+// ============================================
+
+model Vendor {
+  id             String   @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation("VendorOrganization", fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  mobile         String?
+  email          String?
+  address        String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([organizationId])
+  @@index([name])
+  @@map("vendors")
+}
+
+// ============================================
+// Cheque Batch Management Model
+// ============================================
+
+model ChequeBatch {
+  id             String   @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation("ChequeBatchOrganization", fields: [organizationId], references: [id], onDelete: Cascade)
+  uploadedBy     String
+  uploadedByUser User     @relation("ChequeBatchUploader", fields: [uploadedBy], references: [id])
+  fileName       String
+  filePath       String?  // Path to uploaded file
+  status         String   @default("PROCESSING") // PROCESSING | COMPLETED | FAILED
+  totalCheques   Int      @default(0)
+  successCount   Int      @default(0)
+  errorCount     Int      @default(0)
+  errors         String?  // JSON array of errors
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  cheques        Cheque[] @relation("ChequeBatch")
+
+  @@index([organizationId])
+  @@index([uploadedBy])
+  @@map("cheque_batches")
+}
+
+// ============================================
+// Workflow Template Management Models
+// ============================================
+
+model WorkflowTemplate {
+  id             String   @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation("WorkflowTemplateOrganization", fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  description    String?
+  stages         String   // JSON array of stage definitions
+  strictFlow     Boolean  @default(true) // If true, no skipping levels allowed
+  statusMapping  String?  // JSON object mapping stage roles to statuses
+  isActive       Boolean  @default(true)
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  stageInstances WorkflowStageInstance[]
+  roleAssignments WorkflowRoleAssignment[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, isActive])
+  @@map("workflow_templates")
+}
+
+model WorkflowStageInstance {
+  id             String   @id @default(uuid()) @map("_id")
+  chequeId       String
+  cheque         Cheque   @relation("ChequeStages", fields: [chequeId], references: [id], onDelete: Cascade)
+  templateId     String?
+  template       WorkflowTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  stageOrder     Int      // Order in workflow (1, 2, 3...)
+  stageName      String   // e.g., "Director Sign", "Accounts Collector"
+  stageRole      String   // Required role for this stage
+  assignedUserId String?  // Specific user assigned to this stage (overrides role matching)
+  assignedUser   User?    @relation("StageAssignedTo", fields: [assignedUserId], references: [id])
+  status         String   @default("PENDING") // PENDING | ISSUED | ACCEPTED | REJECTED
+  issuedBy       String?
+  issuedByUser   User?    @relation("StageIssuedBy", fields: [issuedBy], references: [id])
+  issuedAt       DateTime?
+  acceptedBy     String?
+  acceptedByUser User?    @relation("StageAcceptedBy", fields: [acceptedBy], references: [id])
+  acceptedAt     DateTime?
+  notes          String?
+  metadata       String?  // JSON for additional data (validations, etc.)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  currentCheques Cheque[] @relation("ChequeCurrentStage")
+
+  @@index([chequeId])
+  @@index([status])
+  @@index([assignedUserId])
+  @@map("workflow_stage_instances")
+}
+
+// Workflow-specific role assignments (assign specific users to workflow stages)
+model WorkflowRoleAssignment {
+  id             String   @id @default(uuid()) @map("_id")
+  workflowTemplateId String
+  template       WorkflowTemplate @relation(fields: [workflowTemplateId], references: [id], onDelete: Cascade)
+  stageOrder     Int      // Which stage in the workflow
+  stageRole      String   // Role name in workflow (e.g., "Director", "Accounts Manager")
+  userId         String   // Specific user assigned to this role in this workflow
+  user           User     @relation("WorkflowRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([workflowTemplateId, stageOrder, userId])
+  @@index([workflowTemplateId, stageOrder])
+  @@index([userId])
+  @@map("workflow_role_assignments")
 }
 
 model PersonalTask {
@@ -614,15 +763,22 @@ model AgendaItem {
   documentId        String
   document          Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
   
-  itemNumber        Int
+  itemNumber        Int       // For sorting: 1, 2, 3 for agenda items; 11, 12, 13 for action items under #1
+  displayNumber     String?   // For display: "1", "2", "1.1", "1.2", etc. (computed from itemNumber and parent)
   title             String
   description       String?
   category          String    @default("discussion") // 'discussion' | 'decision' | 'action_item' | 'information'
   
-  // Action Item Fields
-  actionRequired    Boolean   @default(false)
+  // Parent-Child Relationship (for action items linked to agenda items)
+  parentAgendaItemId String?
+  parentAgendaItem   AgendaItem? @relation("AgendaItemHierarchy", fields: [parentAgendaItemId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  childActionItems   AgendaItem[] @relation("AgendaItemHierarchy")
+  
+  // Action Item Fields (only for action_item category)
   assignedToId      String?
   assignedTo        User?     @relation("ActionItemAssignee", fields: [assignedToId], references: [id])
+  reportToId        String?   // Person to report to (becomes task approver)
+  reportTo          User?     @relation("ReportTo", fields: [reportToId], references: [id])
   dueDate           DateTime?
   status            String    @default("open") // 'open' | 'in_progress' | 'completed' | 'cancelled'
   priority          String?   // 'low' | 'medium' | 'high' | 'urgent'
@@ -632,7 +788,7 @@ model AgendaItem {
   taskId            String?   // Foreign key to Task - one-to-one enforced at application level to allow multiple null values
   // Note: No explicit Prisma relation to avoid unique constraint on nullable field
   
-  // Decision Fields
+  // Decision Fields (only for decision category)
   decision          String?
   decisionMakerId   String?
   decisionMaker     User?     @relation("DecisionMaker", fields: [decisionMakerId], references: [id])
@@ -646,6 +802,7 @@ model AgendaItem {
   updatedAt         DateTime  @updatedAt
 
   @@index([documentId, itemNumber])
+  @@index([parentAgendaItemId])
   @@index([assignedToId, status])
   @@map("agenda_items")
 }
@@ -811,6 +968,10 @@ model Organization {
   departments     Department[]
   organizationFeatures OrganizationFeature[]
   bankHolidays    BankHoliday[]
+  cheques         Cheque[]           @relation("ChequeOrganization")
+  chequeBatches   ChequeBatch[]       @relation("ChequeBatchOrganization")
+  vendors         Vendor[]           @relation("VendorOrganization")
+  workflowTemplates WorkflowTemplate[] @relation("WorkflowTemplateOrganization")
   
   @@index([status])
   @@index([plan])

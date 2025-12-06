@@ -9,15 +9,15 @@ export const createTaskFromActionItem = async (
   document: Document,
   userId: string
 ): Promise<any> => {
-  // Only create if autoCreateTask is true and assignee exists
-  if (!agendaItem.autoCreateTask || !agendaItem.assignedToId) {
+  // Only create if it's an action item and assignee exists
+  if (agendaItem.category !== 'action_item' || !agendaItem.assignedToId) {
     return null;
   }
 
   // Get document with department info
   const docWithDept = await prisma.document.findUnique({
     where: { id: document.id },
-    select: { departmentId: true },
+    select: { departmentId: true, projectId: true },
   });
 
   // Parse due date
@@ -25,6 +25,9 @@ export const createTaskFromActionItem = async (
   if (agendaItem.dueDate) {
     parsedDueDate = new Date(agendaItem.dueDate);
   }
+
+  // Determine approval type: 'specific' if reportToId exists, otherwise '360'
+  const approvalType = agendaItem.reportToId ? 'specific' : '360';
 
   // Create task with MOM context
   const task = await prisma.task.create({
@@ -36,13 +39,26 @@ export const createTaskFromActionItem = async (
       dueDate: parsedDueDate,
       startDate: document.meetingDate || new Date(),
       status: 'open',
-      approvalType: '360', // Default for MOM action items
+      approvalType,
       departmentId: docWithDept?.departmentId || null,
+      projectId: docWithDept?.projectId || null,
       // Link back to MOM
       sourceDocumentId: document.id,
       sourceAgendaItemId: agendaItem.id,
     },
   });
+
+  // Create approver if reportToId is specified
+  if (agendaItem.reportToId && approvalType === 'specific') {
+    await prisma.taskApprover.create({
+      data: {
+        taskId: task.id,
+        levelOrder: 1,
+        approverUserId: agendaItem.reportToId,
+        status: 'pending',
+      },
+    });
+  }
 
   // Update agenda item with task link
   // Check if this task is already linked to another agenda item (safeguard)

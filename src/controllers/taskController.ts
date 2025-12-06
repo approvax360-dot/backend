@@ -430,7 +430,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
@@ -476,6 +476,121 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     if (projectId) where.projectId = projectId;
     if (folderId) where.folderId = folderId;
 
+    // Initialize AND array for complex filters
+    const additionalFilters: any[] = [];
+
+    // Handle overdue filter - use status = 'overdue' instead of checking dueDate
+    if (showOverdueOnly === 'true' || showOverdueOnly === true) {
+      additionalFilters.push({
+        status: 'overdue'
+      });
+    }
+
+    // Handle parent recurring tasks filter - show only parent tasks that are recurring
+    if (showParentRecurringOnly === 'true' || showParentRecurringOnly === true) {
+      console.log('[DEBUG Parent Filter] Filter enabled - parent recurring tasks only');
+      
+      // Debug: Check parent recurring tasks in user's organization
+      const userOrgId = req.user?.organizationId;
+      console.log('[DEBUG Parent Recurring] User organization ID:', userOrgId);
+      
+      // Get organization filter to see what it's checking
+      const orgTaskFilter = await buildTaskOrganizationFilter(req);
+      console.log('[DEBUG Parent Recurring] Organization filter:', JSON.stringify(orgTaskFilter, null, 2));
+      
+      // Check if there are ANY parent recurring tasks in user's org
+      // Include both active recurring tasks AND stopped recurring tasks (those with child tasks)
+      const allParentRecurringRaw = await prisma.task.findMany({
+        where: {
+          parentTaskId: null,
+          OR: [
+            // Active recurring tasks
+            {
+              recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] }
+            },
+            // Stopped recurring tasks (have child tasks but recurrenceType is null)
+            {
+              recurrenceType: null,
+              // We'll check for child tasks in JavaScript since Prisma doesn't support checking child count easily
+            }
+          ]
+        },
+        include: {
+          creator: { select: { organizationId: true } },
+          assignee: { select: { organizationId: true } },
+          department: { select: { organizationId: true } },
+          project: { select: { organizationId: true } },
+          _count: {
+            select: {
+              childTasks: true, // Count child tasks
+            }
+          }
+        },
+        take: 100  // Get more to filter
+      });
+
+      // Filter to only include:
+      // 1. Active recurring tasks (recurrenceType in ['daily', 'weekly', 'monthly', 'yearly'])
+      // 2. Stopped recurring tasks (recurrenceType is null BUT has child tasks)
+      const parentRecurringTasks = allParentRecurringRaw.filter(task => {
+        const isActiveRecurring = task.recurrenceType && ['daily', 'weekly', 'monthly', 'yearly'].includes(task.recurrenceType);
+        const isStoppedRecurring = !task.recurrenceType && task._count.childTasks > 0;
+        return isActiveRecurring || isStoppedRecurring;
+      });
+
+      // Filter in JavaScript to match organization
+      const orgParentRecurring = parentRecurringTasks.filter(task => {
+        const userOrgId = req.user?.organizationId;
+        if (!userOrgId) return false;
+        
+        return (
+          task.creator?.organizationId === userOrgId ||
+          task.assignee?.organizationId === userOrgId ||
+          task.department?.organizationId === userOrgId ||
+          task.project?.organizationId === userOrgId
+        );
+      });
+
+      console.log('[DEBUG Parent Recurring] Parent recurring tasks in user org (JS filtered):', JSON.stringify(orgParentRecurring.map(t => ({
+        id: t.id,
+        title: t.title,
+        recurrenceType: t.recurrenceType,
+        childTasksCount: t._count.childTasks,
+        creatorOrg: t.creator?.organizationId,
+        assigneeOrg: t.assignee?.organizationId,
+        deptOrg: t.department?.organizationId,
+        projectOrg: t.project?.organizationId
+      })), null, 2));
+      
+      // Filter for parent tasks that are also recurring (active or stopped)
+      additionalFilters.push({ parentTaskId: null });
+      // Note: We'll handle the recurrenceType filter differently since we need to include stopped tasks
+      // We'll filter in JavaScript after fetching
+      console.log('[DEBUG Parent Filter] Added parentTaskId null filter (will filter recurrence in JS)');
+      
+      // Mark that we need special handling for parent recurring filter
+      // This will be used later to apply organization filtering in JavaScript
+      (req as any).__parentRecurringFilterActive = true;
+      (req as any).__includeStoppedRecurring = true; // Flag to include stopped recurring tasks
+    }
+
+    // Handle child tasks filter - filter tasks that have a parentTaskId (are child instances)
+    if (showChildTasksOnly === 'true' || showChildTasksOnly === true) {
+      additionalFilters.push({
+        parentTaskId: { not: null }
+      });
+    }
+
+    // Add additional filters to where clause if any
+    // Always use AND to avoid conflicts with existing where conditions
+    if (additionalFilters.length > 0) {
+      console.log('[DEBUG Filters] Additional filters count:', additionalFilters.length);
+      console.log('[DEBUG Filters] Additional filters:', JSON.stringify(additionalFilters, null, 2));
+      where.AND = where.AND || [];
+      where.AND.push(...additionalFilters);
+      console.log('[DEBUG Filters] Final where.AND:', JSON.stringify(where.AND, null, 2));
+    }
+
     // Add organization filtering
     const orgTaskFilter = await buildTaskOrganizationFilter(req);
     
@@ -493,9 +608,41 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     }
     
     // Add query filters (status, assigneeId, etc.)
-    if (Object.keys(where).length > 0) {
-      filterConditions.push(where);
+    // Handle AND conditions separately to avoid conflicts
+    const whereWithoutAnd = { ...where };
+    const andConditions = whereWithoutAnd.AND || [];
+    delete whereWithoutAnd.AND;
+    
+    if (Object.keys(whereWithoutAnd).length > 0) {
+      filterConditions.push(whereWithoutAnd);
     }
+    
+    // Add AND conditions if any - flatten them instead of double-nesting
+    if (andConditions.length > 0) {
+      console.log('[DEBUG Filters] AND conditions count:', andConditions.length);
+      console.log('[DEBUG Filters] AND conditions (before flattening):', JSON.stringify(andConditions, null, 2));
+      
+      // Flatten: if an AND condition contains another AND, extract its contents
+      const flattenedConditions: any[] = [];
+      andConditions.forEach(condition => {
+        if (condition.AND && Array.isArray(condition.AND)) {
+          // If it's an AND object, extract its contents
+          console.log('[DEBUG Filters] Flattening nested AND condition');
+          flattenedConditions.push(...condition.AND);
+        } else {
+          // Otherwise, add it as-is
+          flattenedConditions.push(condition);
+        }
+      });
+      
+      console.log('[DEBUG Filters] Flattened conditions:', JSON.stringify(flattenedConditions, null, 2));
+      
+      if (flattenedConditions.length > 0) {
+        filterConditions.push({ AND: flattenedConditions });
+      }
+    }
+    
+    console.log('[DEBUG Filters] Final filterConditions:', JSON.stringify(filterConditions, null, 2));
 
     // Get all user IDs that exist to filter out orphaned tasks
     // If user has organization, only get users from same org
@@ -522,11 +669,67 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         },
       ],
     };
+    
+    console.log('[DEBUG Filters] Final whereWithValidCreator:', JSON.stringify(whereWithValidCreator, null, 2));
+
+    // Debug: Check if there are any parent recurring tasks at all (without other filters)
+    if (showParentRecurringOnly === 'true' || showParentRecurringOnly === true) {
+      const debugCount = await prisma.task.count({
+        where: {
+          parentTaskId: null,
+          recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] }
+        }
+      });
+      console.log('[DEBUG Parent Recurring Filter] Raw parent recurring tasks count (no other filters):', debugCount);
+      
+      // Find the specific task "neew p" to inspect its data
+      const specificTask = await prisma.task.findFirst({
+        where: {
+          title: { contains: 'neew p', mode: 'insensitive' }
+        },
+        select: {
+          id: true,
+          title: true,
+          recurrenceType: true,
+          parentTaskId: true,
+          status: true,
+          creatorId: true
+        }
+      });
+      
+      if (specificTask) {
+        console.log('[DEBUG Parent Recurring Filter] Found task "neew p":', JSON.stringify(specificTask, null, 2));
+        console.log('[DEBUG Parent Recurring Filter] parentTaskId type:', typeof specificTask.parentTaskId);
+        console.log('[DEBUG Parent Recurring Filter] parentTaskId value:', specificTask.parentTaskId);
+        console.log('[DEBUG Parent Recurring Filter] parentTaskId === null:', specificTask.parentTaskId === null);
+        console.log('[DEBUG Parent Recurring Filter] recurrenceType:', specificTask.recurrenceType);
+        console.log('[DEBUG Parent Recurring Filter] recurrenceType in array:', ['daily', 'weekly', 'monthly', 'yearly'].includes(specificTask.recurrenceType || ''));
+      } else {
+        console.log('[DEBUG Parent Recurring Filter] Task "neew p" not found');
+      }
+      
+      // Also check all tasks with recurrenceType
+      const allRecurring = await prisma.task.findMany({
+        where: {
+          recurrenceType: { not: null }
+        },
+        select: {
+          id: true,
+          title: true,
+          recurrenceType: true,
+          parentTaskId: true
+        },
+        take: 5
+      });
+      console.log('[DEBUG Parent Recurring Filter] Sample recurring tasks:', JSON.stringify(allRecurring, null, 2));
+    }
 
     // Get total count for pagination (before applying skip/take)
     const totalCount = await prisma.task.count({
       where: whereWithValidCreator,
     });
+    
+    console.log('[DEBUG Filters] Total count:', totalCount);
 
     // Fetch tasks with pagination
     const tasks = await prisma.task.findMany({
@@ -2554,7 +2757,21 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
       orderBy: { task: { createdAt: 'desc' } },
     });
 
-    res.json(approvals);
+    // Filter out approvals where task is null (deleted/soft-deleted tasks)
+    // Also transform to match frontend expected format
+    const validApprovals = approvals
+      .filter((approval) => approval.task !== null)
+      .map((approval) => ({
+        id: approval.id,
+        type: 'task' as const,
+        status: approval.status,
+        levelOrder: approval.levelOrder,
+        actionAt: approval.actionAt,
+        task: approval.task,
+        approver: approval.approver,
+      }));
+
+    res.json(validApprovals);
   } catch (error: any) {
     console.error('Get approval bucket error:', error);
     res.status(500).json({ error: 'Failed to fetch approval bucket' });
@@ -3092,6 +3309,18 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // Check if task has child instances (recurring task children)
+    const childTasksCount = await prisma.task.count({
+      where: { parentTaskId: id },
+    });
+
+    if (childTasksCount > 0) {
+      res.status(400).json({ 
+        error: `Cannot delete this task. It has ${childTasksCount} child instance(s). Please delete child instances first or stop the recurring task.` 
+      });
+      return;
+    }
+
     // Delete task and all related records in a transaction (database operations only)
     await prisma.$transaction(async (tx) => {
       // Delete related records first (cascade deletion)
@@ -3164,6 +3393,95 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
  * Test endpoint to manually trigger recurring task processing
  * Useful for debugging and testing recurring task functionality
  */
+/**
+ * Stop recurring task - clears recurrence settings
+ * Only creator or admin can stop recurring
+ */
+export const stopRecurringTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.userId;
+
+    // Get task
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if task is recurring
+    if (!task.recurrenceType || task.recurrenceType === 'none') {
+      res.status(400).json({ error: 'Task is not a recurring task' });
+      return;
+    }
+
+    // Only parent tasks can stop recurring (child instances inherit recurrence but don't control it)
+    if (task.parentTaskId) {
+      res.status(400).json({ error: 'Cannot stop recurrence on a child task instance. Please stop recurrence on the parent task.' });
+      return;
+    }
+
+    // Check permissions: only creator or admin can stop recurring
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true },
+    });
+
+    const isAdmin = user?.role === 'admin';
+    const isCreator = task.creatorId === userId;
+
+    if (!isAdmin && !isCreator) {
+      res.status(403).json({ error: 'Only task creator or admin can stop recurring' });
+      return;
+    }
+
+    // Stop recurring by clearing recurrence fields
+    const updatedTask = await prisma.task.update({
+      where: { id },
+      data: {
+        recurrenceType: null,
+        recurrenceRule: null,
+        nextRecurrenceDate: null,
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        approvalTemplate: true,
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+      },
+    });
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId,
+        action: 'field_changed',
+        fieldName: 'recurrence',
+        oldValue: task.recurrenceType || 'none',
+        newValue: 'none',
+        description: `Recurring task stopped by ${isAdmin ? 'admin' : 'creator'}`,
+      },
+    });
+
+    res.json({
+      ...updatedTask,
+      flag: updatedTask.flag?.name || null, // Convert flag object to flag name string
+    });
+  } catch (error: any) {
+    console.error('Stop recurring task error:', error);
+    res.status(500).json({ error: 'Failed to stop recurring task' });
+  }
+};
+
 export const testRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const now = new Date();
@@ -3261,6 +3579,486 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
     res.status(500).json({
       success: false,
       error: 'Failed to process recurring tasks',
+      message: error.message,
+      details: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+    });
+  }
+};
+
+// Add these functions at the end of the file, before the closing
+
+/**
+ * Recover deleted parent recurring tasks from orphaned child tasks
+ * Admin-only operation
+ */
+export const recoverDeletedRecurringParents = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Only admins can recover deleted parents
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isSuperAdmin: true },
+    });
+
+    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Only admins can recover deleted parent tasks' });
+      return;
+    }
+
+    // Find all child tasks that have a parentTaskId but the parent doesn't exist
+    const allChildTasks = await prisma.task.findMany({
+      where: {
+        parentTaskId: { not: null },
+      },
+      include: {
+        creator: { select: { id: true, organizationId: true } },
+        department: { select: { id: true, organizationId: true } },
+        project: { select: { id: true, organizationId: true } },
+      },
+    });
+
+    // Group by parentTaskId
+    const childrenByParent = new Map<string, typeof allChildTasks>();
+    for (const child of allChildTasks) {
+      if (child.parentTaskId) {
+        if (!childrenByParent.has(child.parentTaskId)) {
+          childrenByParent.set(child.parentTaskId, []);
+        }
+        childrenByParent.get(child.parentTaskId)!.push(child);
+      }
+    }
+
+    // Check which parents don't exist
+    const orphanedParents = new Map<string, typeof allChildTasks>();
+    for (const [parentId, children] of childrenByParent.entries()) {
+      const parent = await prisma.task.findUnique({
+        where: { id: parentId },
+      });
+      if (!parent) {
+        orphanedParents.set(parentId, children);
+      }
+    }
+
+    if (orphanedParents.size === 0) {
+      res.json({
+        success: true,
+        message: 'No orphaned child tasks found. All parent tasks exist.',
+        recovered: 0,
+      });
+      return;
+    }
+
+    // Recover each parent from its most recent child
+    const recovered: any[] = [];
+    for (const [parentId, children] of orphanedParents.entries()) {
+      // Sort children by createdAt (most recent first)
+      const sortedChildren = [...children].sort((a, b) => 
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+      const mostRecentChild = sortedChildren[0];
+
+      // Rebuild parent task from child
+      const parentTask = await prisma.task.create({
+        data: {
+          title: mostRecentChild.title,
+          description: mostRecentChild.description,
+          creatorId: mostRecentChild.creatorId,
+          assigneeId: mostRecentChild.assigneeId,
+          assigneeType: mostRecentChild.assigneeType,
+          departmentId: mostRecentChild.departmentId,
+          projectId: mostRecentChild.projectId,
+          folderId: mostRecentChild.folderId,
+          amount: mostRecentChild.amount,
+          approvalType: mostRecentChild.approvalType,
+          approvalTemplateId: mostRecentChild.approvalTemplateId,
+          status: 'open',
+          startDate: mostRecentChild.startDate,
+          dueDate: mostRecentChild.dueDate,
+          recurrenceType: mostRecentChild.recurrenceType,
+          recurrenceRule: mostRecentChild.recurrenceRule,
+          nextRecurrenceDate: mostRecentChild.nextRecurrenceDate,
+          parentTaskId: null, // This is the parent
+          recurrenceActive: true,
+        },
+      });
+
+      // Update all children to point to the new parent
+      await prisma.task.updateMany({
+        where: { parentTaskId: parentId },
+        data: { parentTaskId: parentTask.id },
+      });
+
+      // Copy approvers from most recent child
+      const childApprovers = await prisma.taskApprover.findMany({
+        where: { taskId: mostRecentChild.id },
+      });
+      for (const approver of childApprovers) {
+        await prisma.taskApprover.create({
+          data: {
+            taskId: parentTask.id,
+            approverUserId: approver.approverUserId,
+            levelOrder: approver.levelOrder,
+            status: 'pending',
+          },
+        });
+      }
+
+      recovered.push({
+        oldParentId: parentId,
+        newParentId: parentTask.id,
+        title: parentTask.title,
+        childrenCount: children.length,
+      });
+    }
+
+    res.json({
+      success: true,
+      message: `Recovered ${recovered.length} deleted parent task(s)`,
+      recovered: recovered.length,
+      details: recovered,
+    });
+  } catch (error: any) {
+    console.error('[Recover Deleted Parents] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to recover deleted parent tasks',
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * Soft delete a recurring task (sets recurrenceActive to false)
+ * Admin-only operation
+ */
+export const softDeleteRecurringTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.userId;
+
+    // Only admins can soft delete recurring tasks
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isSuperAdmin: true },
+    });
+
+    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Only admins can soft delete recurring tasks' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    if (!task.parentTaskId && task.recurrenceType && task.recurrenceType !== 'none') {
+      // This is a parent recurring task
+      await prisma.task.update({
+        where: { id },
+        data: { recurrenceActive: false },
+      });
+
+      // Create activity log
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId,
+          action: 'recurrence_deactivated',
+          fieldName: 'recurrence',
+          oldValue: 'active',
+          newValue: 'inactive',
+          description: 'Recurring task deactivated (soft deleted)',
+        },
+      });
+
+      res.json({ 
+        success: true, 
+        message: 'Recurring task deactivated successfully',
+        task: { id: task.id, title: task.title, recurrenceActive: false },
+      });
+    } else {
+      res.status(400).json({ error: 'Task is not a parent recurring task' });
+    }
+  } catch (error: any) {
+    console.error('[Soft Delete Recurring Task] Error:', error);
+    res.status(500).json({ 
+      error: 'Failed to soft delete recurring task',
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * Restore a soft-deleted recurring task (sets recurrenceActive to true)
+ * Admin-only operation
+ */
+export const restoreRecurringTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.userId;
+
+    // Only admins can restore recurring tasks
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isSuperAdmin: true },
+    });
+
+    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Only admins can restore recurring tasks' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    if (!task.parentTaskId && task.recurrenceType && task.recurrenceType !== 'none') {
+      await prisma.task.update({
+        where: { id },
+        data: { recurrenceActive: true },
+      });
+
+      // Create activity log
+      await prisma.taskActivity.create({
+        data: {
+          taskId: id,
+          userId,
+          action: 'recurrence_activated',
+          fieldName: 'recurrence',
+          oldValue: 'inactive',
+          newValue: 'active',
+          description: 'Recurring task restored (activated)',
+        },
+      });
+
+      res.json({ 
+        success: true, 
+        message: 'Recurring task restored successfully',
+        task: { id: task.id, title: task.title, recurrenceActive: true },
+      });
+    } else {
+      res.status(400).json({ error: 'Task is not a parent recurring task' });
+    }
+  } catch (error: any) {
+    console.error('[Restore Recurring Task] Error:', error);
+    res.status(500).json({ 
+      error: 'Failed to restore recurring task',
+      message: error.message,
+    });
+  }
+};
+
+/**
+ * Reset all recurring tasks (soft delete - sets recurrenceActive to false)
+ * Admin-only operation
+ */
+export const resetAllRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Only admins can reset recurring tasks
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isSuperAdmin: true },
+    });
+
+    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Only admins can reset recurring tasks' });
+      return;
+    }
+
+    console.log('[Reset Recurring Tasks] Starting soft delete operation...');
+
+    // Find all parent recurring tasks
+    const parentRecurringTasks = await prisma.task.findMany({
+      where: {
+        parentTaskId: null,
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+      },
+      select: { id: true, title: true, recurrenceType: true, recurrenceActive: true },
+    });
+
+    console.log(`[Reset Recurring Tasks] Found ${parentRecurringTasks.length} parent recurring tasks`);
+
+    // Soft delete all parent recurring tasks
+    const updateResult = await prisma.task.updateMany({
+      where: {
+        parentTaskId: null,
+        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+      },
+      data: {
+        recurrenceActive: false,
+      },
+    });
+
+    console.log(`[Reset Recurring Tasks] Soft deleted ${updateResult.count} parent recurring tasks`);
+
+    // Create activity log for each task
+    for (const task of parentRecurringTasks) {
+      await prisma.taskActivity.create({
+        data: {
+          taskId: task.id,
+          userId,
+          action: 'recurrence_deactivated',
+          fieldName: 'recurrence',
+          oldValue: 'active',
+          newValue: 'inactive',
+          description: 'Recurring task deactivated via bulk reset',
+        },
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'All recurring tasks have been soft deleted (deactivated)',
+      summary: {
+        tasksDeactivated: updateResult.count,
+      },
+      deactivatedTasks: parentRecurringTasks.map(t => ({
+        id: t.id,
+        title: t.title,
+        recurrenceType: t.recurrenceType,
+        recurrenceActive: false,
+      })),
+    });
+  } catch (error: any) {
+    console.error('[Reset Recurring Tasks] Reset operation failed:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to reset recurring tasks',
+      message: error.message,
+      details: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+    });
+  }
+};
+
+/**
+ * Force stop ALL recurring tasks - HARD DELETE (destructive, irreversible)
+ * This clears all recurrence fields and parent-child relationships
+ * Admin-only operation
+ */
+export const forceStopAllRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Only admins can force stop recurring tasks
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, isSuperAdmin: true },
+    });
+
+    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Only admins can force stop all recurring tasks' });
+      return;
+    }
+
+    console.log('[Force Stop All Recurring Tasks] Starting hard stop operation...');
+
+    // Find all tasks with recurrence fields
+    const allRecurringTasks = await prisma.task.findMany({
+      where: {
+        OR: [
+          { recurrenceType: { not: null } },
+          { recurrenceRule: { not: null } },
+          { nextRecurrenceDate: { not: null } },
+        ],
+      },
+      select: { id: true, title: true, recurrenceType: true, parentTaskId: true },
+    });
+
+    console.log(`[Force Stop All Recurring Tasks] Found ${allRecurringTasks.length} tasks with recurrence fields`);
+
+    // Find parent tasks (those with recurrenceType and no parentTaskId)
+    const parentTasks = allRecurringTasks.filter(t => t.recurrenceType && !t.parentTaskId);
+    console.log(`[Force Stop All Recurring Tasks] Found ${parentTasks.length} parent recurring tasks`);
+
+    // Find child tasks (those with parentTaskId)
+    const childTasks = await prisma.task.findMany({
+      where: {
+        parentTaskId: { not: null },
+      },
+      select: { id: true, title: true, parentTaskId: true },
+    });
+    console.log(`[Force Stop All Recurring Tasks] Found ${childTasks.length} child tasks`);
+
+    // Clear all recurrence fields from all tasks
+    const clearRecurrenceFields = await prisma.task.updateMany({
+      where: {
+        OR: [
+          { recurrenceType: { not: null } },
+          { recurrenceRule: { not: null } },
+          { nextRecurrenceDate: { not: null } },
+        ],
+      },
+      data: {
+        recurrenceType: null,
+        recurrenceRule: null,
+        nextRecurrenceDate: null,
+        recurrenceActive: true, // Reset to default
+      },
+    });
+
+    // Clear parentTaskId from all child tasks
+    const clearParentTaskIds = await prisma.task.updateMany({
+      where: {
+        parentTaskId: { not: null },
+      },
+      data: {
+        parentTaskId: null,
+      },
+    });
+
+    // Create activity logs for parent tasks
+    const activityLogs = [];
+    for (const task of parentTasks) {
+      activityLogs.push(
+        prisma.taskActivity.create({
+          data: {
+            taskId: task.id,
+            userId,
+            action: 'recurrence_stopped',
+            fieldName: 'recurrence',
+            oldValue: task.recurrenceType || 'unknown',
+            newValue: 'stopped',
+            description: 'Recurring task forcefully stopped - all recurrence data cleared',
+          },
+        })
+      );
+    }
+
+    await Promise.all(activityLogs);
+
+    console.log(`[Force Stop All Recurring Tasks] Operation completed successfully`);
+
+    res.json({
+      success: true,
+      message: 'All recurring tasks have been forcefully stopped',
+      warning: 'This operation is irreversible. All recurrence relationships have been permanently removed.',
+      summary: {
+        totalTasksFound: allRecurringTasks.length,
+        recurrenceFieldsCleared: clearRecurrenceFields.count,
+        parentTaskIdsCleared: clearParentTaskIds.count,
+        parentTasksStopped: parentTasks.length,
+        childTasksMadeIndependent: clearParentTaskIds.count,
+        activityLogsCreated: parentTasks.length,
+      },
+    });
+  } catch (error: any) {
+    console.error('[Force Stop All Recurring Tasks] Operation failed:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to force stop all recurring tasks',
       message: error.message,
       details: process.env.NODE_ENV === 'development' ? error.stack : undefined,
     });
