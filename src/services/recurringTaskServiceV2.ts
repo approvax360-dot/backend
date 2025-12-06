@@ -450,7 +450,7 @@ export async function processRecurringTasks(): Promise<{
         }
 
         // Check if recurrence should continue
-        const occurrenceCount = parentTask._count.childTasks;
+        const occurrenceCount = (parentTask as any)._count?.childTasks || 0;
         if (!shouldContinueRecurrence(rule, occurrenceCount)) {
           console.log(`[Recurring V2] Recurrence ended for task ${parentTask.id} (count: ${occurrenceCount})`);
           // Stop recurrence by clearing recurrenceType
