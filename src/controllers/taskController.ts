@@ -694,8 +694,8 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         where: {
           title: { contains: 'neew p', mode: 'insensitive' }
         },
-        select: {
-          id: true,
+            select: {
+              id: true,
           title: true,
           recurrenceType: true,
           parentTaskId: true,
@@ -4013,7 +4013,7 @@ export const forceStopAllRecurringTasks = async (req: AuthRequest, res: Response
         recurrenceType: null,
         recurrenceRule: null,
         nextRecurrenceDate: null,
-        recurrenceActive: true, // Reset to default
+        recurrenceActive: false, // Mark recurrence as inactive after hard stop
       },
     });
 

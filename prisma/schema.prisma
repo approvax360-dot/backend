@@ -84,6 +84,9 @@ model User {
   messagesRead MessageRead[] @relation("MessageReader")
   messageReactions MessageReaction[] @relation("MessageReactor")
 
+  // Broadcast Relations
+  broadcastMessagesCreated BroadcastMessage[] @relation("BroadcastCreator")
+
   @@map("users")
 }
 
@@ -972,6 +975,7 @@ model Organization {
   chequeBatches   ChequeBatch[]       @relation("ChequeBatchOrganization")
   vendors         Vendor[]           @relation("VendorOrganization")
   workflowTemplates WorkflowTemplate[] @relation("WorkflowTemplateOrganization")
+  broadcastMessages BroadcastMessage[]
   
   @@index([status])
   @@index([plan])
@@ -1145,4 +1149,27 @@ model MessageReaction {
   @@unique([messageId, userId, emoji])
   @@index([messageId])
   @@map("message_reactions")
+}
+
+model BroadcastMessage {
+  id              String    @id @default(uuid()) @map("_id")
+  message         String
+  type            String    @default("info") // 'info' | 'warning' | 'error' | 'success'
+  targetAudience  String    @default("all") // 'all' | 'role' | 'department' | 'user'
+  targetRoles     String[]  @default([]) // If targetAudience is 'role'
+  targetDepartments String[] @default([]) // If targetAudience is 'department'
+  targetUserIds   String[]  @default([]) // If targetAudience is 'user'
+  startDate       DateTime
+  endDate         DateTime?
+  isActive        Boolean   @default(true)
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy       String
+  creator         User      @relation("BroadcastCreator", fields: [createdBy], references: [id])
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([organizationId])
+  @@index([isActive, startDate, endDate])
+  @@map("broadcastMessages")
 }

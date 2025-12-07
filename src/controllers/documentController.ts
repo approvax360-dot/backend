@@ -66,50 +66,50 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
     try {
       // Try to fetch documents with project relation
       documents = await prisma.document.findMany({
-        where,
-        include: {
-          documentType: {
-            select: {
-              id: true,
-              name: true,
-              displayName: true,
-              icon: true,
-              color: true,
-            },
-          },
-          project: {
-            select: {
-              id: true,
-              name: true,
-              color: true,
-              organizationId: true,
-            },
-          },
-          department: {
-            select: {
-              id: true,
-              name: true,
-            },
-          },
-          createdBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          },
-          _count: {
-            select: {
-              agendaItems: true,
-              participants: true,
-              attachments: true,
-            },
+      where,
+      include: {
+        documentType: {
+          select: {
+            id: true,
+            name: true,
+            displayName: true,
+            icon: true,
+            color: true,
           },
         },
-        orderBy: {
-          sequenceNumber: 'desc',
+        project: {
+          select: {
+            id: true,
+            name: true,
+            color: true,
+            organizationId: true,
+          },
         },
-      });
+        department: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+        createdBy: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+          },
+        },
+        _count: {
+          select: {
+            agendaItems: true,
+            participants: true,
+            attachments: true,
+          },
+        },
+      },
+      orderBy: {
+        sequenceNumber: 'desc',
+      },
+    });
     } catch (queryError: any) {
       // If error is due to null/invalid project references, handle gracefully
       if (queryError.message?.includes('Field project is required') || 

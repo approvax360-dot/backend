@@ -38,6 +38,7 @@ import chequeRoutes from './routes/cheques';
 import workflowTemplateRoutes from './routes/workflowTemplates';
 import vendorRoutes from './routes/vendors';
 import uploadRoutes from './routes/upload';
+import broadcastRoutes from './routes/broadcasts';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -464,6 +465,7 @@ app.use('/api/cheques', chequeRoutes);
 app.use('/api/workflow-templates', workflowTemplateRoutes);
 app.use('/api/vendors', vendorRoutes);
 app.use('/api/upload', uploadRoutes);
+app.use('/api/broadcasts', broadcastRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
