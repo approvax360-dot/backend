@@ -732,11 +732,12 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     }
 
     // Get total count for pagination (before applying skip/take)
-    const totalCount = await prisma.task.count({
+    // If parent recurring filter is active, we'll adjust the count after filtering
+    let totalCount = await prisma.task.count({
       where: whereWithValidCreator,
     });
     
-    console.log('[DEBUG Filters] Total count:', totalCount);
+    console.log('[DEBUG Filters] Total count before JS filter:', totalCount);
 
     // Fetch tasks with pagination
     const tasks = await prisma.task.findMany({
@@ -762,14 +763,30 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
           select: {
             approvers: true,
             comments: true,
+            childTasks: true, // Include child tasks count for stopped recurring check
           },
         },
       },
       orderBy: { createdAt: 'desc' },
     });
 
+    // Apply parent recurring filter in JavaScript if needed
+    let filteredTasks = tasks;
+    if ((req as any).__parentRecurringFilterActive) {
+      filteredTasks = tasks.filter(task => {
+        const isActiveRecurring = task.recurrenceType && 
+          ['daily', 'weekly', 'monthly', 'yearly'].includes(task.recurrenceType);
+        const isStoppedRecurring = !task.recurrenceType && 
+          (task._count?.childTasks > 0);
+        return isActiveRecurring || isStoppedRecurring;
+      });
+      
+      console.log('[DEBUG Parent Recurring Filter] Tasks before JS filter:', tasks.length);
+      console.log('[DEBUG Parent Recurring Filter] Tasks after JS filter:', filteredTasks.length);
+    }
+
     // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
-    const taskIds = tasks.map(t => t.id);
+    const taskIds = filteredTasks.map(t => t.id);
     const allComments = taskIds.length > 0 ? await prisma.comment.findMany({
       where: {
         taskId: { in: taskIds },
@@ -808,7 +825,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     });
 
     // Map tasks with pre-fetched data (no more N+1 queries!)
-    const tasksWithCounts = tasks.map((task) => {
+    const tasksWithCounts = filteredTasks.map((task) => {
       const latestComment = latestCommentsMap.get(task.id);
       const pendingApproversCount = pendingApproversMap.get(task.id) || 0;
       
@@ -845,6 +862,12 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         },
       };
     });
+
+    // Adjust total count if JavaScript filtering was applied
+    if ((req as any).__parentRecurringFilterActive) {
+      totalCount = filteredTasks.length;
+      console.log('[DEBUG Filters] Total count after JS filter:', totalCount);
+    }
 
     // Return paginated response
     res.json({
