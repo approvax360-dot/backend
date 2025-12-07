@@ -773,16 +773,41 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     // Apply parent recurring filter in JavaScript if needed
     let filteredTasks = tasks;
     if ((req as any).__parentRecurringFilterActive) {
+      console.log('[DEBUG Parent Recurring Filter] Applying JS filter to', tasks.length, 'tasks');
+      
       filteredTasks = tasks.filter(task => {
         const isActiveRecurring = task.recurrenceType && 
           ['daily', 'weekly', 'monthly', 'yearly'].includes(task.recurrenceType);
         const isStoppedRecurring = !task.recurrenceType && 
           (task._count?.childTasks > 0);
-        return isActiveRecurring || isStoppedRecurring;
+        
+        const matches = isActiveRecurring || isStoppedRecurring;
+        
+        if (!matches && tasks.length > 0) {
+          console.log('[DEBUG Parent Recurring Filter] Filtered out task:', {
+            id: task.id,
+            title: task.title?.substring(0, 30),
+            recurrenceType: task.recurrenceType,
+            childTasksCount: task._count?.childTasks || 0,
+            isActiveRecurring,
+            isStoppedRecurring
+          });
+        }
+        
+        return matches;
       });
       
       console.log('[DEBUG Parent Recurring Filter] Tasks before JS filter:', tasks.length);
       console.log('[DEBUG Parent Recurring Filter] Tasks after JS filter:', filteredTasks.length);
+      
+      if (filteredTasks.length > 0) {
+        console.log('[DEBUG Parent Recurring Filter] Sample filtered task:', {
+          id: filteredTasks[0].id,
+          title: filteredTasks[0].title,
+          recurrenceType: filteredTasks[0].recurrenceType,
+          childTasksCount: filteredTasks[0]._count?.childTasks || 0
+        });
+      }
     }
 
     // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
