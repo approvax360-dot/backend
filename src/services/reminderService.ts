@@ -44,8 +44,10 @@ export const processReminders = async (io?: any): Promise<{
     // Find tasks with due reminders
     const tasksNeedingReminders = await prisma.task.findMany({
       where: {
-        reminderType: { not: 'none' },
-        reminderType: { not: null },
+        AND: [
+          { reminderType: { not: 'none' } },
+          { reminderType: { not: null } }
+        ],
         nextReminderDate: { lte: now },
         reminderAcknowledgedAt: null, // Not yet acknowledged
         status: { not: 'completed' },
