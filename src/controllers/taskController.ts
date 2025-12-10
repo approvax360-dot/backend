@@ -14,11 +14,16 @@ import {
   processRecurringTasks,
 } from '../services/recurringTaskService';
 import {
+  initializeReminder,
+} from '../services/reminderService';
+import {
   notifyTaskAssigned,
   notifyTaskForwarded,
   notifyStatusChange,
   notifyCommentAdded,
   notifyCommentMention,
+  createNotification,
+  NotificationTypes,
 } from '../services/notificationService';
 import path from 'path';
 import fs from 'fs/promises';
@@ -52,6 +57,11 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       flagId,         // Optional: Flag ID
       flag,           // Optional: Flag name (alternative to flagId)
       priorityFlag,   // Optional: Priority flag name (frontend sends this)
+      // Reminder fields
+      reminderType,
+      reminderFrequency,
+      reminderStartDate,
+      reminderEndDate,
     } = req.body;
 
     if (!title || !approvalType) {
@@ -254,6 +264,14 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       }
     }
 
+    // Validate that recurrence and reminder are mutually exclusive
+    if (recurrenceType && recurrenceType !== 'none' && reminderType && reminderType !== 'none') {
+      res.status(400).json({ 
+        error: 'Task cannot have both recurrence and reminder. Please choose one.' 
+      });
+      return;
+    }
+
     // Calculate nextRecurrenceDate if recurrence is enabled (now async)
     let calculatedNextRecurrenceDate: Date | null = null;
     if (recurrenceType && recurrenceType !== 'none' && recurrenceRule) {
@@ -304,6 +322,38 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       } else {
         console.warn('[Create Task] Failed to parse recurrenceRule for recurring task');
       }
+    }
+
+    // Calculate nextReminderDate if reminder is enabled
+    let calculatedNextReminderDate: Date | null = null;
+    if (reminderType && reminderType !== 'none') {
+      const startDateForReminder = reminderStartDate 
+        ? (typeof reminderStartDate === 'string' 
+          ? new Date(reminderStartDate) 
+          : reminderStartDate)
+        : (startDate 
+          ? (typeof startDate === 'string' 
+            ? new Date(startDate) 
+            : startDate)
+          : new Date());
+      
+      const endDateForReminder = reminderEndDate
+        ? (typeof reminderEndDate === 'string'
+          ? new Date(reminderEndDate)
+          : reminderEndDate)
+        : (dueDate
+          ? (typeof dueDate === 'string'
+            ? new Date(dueDate)
+            : dueDate)
+          : null);
+
+      calculatedNextReminderDate = await initializeReminder(
+        '', // taskId not needed for calculation
+        reminderType,
+        reminderFrequency || 1,
+        startDateForReminder,
+        endDateForReminder
+      );
     }
 
     // Create task
@@ -383,6 +433,22 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         recurrenceType: recurrenceType && recurrenceType !== 'none' ? recurrenceType : null,
         recurrenceRule: recurrenceRule ? (typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule)) : null,
         nextRecurrenceDate: calculatedNextRecurrenceDate,
+        // Handle reminder fields
+        ...(reminderType && reminderType !== 'none' ? {
+          reminderType: reminderType,
+          reminderFrequency: reminderFrequency || 1,
+          reminderStartDate: reminderStartDate
+            ? (typeof reminderStartDate === 'string'
+              ? new Date(reminderStartDate)
+              : reminderStartDate)
+            : null,
+          reminderEndDate: reminderEndDate
+            ? (typeof reminderEndDate === 'string'
+              ? new Date(reminderEndDate)
+              : reminderEndDate)
+            : null,
+          nextReminderDate: calculatedNextReminderDate,
+        } : {}),
         projectId: projectId || null,
         folderId: folderId || null,
         flagId: resolvedFlagId,
@@ -412,7 +478,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     // Create notification if task is assigned
-    if (task.assigneeId && task.assignee) {
+    if (task.assigneeId) {
       try {
         const io = req.app.get('io');
         await notifyTaskAssigned(
@@ -746,7 +812,14 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       take: pageSizeNum,
       include: {
         creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
+        assignee: { 
+          select: { 
+            id: true, 
+            name: true, 
+            email: true,
+            department: { select: { id: true, name: true } }
+          } 
+        },
         department: true,
         flag: { select: { id: true, name: true, color: true } }, // Include flag relation
         project: { select: { id: true, name: true, color: true } },
@@ -2290,8 +2363,16 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       }
     }
 
-    // Track due date changes
+    // Track due date changes - ONLY CREATOR CAN CHANGE DUE DATE
     if (dueDate !== undefined) {
+      // Check if user is creator
+      if (!isCreator) {
+        res.status(403).json({ 
+          error: 'Only the task creator can change the due date. Please use "Request to change due date" option.' 
+        });
+        return;
+      }
+
       const oldDueDate = oldTask.dueDate;
       // Handle date string (YYYY-MM-DD) or ISO string or Date object
       let newDueDate: Date | null = null;
@@ -4118,5 +4199,339 @@ export const forceStopAllRecurringTasks = async (req: AuthRequest, res: Response
       message: error.message,
       details: process.env.NODE_ENV === 'development' ? error.stack : undefined,
     });
+  }
+};
+
+// Request to change due date
+export const requestDueDateChange = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { newDueDate, reason } = req.body;
+
+    if (!newDueDate) {
+      res.status(400).json({ error: 'New due date is required' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if user is creator - creators can change directly, no need to request
+    if (task.creatorId === req.user!.userId) {
+      res.status(400).json({ error: 'You are the task creator. You can change the due date directly.' });
+      return;
+    }
+
+    // Parse new due date
+    let parsedNewDueDate: Date;
+    if (typeof newDueDate === 'string') {
+      if (newDueDate.includes('T')) {
+        const datePart = newDueDate.split('T')[0];
+        const [year, month, day] = datePart.split('-').map(Number);
+        parsedNewDueDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      } else {
+        const [year, month, day] = newDueDate.split('-').map(Number);
+        parsedNewDueDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      }
+    } else {
+      const d = new Date(newDueDate);
+      const year = d.getUTCFullYear();
+      const month = d.getUTCMonth();
+      const day = d.getUTCDate();
+      parsedNewDueDate = new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+    }
+
+    if (isNaN(parsedNewDueDate.getTime())) {
+      res.status(400).json({ error: 'Invalid due date format' });
+      return;
+    }
+
+    // Check if there's already a pending request
+    const existingRequest = await prisma.dueDateChangeRequest.findFirst({
+      where: {
+        taskId: id,
+        status: 'pending',
+      },
+    });
+
+    if (existingRequest) {
+      res.status(400).json({ error: 'A pending due date change request already exists for this task' });
+      return;
+    }
+
+    // Create the request
+    const request = await prisma.dueDateChangeRequest.create({
+      data: {
+        taskId: id,
+        requestedById: req.user!.userId,
+        newDueDate: parsedNewDueDate,
+        reason: reason || null,
+        status: 'pending',
+      },
+      include: {
+        requestedBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'due_date_change_requested',
+        description: `Requested to change due date from ${task.dueDate ? new Date(task.dueDate).toLocaleDateString() : 'N/A'} to ${parsedNewDueDate.toLocaleDateString()}${reason ? `: ${reason}` : ''}`,
+        fieldName: 'dueDate',
+        oldValue: task.dueDate ? new Date(task.dueDate).toLocaleDateString() : null,
+        newValue: parsedNewDueDate.toLocaleDateString(),
+      },
+    });
+
+    // Notify creator
+    const io = req.app.get('io');
+    const requester = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { name: true },
+    });
+    await createNotification({
+      userId: task.creatorId,
+      type: NotificationTypes.DUE_DATE_CHANGE_REQUESTED,
+      title: 'Due Date Change Requested',
+      message: `${requester?.name || 'Someone'} requested to change the due date for "${task.title}" to ${parsedNewDueDate.toLocaleDateString()}`,
+      link: `/tasks/${id}`,
+      metadata: { taskId: id, requestId: request.id },
+    }, io);
+
+    res.status(201).json(request);
+  } catch (error: any) {
+    console.error('Request due date change error:', error);
+    res.status(500).json({ error: 'Failed to create due date change request', details: error.message });
+  }
+};
+
+// Get due date change requests for a task
+export const getDueDateChangeRequests = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      select: { id: true, creatorId: true },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Only creator can see all requests, others can only see their own
+    const where: any = { taskId: id };
+    if (task.creatorId !== req.user!.userId) {
+      where.requestedById = req.user!.userId;
+    }
+
+    const requests = await prisma.dueDateChangeRequest.findMany({
+      where,
+      include: {
+        requestedBy: { select: { id: true, name: true, email: true } },
+        reviewedBy: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.json(requests);
+  } catch (error: any) {
+    console.error('Get due date change requests error:', error);
+    res.status(500).json({ error: 'Failed to fetch due date change requests', details: error.message });
+  }
+};
+
+// Approve due date change request
+export const approveDueDateChangeRequest = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, requestId } = req.params;
+    const { reviewComment } = req.body;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Only creator can approve
+    if (task.creatorId !== req.user!.userId) {
+      res.status(403).json({ error: 'Only the task creator can approve due date change requests' });
+      return;
+    }
+
+    const request = await prisma.dueDateChangeRequest.findUnique({
+      where: { id: requestId },
+      include: {
+        requestedBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!request) {
+      res.status(404).json({ error: 'Request not found' });
+      return;
+    }
+
+    if (request.taskId !== id) {
+      res.status(400).json({ error: 'Request does not belong to this task' });
+      return;
+    }
+
+    if (request.status !== 'pending') {
+      res.status(400).json({ error: 'Request has already been processed' });
+      return;
+    }
+
+    // Update request status
+    await prisma.dueDateChangeRequest.update({
+      where: { id: requestId },
+      data: {
+        status: 'approved',
+        reviewedById: req.user!.userId,
+        reviewedAt: new Date(),
+        reviewComment: reviewComment || null,
+      },
+    });
+
+    // Update task due date
+    const oldDueDate = task.dueDate;
+    await prisma.task.update({
+      where: { id },
+      data: {
+        dueDate: request.newDueDate,
+      },
+    });
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'due_date_changed',
+        description: `Due date changed from ${oldDueDate ? new Date(oldDueDate).toLocaleDateString() : 'N/A'} to ${request.newDueDate.toLocaleDateString()} (approved request from ${request.requestedBy.name})${reviewComment ? `: ${reviewComment}` : ''}`,
+        fieldName: 'dueDate',
+        oldValue: oldDueDate ? new Date(oldDueDate).toLocaleDateString() : null,
+        newValue: request.newDueDate.toLocaleDateString(),
+      },
+    });
+
+    // Notify requester
+    const io = req.app.get('io');
+    await createNotification({
+      userId: request.requestedById,
+      type: NotificationTypes.DUE_DATE_CHANGE_APPROVED,
+      title: 'Due Date Change Approved',
+      message: `Your request to change the due date for "${task.title}" has been approved`,
+      link: `/tasks/${id}`,
+      metadata: { taskId: id, requestId: request.id },
+    }, io);
+
+    res.json({ message: 'Due date change request approved', task: await prisma.task.findUnique({ where: { id } }) });
+  } catch (error: any) {
+    console.error('Approve due date change request error:', error);
+    res.status(500).json({ error: 'Failed to approve due date change request', details: error.message });
+  }
+};
+
+// Reject due date change request
+export const rejectDueDateChangeRequest = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, requestId } = req.params;
+    const { reviewComment } = req.body;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Only creator can reject
+    if (task.creatorId !== req.user!.userId) {
+      res.status(403).json({ error: 'Only the task creator can reject due date change requests' });
+      return;
+    }
+
+    const request = await prisma.dueDateChangeRequest.findUnique({
+      where: { id: requestId },
+      include: {
+        requestedBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!request) {
+      res.status(404).json({ error: 'Request not found' });
+      return;
+    }
+
+    if (request.taskId !== id) {
+      res.status(400).json({ error: 'Request does not belong to this task' });
+      return;
+    }
+
+    if (request.status !== 'pending') {
+      res.status(400).json({ error: 'Request has already been processed' });
+      return;
+    }
+
+    // Update request status
+    await prisma.dueDateChangeRequest.update({
+      where: { id: requestId },
+      data: {
+        status: 'rejected',
+        reviewedById: req.user!.userId,
+        reviewedAt: new Date(),
+        reviewComment: reviewComment || null,
+      },
+    });
+
+    // Create activity log
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'due_date_change_rejected',
+        description: `Rejected request to change due date to ${request.newDueDate.toLocaleDateString()} from ${request.requestedBy.name}${reviewComment ? `: ${reviewComment}` : ''}`,
+        fieldName: 'dueDate',
+        oldValue: null,
+        newValue: null,
+      },
+    });
+
+    // Notify requester
+    const io = req.app.get('io');
+    await createNotification({
+      userId: request.requestedById,
+      type: NotificationTypes.DUE_DATE_CHANGE_REJECTED,
+      title: 'Due Date Change Rejected',
+      message: `Your request to change the due date for "${task.title}" has been rejected${reviewComment ? `: ${reviewComment}` : ''}`,
+      link: `/tasks/${id}`,
+      metadata: { taskId: id, requestId: request.id },
+    }, io);
+
+    res.json({ message: 'Due date change request rejected' });
+  } catch (error: any) {
+    console.error('Reject due date change request error:', error);
+    res.status(500).json({ error: 'Failed to reject due date change request', details: error.message });
   }
 };

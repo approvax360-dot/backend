@@ -44,6 +44,17 @@ import {
   updateChecklistItem,
   deleteChecklistItem,
 } from '../controllers/checklistController';
+import {
+  acknowledgeReminder,
+  getReminderHistory,
+  updateReminderSettings,
+} from '../controllers/reminderController';
+import {
+  requestDueDateChange,
+  getDueDateChangeRequests,
+  approveDueDateChangeRequest,
+  rejectDueDateChangeRequest,
+} from '../controllers/taskController';
 
 const router = Router();
 
@@ -118,6 +129,7 @@ router.get('/', getTasks);
 router.get('/:id/timeline', getTaskTimeline);
 router.get('/:id/approvers', getTaskApprovers);
 router.get('/:id/attachments', getTaskAttachments);
+router.get('/:id/reminder-history', getReminderHistory);
 router.get('/:id', getTaskById);
 router.post('/', createTask);
 // PATCH routes - specific routes must come before general /:id route
@@ -130,6 +142,14 @@ router.post('/:id/reject', rejectTask);
 router.post('/:id/resubmit', resubmitTask);
 router.post('/:id/comments', addComment);
 router.post('/:id/comments/mentions', notifyMentions);
+router.post('/:id/acknowledge-reminder', acknowledgeReminder);
+router.put('/:id/reminder-settings', updateReminderSettings);
+
+// Due date change request routes
+router.post('/:id/request-due-date-change', requestDueDateChange);
+router.get('/:id/due-date-change-requests', getDueDateChangeRequests);
+router.post('/:id/due-date-change-requests/:requestId/approve', approveDueDateChangeRequest);
+router.post('/:id/due-date-change-requests/:requestId/reject', rejectDueDateChangeRequest);
 router.post('/import', excelUpload.single('file'), importTasks);
 router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format

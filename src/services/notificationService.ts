@@ -76,6 +76,10 @@ export const NotificationTypes = {
   TASK_OVERDUE: 'task_overdue',
   APPROVAL_APPROVED: 'approval_approved',
   APPROVAL_REJECTED: 'approval_rejected',
+  REMINDER_DUE: 'reminder_due',
+  DUE_DATE_CHANGE_REQUESTED: 'due_date_change_requested',
+  DUE_DATE_CHANGE_APPROVED: 'due_date_change_approved',
+  DUE_DATE_CHANGE_REJECTED: 'due_date_change_rejected',
 } as const;
 
 /**

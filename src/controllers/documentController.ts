@@ -20,6 +20,7 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
   try {
     const { projectId, documentTypeId } = req.params;
     const { departmentId } = req.query; // Optional department filter
+    const userId = req.user!.userId;
 
     const where: any = {
       documentTypeId,
@@ -62,9 +63,23 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
       }
     }
 
+    // Check if this is a MOM document type
+    const documentType = await prisma.documentType.findUnique({
+      where: { id: documentTypeId },
+      select: { id: true, name: true, displayName: true },
+    });
+
+    const isMOMDocumentType = documentType && (
+      documentType.name?.toLowerCase().includes('mom') ||
+      documentType.name?.toLowerCase().includes('minutes') ||
+      documentType.displayName?.toLowerCase().includes('mom') ||
+      documentType.displayName?.toLowerCase().includes('minutes')
+    );
+
     let documents;
     try {
       // Try to fetch documents with project relation
+      // Include participants and sourceTasks for MOM access filtering
       documents = await prisma.document.findMany({
       where,
       include: {
@@ -98,6 +113,23 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
             email: true,
           },
         },
+        ...(isMOMDocumentType && {
+          participants: {
+            select: {
+              userId: true,
+              role: true,
+              name: true,
+              email: true,
+            },
+          },
+          sourceTasks: {
+            select: {
+              id: true,
+              assigneeId: true,
+              creatorId: true,
+            },
+          },
+        }),
         _count: {
           select: {
             agendaItems: true,
@@ -202,6 +234,23 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
                 email: true,
               },
             },
+            ...(isMOMDocumentType && {
+              participants: {
+                select: {
+                  userId: true,
+                  role: true,
+                  name: true,
+                  email: true,
+                },
+              },
+              sourceTasks: {
+                select: {
+                  id: true,
+                  assigneeId: true,
+                  creatorId: true,
+                },
+              },
+            }),
             _count: {
               select: {
                 agendaItems: true,
@@ -218,6 +267,45 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
         // Re-throw if it's a different error
         throw queryError;
       }
+    }
+
+    // Filter MOM documents based on user access
+    if (isMOMDocumentType) {
+      // User can only see MOM documents if they are:
+      // 1. Creator
+      // 2. Participant (any role: attendee, guest, cc)
+      // 3. Have a related task (assignee or creator of task from this document)
+      documents = documents.filter((doc: any) => {
+        // Check if user is creator
+        if (doc.createdById === userId) {
+          return true;
+        }
+
+        // Check if user is a participant (any role)
+        const isParticipant = doc.participants?.some(
+          (p: any) => p.userId === userId
+        );
+        if (isParticipant) {
+          return true;
+        }
+
+        // Check if user has a related task (assignee or creator)
+        const hasRelatedTask = doc.sourceTasks?.some(
+          (task: any) => task.assigneeId === userId || task.creatorId === userId
+        );
+        if (hasRelatedTask) {
+          return true;
+        }
+
+        // User doesn't have access
+        return false;
+      });
+
+      // Remove sourceTasks from response (not needed in frontend)
+      documents = documents.map((doc: any) => {
+        const { sourceTasks, ...rest } = doc;
+        return rest;
+      });
     }
 
     res.json(documents);
@@ -298,6 +386,7 @@ export const getDocumentsByFolder = async (req: AuthRequest, res: Response): Pro
 export const getDocumentById = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
+    const userId = req.user!.userId;
 
     if (!id) {
       res.status(400).json({ error: 'Document ID is required' });
@@ -408,6 +497,13 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
             role: 'asc',
           },
         },
+        sourceTasks: {
+          select: {
+            id: true,
+            assigneeId: true,
+            creatorId: true,
+          },
+        },
         // Note: approvers are fetched separately to handle deleted users
         attachments: {
           orderBy: {
@@ -441,6 +537,33 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
     if (!hasAccess) {
       res.status(403).json({ error: 'Access denied: Document belongs to a different organization' });
       return;
+    }
+
+    // Check MOM document access restriction
+    const isMOMDocumentType = document.documentType && (
+      document.documentType.name?.toLowerCase().includes('mom') ||
+      document.documentType.name?.toLowerCase().includes('minutes') ||
+      document.documentType.displayName?.toLowerCase().includes('mom') ||
+      document.documentType.displayName?.toLowerCase().includes('minutes')
+    );
+
+    if (isMOMDocumentType) {
+      // User can only access MOM documents if they are:
+      // 1. Creator
+      // 2. Participant (any role: attendee, guest, cc)
+      // 3. Have a related task (assignee or creator of task from this document)
+      const isCreator = document.createdById === userId;
+      const isParticipant = document.participants?.some(
+        (p: any) => p.userId === userId
+      );
+      const hasRelatedTask = document.sourceTasks?.some(
+        (task: any) => task.assigneeId === userId || task.creatorId === userId
+      );
+
+      if (!isCreator && !isParticipant && !hasRelatedTask) {
+        res.status(403).json({ error: 'Access denied: You can only view MOM documents where you are the creator, a participant, or have a related task' });
+        return;
+      }
     }
 
     // Fetch approvers separately to handle cases where approver user was deleted
@@ -481,8 +604,10 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
     });
 
     // Add approvers and updated agenda items to document
+    // Remove sourceTasks from response (not needed in frontend)
+    const { sourceTasks, ...documentWithoutSourceTasks } = document;
     const documentWithApprovers = {
-      ...document,
+      ...documentWithoutSourceTasks,
       approvers,
       agendaItems: agendaItemsWithDisplay,
     };
@@ -872,9 +997,22 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
 
     // Update agenda items if provided
     if (agendaItems !== undefined) {
-      // Delete existing agenda items (cascade will delete action items)
+      // IMPORTANT: Delete child agenda items (action items) FIRST
+      // This must be done before deleting parent items due to the relation constraint
+      // The relation has onDelete: NoAction, so we must delete children before parents
       await prisma.agendaItem.deleteMany({
-        where: { documentId: id },
+        where: { 
+          documentId: id,
+          parentAgendaItemId: { not: null } // Only delete action items (children)
+        },
+      });
+
+      // Now delete parent agenda items
+      await prisma.agendaItem.deleteMany({
+        where: { 
+          documentId: id,
+          parentAgendaItemId: null // Only delete main agenda items (parents)
+        },
       });
 
       // Separate main agenda items from action items
@@ -915,7 +1053,16 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
           // Group action items by parent item number
           const actionItemsByParent = new Map<string, any[]>();
           actionItems.forEach((item: any) => {
-            const parentKey = item.parentItemNumber || String(parseInt(item.parentAgendaItemId || '0'));
+            // Use parentItemNumber if available (it's the display number like 1, 2, 3)
+            // This should match the index in the mainAgendaItems array
+            let parentKey: string;
+            if (item.parentItemNumber !== undefined && item.parentItemNumber !== null) {
+              parentKey = String(item.parentItemNumber);
+            } else {
+              console.warn('Action item missing parentItemNumber:', item);
+              return; // Skip this item
+            }
+            
             if (!actionItemsByParent.has(parentKey)) {
               actionItemsByParent.set(parentKey, []);
             }
@@ -925,35 +1072,51 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
           // Create action items for each parent
           for (const [parentKey, items] of actionItemsByParent.entries()) {
             const parentIndex = parseInt(parentKey) - 1;
+            
+            // Validate parentIndex
+            if (isNaN(parentIndex) || parentIndex < 0 || parentIndex >= createdMainItems.length) {
+              console.error(`Invalid parent index: ${parentKey} (parsed as ${parentIndex})`);
+              console.error(`Created main items count: ${createdMainItems.length}`);
+              continue; // Skip this group
+            }
+            
             const parentItem = createdMainItems[parentIndex];
-            if (!parentItem) continue;
+            if (!parentItem) {
+              console.error(`Parent item not found at index ${parentIndex}`);
+              continue; // Skip this group
+            }
 
-            await prisma.agendaItem.createMany({
-              data: items.map((item: any, subIndex: number) => {
-                const itemNumber = parentItem.itemNumber * 100 + (subIndex + 1);
-                const displayNumber = `${parentItem.itemNumber}.${subIndex + 1}`;
-                return {
-                  documentId: id,
-                  itemNumber,
-                  displayNumber,
-                  title: item.title,
-                  description: item.description || null,
-                  category: 'action_item',
-                  parentAgendaItemId: parentItem.id,
-                  assignedToId: item.assignedToId || null,
-                  reportToId: item.reportToId || null,
-                  dueDate: item.dueDate ? new Date(item.dueDate) : null,
-                  status: item.status || 'open',
-                  priority: item.priority || null,
-                  autoCreateTask: true,
-                  decision: null,
-                  decisionMakerId: null,
-                  decisionDate: null,
-                  followUpRequired: false,
-                  followUpDate: null,
-                };
-              }),
-            });
+            try {
+              await prisma.agendaItem.createMany({
+                data: items.map((item: any, subIndex: number) => {
+                  const itemNumber = parentItem.itemNumber * 100 + (subIndex + 1);
+                  const displayNumber = `${parentItem.itemNumber}.${subIndex + 1}`;
+                  return {
+                    documentId: id,
+                    itemNumber,
+                    displayNumber,
+                    title: item.title,
+                    description: item.description || null,
+                    category: 'action_item',
+                    parentAgendaItemId: parentItem.id,
+                    assignedToId: item.assignedToId || null,
+                    reportToId: item.reportToId || null,
+                    dueDate: item.dueDate ? new Date(item.dueDate) : null,
+                    status: item.status || 'open',
+                    priority: item.priority || null,
+                    autoCreateTask: true,
+                    decision: null,
+                    decisionMakerId: null,
+                    decisionDate: null,
+                    followUpRequired: false,
+                    followUpDate: null,
+                  };
+                }),
+              });
+            } catch (createError: any) {
+              console.error('Error creating action items for parent:', parentKey, createError);
+              // Continue with other parents even if one fails
+            }
           }
         }
       }

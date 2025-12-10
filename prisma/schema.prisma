@@ -87,6 +87,13 @@ model User {
   // Broadcast Relations
   broadcastMessagesCreated BroadcastMessage[] @relation("BroadcastCreator")
 
+  // Reminder Relations
+  reminderAcknowledgments ReminderAcknowledgment[]
+
+  // Due Date Change Request Relations
+  dueDateChangeRequestsRequested DueDateChangeRequest[] @relation("DueDateChangeRequestRequester")
+  dueDateChangeRequestsReviewed DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
+
   @@map("users")
 }
 
@@ -193,6 +200,16 @@ model Task {
   parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childTasks           Task[]            @relation("RecurringTasks")
   
+  // Reminder fields (mutually exclusive with recurrence)
+  reminderType         String?           // 'none' | 'daily' | 'weekly' | 'biweekly' | 'monthly'
+  reminderFrequency    Int               @default(1) // e.g., every 2 weeks
+  reminderStartDate    DateTime?         // When to start sending reminders
+  reminderEndDate      DateTime?         // When to stop (defaults to dueDate)
+  nextReminderDate     DateTime?         // When to send next reminder
+  lastReminderSentAt   DateTime?         // Last reminder sent timestamp
+  reminderAcknowledgedAt DateTime?       // Last acknowledgment timestamp
+  reminderCount        Int               @default(0) // Total reminders sent
+  
   // Document Integration
   sourceDocumentId     String?
   sourceDocument       Document?         @relation("MOMActionItem", fields: [sourceDocumentId], references: [id])
@@ -208,6 +225,8 @@ model Task {
   attachments    Attachment[]
   checklistItems ChecklistItem[]
   activities     TaskActivity[]
+  reminderAcknowledgments ReminderAcknowledgment[]
+  dueDateChangeRequests DueDateChangeRequest[]
 
   @@index([projectId])
   @@index([folderId])
@@ -322,6 +341,22 @@ model TaskActivity {
   createdAt   DateTime @default(now())
 
   @@map("task_activities")
+}
+
+model ReminderAcknowledgment {
+  id            String   @id @default(uuid()) @map("_id")
+  taskId        String
+  task          Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  reminderSentAt DateTime // When the reminder was sent
+  acknowledgedAt DateTime @default(now()) // When user acknowledged
+  comment       String?  // Optional comment from assignee
+  createdAt     DateTime @default(now())
+
+  @@index([taskId])
+  @@index([userId])
+  @@map("reminder_acknowledgments")
 }
 
 model Attachment {
@@ -1172,4 +1207,27 @@ model BroadcastMessage {
   @@index([organizationId])
   @@index([isActive, startDate, endDate])
   @@map("broadcastMessages")
+}
+
+model DueDateChangeRequest {
+  id            String   @id @default(uuid()) @map("_id")
+  taskId        String
+  task          Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  requestedById String
+  requestedBy   User     @relation("DueDateChangeRequestRequester", fields: [requestedById], references: [id])
+  requestedDate DateTime @default(now())
+  newDueDate    DateTime
+  reason        String?
+  status        String   @default("pending") // 'pending' | 'approved' | 'rejected'
+  reviewedById  String?
+  reviewedBy    User?    @relation("DueDateChangeRequestReviewer", fields: [reviewedById], references: [id])
+  reviewedAt    DateTime?
+  reviewComment String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([taskId])
+  @@index([requestedById])
+  @@index([status])
+  @@map("due_date_change_requests")
 }

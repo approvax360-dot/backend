@@ -43,6 +43,7 @@ import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
 import { updateOverdueTasks } from './services/overdueTaskService';
+import { processReminders } from './services/reminderService';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -574,6 +575,20 @@ cron.schedule('0 3 * * *', async () => {
   timezone: 'UTC'
 });
 
+// Set up reminder processing cron job
+// Runs once daily at 2:00 AM UTC (every 24 hours)
+cron.schedule('0 2 * * *', async () => {
+  console.log('[Cron] Starting reminder processing...');
+  try {
+    const result = await processReminders(io);
+    console.log(`[Cron] Reminders processed. Sent ${result.sent} reminders, ${result.errors} errors.`);
+  } catch (error) {
+    console.error('[Cron] Error processing reminders:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
 // Also run on server start (for testing and immediate processing)
 if (process.env.NODE_ENV === 'development') {
   console.log('[Dev] Running initial recurring tasks check...');
@@ -588,6 +603,13 @@ if (process.env.NODE_ENV === 'development') {
     console.log(`[Dev] Initial overdue check complete. Updated ${count} tasks.`);
   }).catch(err => {
     console.error('[Dev] Error in initial overdue tasks check:', err);
+  });
+
+  console.log('[Dev] Running initial reminder check...');
+  processReminders(io).then(result => {
+    console.log(`[Dev] Initial reminder check complete. Sent ${result.sent} reminders.`);
+  }).catch(err => {
+    console.error('[Dev] Error in initial reminder check:', err);
   });
 }
 
