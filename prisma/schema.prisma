@@ -203,6 +203,7 @@ model Task {
   // Reminder fields (mutually exclusive with recurrence)
   reminderType         String?           // 'none' | 'daily' | 'weekly' | 'biweekly' | 'monthly'
   reminderFrequency    Int               @default(1) // e.g., every 2 weeks
+  reminderRule         String?           // JSON string with weekdays/monthlyDay (similar to recurrenceRule)
   reminderStartDate    DateTime?         // When to start sending reminders
   reminderEndDate      DateTime?         // When to stop (defaults to dueDate)
   nextReminderDate     DateTime?         // When to send next reminder

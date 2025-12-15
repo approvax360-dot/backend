@@ -3,12 +3,21 @@ import { addDays, addWeeks, addMonths, isBefore, format } from 'date-fns';
 import { createNotification, NotificationTypes } from './notificationService';
 
 /**
+ * Reminder rule interface
+ */
+export interface ReminderRule {
+  weekdays?: string[]; // ['MO', 'TU', 'WE', ...] for weekly
+  monthlyDay?: number; // Day of month (1-31) for monthly
+}
+
+/**
  * Calculate the next reminder date based on reminder type and frequency
  */
 export const calculateNextReminderDate = (
   reminderType: string,
   reminderFrequency: number,
-  fromDate: Date
+  fromDate: Date,
+  reminderRule?: ReminderRule | null
 ): Date => {
   const date = new Date(fromDate);
   
@@ -16,10 +25,49 @@ export const calculateNextReminderDate = (
     case 'daily':
       return addDays(date, reminderFrequency);
     case 'weekly':
+      // If weekdays specified, find next matching weekday
+      if (reminderRule?.weekdays && reminderRule.weekdays.length > 0) {
+        // Find next weekday from weekdays array
+        const dayNames = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+        let currentDate = new Date(date);
+        let attempts = 0;
+        
+        while (attempts < 14) { // Check up to 2 weeks ahead
+          const dayName = dayNames[currentDate.getDay()];
+          if (reminderRule.weekdays.includes(dayName)) {
+            return currentDate;
+          }
+          currentDate = addDays(currentDate, 1);
+          attempts++;
+        }
+        // Fallback: add weeks if no match found
+        return addWeeks(date, reminderFrequency);
+      }
       return addWeeks(date, reminderFrequency);
     case 'biweekly':
       return addWeeks(date, reminderFrequency * 2);
     case 'monthly':
+      // If monthlyDay specified, calculate next occurrence
+      if (reminderRule?.monthlyDay) {
+        const targetDay = Math.min(reminderRule.monthlyDay, 31);
+        let nextDate = new Date(date);
+        nextDate.setDate(targetDay);
+        
+        // If target day has passed this month, move to next month
+        if (nextDate <= date) {
+          nextDate = addMonths(nextDate, reminderFrequency);
+        }
+        
+        // Handle months with fewer days (e.g., Feb 31 -> Feb 28/29)
+        const daysInMonth = new Date(nextDate.getFullYear(), nextDate.getMonth() + 1, 0).getDate();
+        if (targetDay > daysInMonth) {
+          nextDate.setDate(daysInMonth);
+        } else {
+          nextDate.setDate(targetDay);
+        }
+        
+        return nextDate;
+      }
       return addMonths(date, reminderFrequency);
     default:
       return date;
@@ -42,21 +90,34 @@ export const processReminders = async (io?: any): Promise<{
 
   try {
     // Find tasks with due reminders
+    // Note: We check nextReminderDate <= now regardless of acknowledgment status
+    // because processReminders will reset reminderAcknowledgedAt when sending the reminder
+    // This allows the next reminder to be sent even if the previous one was acknowledged
     const tasksNeedingReminders = await prisma.task.findMany({
       where: {
         AND: [
           { reminderType: { not: 'none' } },
-          { reminderType: { not: null } }
+          { reminderType: { not: null } },
+          { nextReminderDate: { lte: now } },
+          // Removed: { reminderAcknowledgedAt: null } - We allow reminders to be sent
+          // even if previous reminder was acknowledged, because we reset it when sending
+          { status: { not: 'completed' } },
+          // Allow null reminderStartDate (treat as started), or ensure it's <= now
+          {
+            OR: [
+              { reminderStartDate: null },
+              { reminderStartDate: { lte: now } },
+            ],
+          },
+          // End date window (null = never ends)
+          {
+            OR: [
+              { reminderEndDate: null },
+              { reminderEndDate: { gte: now } },
+            ],
+          },
+          { assigneeId: { not: null } }, // Must have an assignee
         ],
-        nextReminderDate: { lte: now },
-        reminderAcknowledgedAt: null, // Not yet acknowledged
-        status: { not: 'completed' },
-        reminderStartDate: { lte: now },
-        OR: [
-          { reminderEndDate: null },
-          { reminderEndDate: { gte: now } }
-        ],
-        assigneeId: { not: null } // Must have an assignee
       },
       include: {
         assignee: {
@@ -98,11 +159,24 @@ export const processReminders = async (io?: any): Promise<{
           }
         }, io);
 
+        // Parse reminderRule if it exists
+        let reminderRule: ReminderRule | null = null;
+        if (task.reminderRule) {
+          try {
+            reminderRule = typeof task.reminderRule === 'string' 
+              ? JSON.parse(task.reminderRule) 
+              : task.reminderRule;
+          } catch (e) {
+            console.error(`Failed to parse reminderRule for task ${task.id}:`, e);
+          }
+        }
+
         // Calculate next reminder date
         const nextReminderDate = calculateNextReminderDate(
           task.reminderType!,
           task.reminderFrequency || 1,
-          now
+          now,
+          reminderRule
         );
 
         // Check if next reminder date exceeds end date
@@ -159,7 +233,8 @@ export const initializeReminder = async (
   reminderType: string,
   reminderFrequency: number,
   reminderStartDate: Date | null,
-  reminderEndDate: Date | null
+  reminderEndDate: Date | null,
+  reminderRule?: ReminderRule | null
 ): Promise<Date | null> => {
   if (!reminderType || reminderType === 'none') {
     return null;
@@ -172,7 +247,8 @@ export const initializeReminder = async (
   const firstReminderDate = calculateNextReminderDate(
     reminderType,
     reminderFrequency,
-    startDate
+    startDate,
+    reminderRule
   );
 
   // Check if first reminder date exceeds end date
