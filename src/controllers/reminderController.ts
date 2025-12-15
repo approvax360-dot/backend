@@ -450,8 +450,10 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
     // Get ALL tasks with reminders (regardless of criteria)
     const allTasksWithReminders = await prisma.task.findMany({
       where: {
-        reminderType: { not: 'none' },
-        reminderType: { not: null },
+        AND: [
+          { reminderType: { not: 'none' } },
+          { reminderType: { not: null } },
+        ],
       },
       select: {
         id: true,
