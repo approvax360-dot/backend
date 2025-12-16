@@ -48,8 +48,6 @@ import {
   acknowledgeReminder,
   getReminderHistory,
   updateReminderSettings,
-  testReminders,
-  getReminderDiagnostics,
 } from '../controllers/reminderController';
 import {
   requestDueDateChange,
@@ -120,8 +118,6 @@ router.get('/waiting-on', getWaitingOnTasks);
 router.get('/export', exportTasks);
 router.get('/import/template', downloadTaskTemplate);
 router.post('/test-recurring', testRecurringTasks);
-router.post('/test-reminders', testReminders);
-router.get('/reminders/diagnostics', getReminderDiagnostics);
 router.post('/recover-deleted-parents', recoverDeletedRecurringParents); // Admin-only recovery endpoint
 router.post('/recurring/reset-all', resetAllRecurringTasks); // Admin-only: Soft delete all recurring tasks
 router.post('/recurring/force-stop-all', forceStopAllRecurringTasks); // Admin-only: HARD STOP all recurring tasks (destructive)

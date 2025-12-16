@@ -2233,6 +2233,8 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       dueDate,
       flagId,
       flag, // Accept flag name as alternative to flagId
+      recurrenceType,
+      recurrenceRule,
     } = req.body;
 
     const task = await prisma.task.findUnique({
@@ -2575,6 +2577,90 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           newValue: newFlag?.name || 'None',
           description: `Flag changed from ${oldFlag?.name || 'None'} to ${newFlag?.name || 'None'}`,
         });
+      }
+    }
+
+    // Track recurrence changes
+    if (recurrenceType !== undefined || recurrenceRule !== undefined) {
+      // Validation: Recurrence and Reminder are mutually exclusive
+      if (recurrenceType && recurrenceType !== 'none' && oldTask.reminderType && oldTask.reminderType !== 'none') {
+        res.status(400).json({ 
+          error: 'Task cannot have both recurrence and reminder. Please remove the reminder first.' 
+        });
+        return;
+      }
+
+      const newRecurrenceType = recurrenceType !== undefined ? recurrenceType : oldTask.recurrenceType;
+      const newRecurrenceRule = recurrenceRule !== undefined ? recurrenceRule : oldTask.recurrenceRule;
+
+      // Only update if values actually changed
+      if (newRecurrenceType !== oldTask.recurrenceType || 
+          (newRecurrenceRule !== oldTask.recurrenceRule && newRecurrenceRule !== null)) {
+        
+        // If setting to 'none', clear recurrence
+        if (newRecurrenceType === 'none' || newRecurrenceType === null) {
+          updateData.recurrenceType = null;
+          updateData.recurrenceRule = null;
+          updateData.nextRecurrenceDate = null;
+          
+          activities.push({
+            action: 'recurrence_changed',
+            fieldName: 'recurrence',
+            oldValue: oldTask.recurrenceType || 'none',
+            newValue: 'none',
+            description: 'Recurrence removed',
+          });
+        } else {
+          // Validate and process recurrence rule
+          let parsedRule = null;
+          if (newRecurrenceRule) {
+            try {
+              parsedRule = parseRecurrenceRule(
+                typeof newRecurrenceRule === 'string' 
+                  ? newRecurrenceRule 
+                  : JSON.stringify(newRecurrenceRule)
+              );
+            } catch (error) {
+              console.error('Failed to parse recurrence rule:', error);
+              res.status(400).json({ error: 'Invalid recurrence rule format' });
+              return;
+            }
+          }
+
+          // Calculate nextRecurrenceDate
+          let calculatedNextRecurrenceDate: Date | null = null;
+          if (parsedRule && oldTask.startDate) {
+            try {
+              calculatedNextRecurrenceDate = await calculateNextRecurrenceDate(
+                oldTask.startDate,
+                newRecurrenceType,
+                parsedRule,
+                req.user?.organizationId || null
+              );
+            } catch (error) {
+              console.warn(`[Update Task] Failed to calculate nextRecurrenceDate:`, error);
+            }
+          }
+
+          updateData.recurrenceType = newRecurrenceType;
+          updateData.recurrenceRule = typeof newRecurrenceRule === 'string' 
+            ? newRecurrenceRule 
+            : JSON.stringify(newRecurrenceRule);
+          updateData.nextRecurrenceDate = calculatedNextRecurrenceDate;
+
+          const oldRecurrenceSummary = oldTask.recurrenceType 
+            ? `${oldTask.recurrenceType} (${oldTask.recurrenceRule || 'no rule'})` 
+            : 'none';
+          const newRecurrenceSummary = `${newRecurrenceType} (${newRecurrenceRule || 'no rule'})`;
+
+          activities.push({
+            action: 'recurrence_changed',
+            fieldName: 'recurrence',
+            oldValue: oldRecurrenceSummary,
+            newValue: newRecurrenceSummary,
+            description: `Recurrence changed from ${oldRecurrenceSummary} to ${newRecurrenceSummary}`,
+          });
+        }
       }
     }
 
