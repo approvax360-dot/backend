@@ -172,13 +172,13 @@ model Task {
   assigneeType String? // 'user' | 'department'
   departmentId String?
   department   Department? @relation(fields: [departmentId], references: [id])
-
+  
   // Project & Folder (optional - existing tasks will have null)
   projectId String?
   project   Project?    @relation(fields: [projectId], references: [id], onDelete: SetNull)
   folderId  String?
   folder    TaskFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-
+  
   amount               Float?
   approvalType         String // '360' | 'specific' | 'predefined'
   approvalTemplateId   String?
@@ -199,7 +199,7 @@ model Task {
   recurrenceActive     Boolean           @default(true) // Soft delete for recurring tasks
   parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childTasks           Task[]            @relation("RecurringTasks")
-
+  
   // Reminder fields (mutually exclusive with recurrence)
   reminderType           String? // 'none' | 'daily' | 'weekly' | 'biweekly' | 'monthly'
   reminderFrequency      Int       @default(1) // e.g., every 2 weeks
@@ -209,13 +209,13 @@ model Task {
   lastReminderSentAt     DateTime? // Last reminder sent timestamp
   reminderAcknowledgedAt DateTime? // Last acknowledgment timestamp
   reminderCount          Int       @default(0) // Total reminders sent
-
+  
   // Document Integration
   sourceDocumentId   String?
   sourceDocument     Document? @relation("MOMActionItem", fields: [sourceDocumentId], references: [id])
   sourceAgendaItemId String? // Foreign key to AgendaItem - one-to-one enforced at application level
   // Note: No explicit Prisma relation to avoid unique constraint on nullable field
-
+  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -731,7 +731,7 @@ model DocumentFolder {
 
 model Document {
   id String @id @default(uuid()) @map("_id")
-
+  
   // Project & Organization
   projectId      String // Direct link to project
   project        Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
@@ -739,44 +739,44 @@ model Document {
   documentType   DocumentType @relation(fields: [documentTypeId], references: [id])
   departmentId   String? // Optional: Department tag for filtering
   department     Department?  @relation(fields: [departmentId], references: [id])
-
+  
   // Legacy folder support (optional for backward compatibility)
   folderId String?
   folder   DocumentFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-
+  
   // Template
   templateId String?
   template   DocumentTemplate? @relation("DocumentTemplate", fields: [templateId], references: [id])
-
+  
   // Basic Info
   title          String
   sequenceNumber Int // Auto-increment per (project + documentType)
   version        Int    @default(1)
-
+  
   // MOM Specific Fields
   meetingDate     DateTime?
   meetingTime     String? // "14:00" format
   meetingLocation String?
   meetingDuration String? // "2 hours"
-
+  
   // Content Sections
   summary    String? // Executive summary
   notes      String? // General notes/observations
   conclusion String? // Meeting conclusion
-
+  
   // Status & Workflow
   status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?
   rejectionReason String?
-
+  
   // Metadata
   createdById String
   createdBy   User    @relation("DocumentCreator", fields: [createdById], references: [id])
   updatedById String?
   updatedBy   User?   @relation("DocumentUpdater", fields: [updatedById], references: [id])
-
+  
   // Relations
   agendaItems  AgendaItem[]
   participants DocumentParticipant[]
@@ -785,7 +785,7 @@ model Document {
   versions     DocumentVersion[]
   comments     DocumentComment[]
   sourceTasks  Task[]                @relation("MOMActionItem")
-
+  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -800,18 +800,18 @@ model AgendaItem {
   id         String   @id @default(uuid()) @map("_id")
   documentId String
   document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
-
+  
   itemNumber    Int // For sorting: 1, 2, 3 for agenda items; 11, 12, 13 for action items under #1
   displayNumber String? // For display: "1", "2", "1.1", "1.2", etc. (computed from itemNumber and parent)
   title         String
   description   String?
   category      String  @default("discussion") // 'discussion' | 'decision' | 'action_item' | 'information'
-
+  
   // Parent-Child Relationship (for action items linked to agenda items)
   parentAgendaItemId String?
   parentAgendaItem   AgendaItem?  @relation("AgendaItemHierarchy", fields: [parentAgendaItemId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childActionItems   AgendaItem[] @relation("AgendaItemHierarchy")
-
+  
   // Action Item Fields (only for action_item category)
   assignedToId String?
   assignedTo   User?     @relation("ActionItemAssignee", fields: [assignedToId], references: [id])
@@ -820,22 +820,22 @@ model AgendaItem {
   dueDate      DateTime?
   status       String    @default("open") // 'open' | 'in_progress' | 'completed' | 'cancelled'
   priority     String? // 'low' | 'medium' | 'high' | 'urgent'
-
+  
   // Task Integration
   autoCreateTask Boolean @default(true)
   taskId         String? // Foreign key to Task - one-to-one enforced at application level to allow multiple null values
   // Note: No explicit Prisma relation to avoid unique constraint on nullable field
-
+  
   // Decision Fields (only for decision category)
   decision        String?
   decisionMakerId String?
   decisionMaker   User?     @relation("DecisionMaker", fields: [decisionMakerId], references: [id])
   decisionDate    DateTime?
-
+  
   // Follow-up
   followUpRequired Boolean   @default(false)
   followUpDate     DateTime?
-
+  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1029,7 +1029,7 @@ model Organization {
   billingEmail        String?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
-
+  
   users                User[]
   subscriptions        Subscription[]
   projects             Project[]
@@ -1041,7 +1041,7 @@ model Organization {
   vendors              Vendor[]              @relation("VendorOrganization")
   workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
   broadcastMessages    BroadcastMessage[]
-
+  
   @@index([status])
   @@index([plan])
   @@index([planId])
@@ -1062,7 +1062,7 @@ model Subscription {
   stripeSubscriptionId String?      @unique
   createdAt            DateTime     @default(now())
   updatedAt            DateTime     @updatedAt
-
+  
   @@index([organizationId])
   @@index([status])
   @@map("subscriptions")
@@ -1076,7 +1076,7 @@ model OrganizationFeature {
   enabled        Boolean      @default(true)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
-
+  
   @@unique([organizationId, featureKey])
   @@index([organizationId])
   @@map("organization_features")
