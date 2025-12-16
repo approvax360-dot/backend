@@ -36,21 +36,21 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    // Verify reminder is due
-    if (!task.nextReminderDate || new Date(task.nextReminderDate) > new Date()) {
-      res.status(400).json({ error: 'No reminder is currently due' });
-      return;
-    }
-
-    // Verify user is the assignee
-    if (task.assigneeId !== userId) {
-      res.status(403).json({ error: 'Only the task assignee can acknowledge reminders' });
+    // Verify reminder was sent (lastReminderSentAt exists)
+    if (!task.lastReminderSentAt) {
+      res.status(400).json({ error: 'No reminder has been sent yet' });
       return;
     }
 
     // Check if already acknowledged
     if (task.reminderAcknowledgedAt) {
       res.status(400).json({ error: 'Reminder already acknowledged' });
+      return;
+    }
+
+    // Verify user is the assignee
+    if (task.assigneeId !== userId) {
+      res.status(403).json({ error: 'Only the task assignee can acknowledge reminders' });
       return;
     }
 

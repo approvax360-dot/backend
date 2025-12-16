@@ -503,7 +503,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
@@ -559,98 +559,36 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       });
     }
 
-    // Handle parent recurring tasks filter - show only parent tasks that are recurring
+    // Handle parent recurring tasks filter - simple database filter
+    // Frontend shows "P" badge if: recurrenceType && recurrenceType !== 'none' && parentTaskId === null
+    // We need to ensure recurrenceType is not null AND not 'none'
     if (isQueryParamTrue(showParentRecurringOnly)) {
-      console.log('[DEBUG Parent Filter] Filter enabled - parent recurring tasks only');
-      
-      // Debug: Check parent recurring tasks in user's organization
-      const userOrgId = req.user?.organizationId;
-      console.log('[DEBUG Parent Recurring] User organization ID:', userOrgId);
-      
-      // Get organization filter to see what it's checking
-      const orgTaskFilter = await buildTaskOrganizationFilter(req);
-      console.log('[DEBUG Parent Recurring] Organization filter:', JSON.stringify(orgTaskFilter, null, 2));
-      
-      // Check if there are ANY parent recurring tasks in user's org
-      // Include both active recurring tasks AND stopped recurring tasks (those with child tasks)
-      const allParentRecurringRaw = await prisma.task.findMany({
-        where: {
-          parentTaskId: null,
-          OR: [
-            // Active recurring tasks
-            {
-              recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] }
-            },
-            // Stopped recurring tasks (have child tasks but recurrenceType is null)
-            {
-              recurrenceType: null,
-              // We'll check for child tasks in JavaScript since Prisma doesn't support checking child count easily
-            }
-          ]
-        },
-        include: {
-          creator: { select: { organizationId: true } },
-          assignee: { select: { organizationId: true } },
-          department: { select: { organizationId: true } },
-          project: { select: { organizationId: true } },
-          _count: {
-            select: {
-              childTasks: true, // Count child tasks
-            }
-          }
-        },
-        take: 100  // Get more to filter
+      additionalFilters.push({ 
+        parentTaskId: null,
+        AND: [
+          { recurrenceType: { not: null } },
+          { recurrenceType: { not: 'none' } }
+        ]
       });
-
-      // Filter to only include:
-      // 1. Active recurring tasks (recurrenceType in ['daily', 'weekly', 'monthly', 'yearly'])
-      // 2. Stopped recurring tasks (recurrenceType is null BUT has child tasks)
-      const parentRecurringTasks = allParentRecurringRaw.filter(task => {
-        const isActiveRecurring = task.recurrenceType && ['daily', 'weekly', 'monthly', 'yearly'].includes(task.recurrenceType);
-        const isStoppedRecurring = !task.recurrenceType && task._count.childTasks > 0;
-        return isActiveRecurring || isStoppedRecurring;
-      });
-
-      // Filter in JavaScript to match organization
-      const orgParentRecurring = parentRecurringTasks.filter(task => {
-        const userOrgId = req.user?.organizationId;
-        if (!userOrgId) return false;
-        
-        return (
-          task.creator?.organizationId === userOrgId ||
-          task.assignee?.organizationId === userOrgId ||
-          task.department?.organizationId === userOrgId ||
-          task.project?.organizationId === userOrgId
-        );
-      });
-
-      console.log('[DEBUG Parent Recurring] Parent recurring tasks in user org (JS filtered):', JSON.stringify(orgParentRecurring.map(t => ({
-        id: t.id,
-        title: t.title,
-        recurrenceType: t.recurrenceType,
-        childTasksCount: t._count.childTasks,
-        creatorOrg: t.creator?.organizationId,
-        assigneeOrg: t.assignee?.organizationId,
-        deptOrg: t.department?.organizationId,
-        projectOrg: t.project?.organizationId
-      })), null, 2));
-      
-      // Filter for parent tasks that are also recurring (active or stopped)
-      additionalFilters.push({ parentTaskId: null });
-      // Note: We'll handle the recurrenceType filter differently since we need to include stopped tasks
-      // We'll filter in JavaScript after fetching
-      console.log('[DEBUG Parent Filter] Added parentTaskId null filter (will filter recurrence in JS)');
-      
-      // Mark that we need special handling for parent recurring filter
-      // This will be used later to apply organization filtering in JavaScript
-      (req as any).__parentRecurringFilterActive = true;
-      (req as any).__includeStoppedRecurring = true; // Flag to include stopped recurring tasks
     }
 
     // Handle child tasks filter - filter tasks that have a parentTaskId (are child instances)
     if (isQueryParamTrue(showChildTasksOnly)) {
       additionalFilters.push({
         parentTaskId: { not: null }
+      });
+    }
+
+    // Handle pending reminders filter - show tasks with pending reminders (bell icon)
+    // A reminder is pending if: reminderType is not 'none', lastReminderSentAt exists, and reminderAcknowledgedAt is null
+    if (isQueryParamTrue(showPendingRemindersOnly)) {
+      additionalFilters.push({
+        AND: [
+          { reminderType: { not: 'none' } },
+          { reminderType: { not: null } },
+          { lastReminderSentAt: { not: null } },
+          { reminderAcknowledgedAt: null }
+        ]
       });
     }
 
@@ -745,65 +683,12 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     
     console.log('[DEBUG Filters] Final whereWithValidCreator:', JSON.stringify(whereWithValidCreator, null, 2));
 
-    // Debug: Check if there are any parent recurring tasks at all (without other filters)
-    if (isQueryParamTrue(showParentRecurringOnly)) {
-      const debugCount = await prisma.task.count({
-        where: {
-          parentTaskId: null,
-          recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] }
-        }
-      });
-      console.log('[DEBUG Parent Recurring Filter] Raw parent recurring tasks count (no other filters):', debugCount);
-      
-      // Find the specific task "neew p" to inspect its data
-      const specificTask = await prisma.task.findFirst({
-        where: {
-          title: { contains: 'neew p', mode: 'insensitive' }
-        },
-            select: {
-              id: true,
-          title: true,
-          recurrenceType: true,
-          parentTaskId: true,
-          status: true,
-          creatorId: true
-        }
-      });
-      
-      if (specificTask) {
-        console.log('[DEBUG Parent Recurring Filter] Found task "neew p":', JSON.stringify(specificTask, null, 2));
-        console.log('[DEBUG Parent Recurring Filter] parentTaskId type:', typeof specificTask.parentTaskId);
-        console.log('[DEBUG Parent Recurring Filter] parentTaskId value:', specificTask.parentTaskId);
-        console.log('[DEBUG Parent Recurring Filter] parentTaskId === null:', specificTask.parentTaskId === null);
-        console.log('[DEBUG Parent Recurring Filter] recurrenceType:', specificTask.recurrenceType);
-        console.log('[DEBUG Parent Recurring Filter] recurrenceType in array:', ['daily', 'weekly', 'monthly', 'yearly'].includes(specificTask.recurrenceType || ''));
-      } else {
-        console.log('[DEBUG Parent Recurring Filter] Task "neew p" not found');
-      }
-      
-      // Also check all tasks with recurrenceType
-      const allRecurring = await prisma.task.findMany({
-        where: {
-          recurrenceType: { not: null }
-        },
-        select: {
-          id: true,
-          title: true,
-          recurrenceType: true,
-          parentTaskId: true
-        },
-        take: 5
-      });
-      console.log('[DEBUG Parent Recurring Filter] Sample recurring tasks:', JSON.stringify(allRecurring, null, 2));
-    }
-
-    // Get total count for pagination (before applying skip/take)
-    // If parent recurring filter is active, we'll adjust the count after filtering
-    let totalCount = await prisma.task.count({
+    // Get total count for pagination
+    const totalCount = await prisma.task.count({
       where: whereWithValidCreator,
     });
     
-    console.log('[DEBUG Filters] Total count before JS filter:', totalCount);
+    console.log('[DEBUG Filters] Total count:', totalCount);
 
     // Fetch tasks with pagination
     const tasks = await prisma.task.findMany({
@@ -821,7 +706,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
           } 
         },
         department: true,
-        flag: { select: { id: true, name: true, color: true } }, // Include flag relation
+        flag: { select: { id: true, name: true, color: true } },
         project: { select: { id: true, name: true, color: true } },
         folder: { select: { id: true, name: true, color: true } },
         approvers: {
@@ -836,52 +721,14 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
           select: {
             approvers: true,
             comments: true,
-            childTasks: true, // Include child tasks count for stopped recurring check
+            childTasks: true,
           },
         },
       },
       orderBy: { createdAt: 'desc' },
     });
 
-    // Apply parent recurring filter in JavaScript if needed
-    let filteredTasks = tasks;
-    if ((req as any).__parentRecurringFilterActive) {
-      console.log('[DEBUG Parent Recurring Filter] Applying JS filter to', tasks.length, 'tasks');
-      
-      filteredTasks = tasks.filter(task => {
-        const isActiveRecurring = task.recurrenceType && 
-          ['daily', 'weekly', 'monthly', 'yearly'].includes(task.recurrenceType);
-        const isStoppedRecurring = !task.recurrenceType && 
-          (task._count?.childTasks > 0);
-        
-        const matches = isActiveRecurring || isStoppedRecurring;
-        
-        if (!matches && tasks.length > 0) {
-          console.log('[DEBUG Parent Recurring Filter] Filtered out task:', {
-            id: task.id,
-            title: task.title?.substring(0, 30),
-            recurrenceType: task.recurrenceType,
-            childTasksCount: task._count?.childTasks || 0,
-            isActiveRecurring,
-            isStoppedRecurring
-          });
-        }
-        
-        return matches;
-      });
-      
-      console.log('[DEBUG Parent Recurring Filter] Tasks before JS filter:', tasks.length);
-      console.log('[DEBUG Parent Recurring Filter] Tasks after JS filter:', filteredTasks.length);
-      
-      if (filteredTasks.length > 0) {
-        console.log('[DEBUG Parent Recurring Filter] Sample filtered task:', {
-          id: filteredTasks[0].id,
-          title: filteredTasks[0].title,
-          recurrenceType: filteredTasks[0].recurrenceType,
-          childTasksCount: filteredTasks[0]._count?.childTasks || 0
-        });
-      }
-    }
+    const filteredTasks = tasks;
 
     // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
     const taskIds = filteredTasks.map(t => t.id);
@@ -961,11 +808,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       };
     });
 
-    // Adjust total count if JavaScript filtering was applied
-    if ((req as any).__parentRecurringFilterActive) {
-      totalCount = filteredTasks.length;
-      console.log('[DEBUG Filters] Total count after JS filter:', totalCount);
-    }
+    // Total count is already calculated correctly above (before pagination for parent recurring filter)
 
     // Return paginated response
     res.json({
