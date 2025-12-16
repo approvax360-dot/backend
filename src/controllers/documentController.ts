@@ -1627,8 +1627,8 @@ export const getInvitationDetails = async (req: AuthRequest, res: Response): Pro
                   }
                 }
               }
-            }
-          }
+                }
+        } as any
         },
         participants: {
           include: {
@@ -1637,22 +1637,22 @@ export const getInvitationDetails = async (req: AuthRequest, res: Response): Pro
             }
           }
         }
-      }
-    });
+      } as any
+    }) as any;
     
     if (!document) {
       res.status(404).json({ error: 'Document not found' });
       return;
     }
     
-    const participant = document.participants.find((p: any) => p.userId === req.user!.userId);
+    const participant = document.participants?.find((p: any) => p.userId === req.user!.userId);
     if (!participant) {
       res.status(403).json({ error: 'You are not invited to this meeting' });
       return;
     }
     
     // Filter acknowledgments for current user's participant record
-    const agendaItemsWithUserAcks = document.agendaItems.map((item: any) => {
+    const agendaItemsWithUserAcks = (document.agendaItems || []).map((item: any) => {
       const userAck = item.acknowledgments?.find((ack: any) => 
         ack.participant?.userId === req.user!.userId
       );
