@@ -1622,7 +1622,8 @@ export const getInvitationDetails = async (req: AuthRequest, res: Response): Pro
               include: {
                 participant: {
                   select: {
-                    userId: true
+                    userId: true,
+                    id: true
                   }
                 }
               }
@@ -1644,16 +1645,16 @@ export const getInvitationDetails = async (req: AuthRequest, res: Response): Pro
       return;
     }
     
-    const participant = document.participants.find(p => p.userId === req.user!.userId);
+    const participant = document.participants.find((p: any) => p.userId === req.user!.userId);
     if (!participant) {
       res.status(403).json({ error: 'You are not invited to this meeting' });
       return;
     }
     
     // Filter acknowledgments for current user's participant record
-    const agendaItemsWithUserAcks = document.agendaItems.map(item => {
-      const userAck = item.acknowledgments.find((ack: any) => 
-        ack.participant.userId === req.user!.userId
+    const agendaItemsWithUserAcks = document.agendaItems.map((item: any) => {
+      const userAck = item.acknowledgments?.find((ack: any) => 
+        ack.participant?.userId === req.user!.userId
       );
       return {
         ...item,
@@ -1682,7 +1683,10 @@ export const getInvitationDetails = async (req: AuthRequest, res: Response): Pro
         respondedAt: participant.respondedAt,
         responseComment: participant.responseComment
       },
-      agendaItems: agendaItemsWithUserAcks.map(({ acknowledgments, ...item }) => item)
+      agendaItems: agendaItemsWithUserAcks.map((item: any) => {
+        const { acknowledgments, ...rest } = item;
+        return rest;
+      })
     });
   } catch (error: any) {
     console.error('Get invitation details error:', error);
