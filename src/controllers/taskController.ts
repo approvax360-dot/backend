@@ -2251,7 +2251,19 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
     const isAdmin = req.user!.role === 'admin';
     const isCreator = task.creatorId === req.user!.userId;
 
-    if (!isAssignee && !isAdmin && !isCreator) {
+    // Assignee can always edit
+    if (isAssignee) {
+      // Allow assignee to edit - no restrictions
+    } 
+    // Creator or admin can only edit if task hasn't been started (status is 'open')
+    else if ((isAdmin || isCreator) && task.status !== 'open') {
+      res.status(403).json({ 
+        error: 'Creator and admin can only edit tasks before assignee starts working on them. Task status must be "open".' 
+      });
+      return;
+    }
+    // User doesn't have permission
+    else if (!isAssignee && !isAdmin && !isCreator) {
       res.status(403).json({ error: 'Only assignee, creator, or admin can update task' });
       return;
     }
@@ -2367,14 +2379,6 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
 
     // Track due date changes - ONLY CREATOR CAN CHANGE DUE DATE
     if (dueDate !== undefined) {
-      // Check if user is creator
-      if (!isCreator) {
-        res.status(403).json({ 
-          error: 'Only the task creator can change the due date. Please use "Request to change due date" option.' 
-        });
-        return;
-      }
-
       const oldDueDate = oldTask.dueDate;
       // Handle date string (YYYY-MM-DD) or ISO string or Date object
       let newDueDate: Date | null = null;
@@ -2416,7 +2420,16 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       const oldDateStr = formatDateForDisplay(oldDueDate);
       const newDateStr = formatDateForDisplay(newDueDate);
       
+      // Only enforce creator restriction if the due date is actually changing
       if (oldDateStr !== newDateStr) {
+        // Check if user is creator (only when due date is changing)
+        if (!isCreator) {
+          res.status(403).json({ 
+            error: 'Only the task creator can change the due date. Please use "Request to change due date" option.' 
+          });
+          return;
+        }
+        
         updateData.dueDate = newDueDate;
         activities.push({
           action: 'due_date_changed',

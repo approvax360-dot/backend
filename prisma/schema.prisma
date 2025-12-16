@@ -860,7 +860,7 @@ model DocumentParticipant {
 
   // Invitation fields
   invitationStatus String    @default("pending") // 'pending' | 'accepted' | 'declined'
-  invitedAt        DateTime  @default(now())
+  invitedAt        DateTime? @default(now()) // Made nullable to support existing records
   respondedAt      DateTime?
   responseComment  String? // Optional comment when accepting/declining
 
