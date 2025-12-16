@@ -14,6 +14,7 @@
     "migrate:organizations": "ts-node src/scripts/migrateToOrganizations.ts",
     "create-super-admin": "ts-node src/scripts/createSuperAdmin.ts",
     "seed:plans": "ts-node src/scripts/seedSubscriptionPlans.ts",
+    "fix:null-dates": "ts-node src/scripts/fixNullDates.ts",
     "test": "jest",
     "test:watch": "jest --watch",
     "lint": "eslint src/**/*.ts"
