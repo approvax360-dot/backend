@@ -3,6 +3,8 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { createTaskFromActionItem } from '../services/documentService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
+import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
+import { format } from 'date-fns';
 
 // Helper function to compute displayNumber from itemNumber and parent
 const computeDisplayNumber = (itemNumber: number, parentItemNumber?: number | null): string => {
@@ -897,6 +899,52 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
   }
 };
 
+// Helper function to send meeting invitations
+const sendMeetingInvitations = async (documentId: string, participants: any[]) => {
+  try {
+    const internalUsers = participants.filter(p => p.userId && p.role === 'attendee');
+    const userIds = internalUsers.map(p => p.userId!);
+    
+    if (userIds.length > 0) {
+      const document = await prisma.document.findUnique({
+        where: { id: documentId },
+        select: { 
+          title: true, 
+          meetingDate: true, 
+          meetingTime: true, 
+          meetingLocation: true,
+          createdBy: {
+            select: { name: true }
+          }
+        }
+      });
+      
+      if (document) {
+        const meetingDateStr = document.meetingDate 
+          ? format(new Date(document.meetingDate), 'PPP')
+          : 'TBD';
+        const meetingTimeStr = document.meetingTime || '';
+        const locationStr = document.meetingLocation || '';
+        
+        const dateTimeLocation = [meetingDateStr, meetingTimeStr, locationStr]
+          .filter(Boolean)
+          .join(' • ');
+        
+        await createNotificationsForUsers(userIds, {
+          type: NotificationTypes.MEETING_INVITATION,
+          title: 'Meeting Invitation',
+          message: `You've been invited to "${document.title}"${dateTimeLocation ? ` on ${dateTimeLocation}` : ''}`,
+          link: `/documents/${documentId}/invitation`,
+          metadata: { documentId, invitationType: 'meeting' }
+        });
+      }
+    }
+  } catch (error) {
+    console.error('Error sending meeting invitations:', error);
+    // Don't throw - invitations are non-critical
+  }
+};
+
 // Update document
 export const updateDocument = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -1264,6 +1312,11 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       data: updateData,
     });
 
+    // Send meeting invitations to participants (only for new submissions, not resubmissions)
+    if (document.status === 'draft') {
+      await sendMeetingInvitations(id, document.participants);
+    }
+
     // Create tasks from action items (category='action_item')
     for (const agendaItem of document.agendaItems) {
       if (agendaItem.category === 'action_item' && agendaItem.assignedToId) {
@@ -1486,5 +1539,220 @@ export const addDocumentComment = async (req: AuthRequest, res: Response): Promi
   } catch (error: any) {
     console.error('Add document comment error:', error);
     res.status(500).json({ error: 'Failed to add comment' });
+  }
+};
+
+// Respond to meeting invitation (accept or decline)
+export const respondToInvitation = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { documentId } = req.params;
+    const { status, comment } = req.body; // status: 'accepted' | 'declined'
+    
+    if (!['accepted', 'declined'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status. Must be accepted or declined' });
+      return;
+    }
+    
+    const participant = await prisma.documentParticipant.findFirst({
+      where: {
+        documentId,
+        userId: req.user!.userId
+      }
+    });
+    
+    if (!participant) {
+      res.status(404).json({ error: 'Invitation not found' });
+      return;
+    }
+    
+    const updated = await prisma.documentParticipant.update({
+      where: { id: participant.id },
+      data: {
+        invitationStatus: status,
+        respondedAt: new Date(),
+        responseComment: comment || null
+      }
+    });
+    
+    // Notify document creator
+    const document = await prisma.document.findUnique({
+      where: { id: documentId },
+      select: { 
+        id: true,
+        title: true, 
+        createdById: true
+      }
+    });
+    
+    if (document && document.createdById !== req.user!.userId) {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user!.userId },
+        select: { name: true }
+      });
+      
+      await createNotification({
+        userId: document.createdById,
+        type: NotificationTypes.MEETING_INVITATION_RESPONSE,
+        title: 'Invitation Response',
+        message: `${user?.name} ${status} the invitation to "${document.title}"`,
+        link: `/documents/${documentId}`,
+        metadata: { documentId, participantId: participant.id, status }
+      });
+    }
+    
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Respond to invitation error:', error);
+    res.status(500).json({ error: 'Failed to respond to invitation' });
+  }
+};
+
+// Get invitation details for current user
+export const getInvitationDetails = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { documentId } = req.params;
+    
+    const document = await prisma.document.findUnique({
+      where: { id: documentId },
+      include: {
+        agendaItems: {
+          orderBy: { itemNumber: 'asc' },
+          include: {
+            acknowledgments: {
+              include: {
+                participant: {
+                  select: {
+                    userId: true
+                  }
+                }
+              }
+            }
+          }
+        },
+        participants: {
+          include: {
+            user: {
+              select: { id: true, name: true, email: true }
+            }
+          }
+        }
+      }
+    });
+    
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    
+    const participant = document.participants.find(p => p.userId === req.user!.userId);
+    if (!participant) {
+      res.status(403).json({ error: 'You are not invited to this meeting' });
+      return;
+    }
+    
+    // Filter acknowledgments for current user's participant record
+    const agendaItemsWithUserAcks = document.agendaItems.map(item => {
+      const userAck = item.acknowledgments.find((ack: any) => 
+        ack.participant.userId === req.user!.userId
+      );
+      return {
+        ...item,
+        acknowledgment: userAck ? {
+          status: userAck.status,
+          comments: userAck.comments,
+          acknowledgedAt: userAck.acknowledgedAt
+        } : null
+      };
+    });
+    
+    res.json({
+      document: {
+        id: document.id,
+        title: document.title,
+        meetingDate: document.meetingDate,
+        meetingTime: document.meetingTime,
+        meetingLocation: document.meetingLocation,
+        meetingDuration: document.meetingDuration,
+        summary: document.summary,
+        notes: document.notes,
+        conclusion: document.conclusion
+      },
+      participant: {
+        invitationStatus: participant.invitationStatus,
+        respondedAt: participant.respondedAt,
+        responseComment: participant.responseComment
+      },
+      agendaItems: agendaItemsWithUserAcks.map(({ acknowledgments, ...item }) => item)
+    });
+  } catch (error: any) {
+    console.error('Get invitation details error:', error);
+    res.status(500).json({ error: 'Failed to fetch invitation details' });
+  }
+};
+
+// Acknowledge agenda item
+export const acknowledgeAgendaItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { itemId } = req.params;
+    const { status, comments } = req.body; // status: 'acknowledged' | 'disagreed' | 'needs_clarification'
+    
+    if (!['acknowledged', 'disagreed', 'needs_clarification'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status. Must be acknowledged, disagreed, or needs_clarification' });
+      return;
+    }
+    
+    // Find agenda item
+    const agendaItem = await prisma.agendaItem.findUnique({
+      where: { id: itemId },
+      include: {
+        document: {
+          select: { id: true }
+        }
+      }
+    });
+    
+    if (!agendaItem) {
+      res.status(404).json({ error: 'Agenda item not found' });
+      return;
+    }
+    
+    // Find participant
+    const participant = await prisma.documentParticipant.findFirst({
+      where: {
+        documentId: agendaItem.documentId,
+        userId: req.user!.userId
+      }
+    });
+    
+    if (!participant) {
+      res.status(403).json({ error: 'You are not a participant in this meeting' });
+      return;
+    }
+    
+    // Create or update acknowledgment
+    const acknowledgment = await prisma.agendaItemAcknowledgment.upsert({
+      where: {
+        agendaItemId_participantId: {
+          agendaItemId: itemId,
+          participantId: participant.id
+        }
+      },
+      create: {
+        agendaItemId: itemId,
+        participantId: participant.id,
+        status,
+        comments: comments || null
+      },
+      update: {
+        status,
+        comments: comments || null,
+        acknowledgedAt: new Date()
+      }
+    });
+    
+    res.json(acknowledgment);
+  } catch (error: any) {
+    console.error('Acknowledge agenda item error:', error);
+    res.status(500).json({ error: 'Failed to acknowledge agenda item' });
   }
 };

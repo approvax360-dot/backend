@@ -80,6 +80,9 @@ export const NotificationTypes = {
   DUE_DATE_CHANGE_REQUESTED: 'due_date_change_requested',
   DUE_DATE_CHANGE_APPROVED: 'due_date_change_approved',
   DUE_DATE_CHANGE_REJECTED: 'due_date_change_rejected',
+  MEETING_INVITATION: 'meeting_invitation',
+  MEETING_INVITATION_RESPONSE: 'meeting_invitation_response',
+  AGENDA_ITEM_ACKNOWLEDGED: 'agenda_item_acknowledged',
 } as const;
 
 /**

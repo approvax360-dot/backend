@@ -203,7 +203,6 @@ model Task {
   // Reminder fields (mutually exclusive with recurrence)
   reminderType         String?           // 'none' | 'daily' | 'weekly' | 'biweekly' | 'monthly'
   reminderFrequency    Int               @default(1) // e.g., every 2 weeks
-  reminderRule         String?           // JSON string with weekdays/monthlyDay (similar to recurrenceRule)
   reminderStartDate    DateTime?         // When to start sending reminders
   reminderEndDate      DateTime?         // When to stop (defaults to dueDate)
   nextReminderDate     DateTime?         // When to send next reminder
@@ -855,9 +854,20 @@ model DocumentParticipant {
   role       String   // 'attendee' | 'guest' | 'cc'
   name       String?  // For external participants
   email      String?  // For external participants
+  
+  // Invitation fields
+  invitationStatus String  @default("pending") // 'pending' | 'accepted' | 'declined'
+  invitedAt        DateTime @default(now())
+  respondedAt      DateTime?
+  responseComment  String?  // Optional comment when accepting/declining
+  
   createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  acknowledgments AgendaItemAcknowledgment[]
 
   @@index([documentId])
+  @@index([userId, invitationStatus])
   @@map("document_participants")
 }
 
@@ -874,6 +884,22 @@ model DocumentApprover {
 
   @@index([documentId])
   @@map("document_approvers")
+}
+
+model AgendaItemAcknowledgment {
+  id            String    @id @default(uuid()) @map("_id")
+  agendaItemId  String
+  agendaItem    AgendaItem @relation(fields: [agendaItemId], references: [id], onDelete: Cascade)
+  participantId String
+  participant   DocumentParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  status        String    // 'acknowledged' | 'disagreed' | 'needs_clarification'
+  comments      String?
+  acknowledgedAt DateTime @default(now())
+  
+  @@unique([agendaItemId, participantId])
+  @@index([agendaItemId])
+  @@index([participantId])
+  @@map("agenda_item_acknowledgments")
 }
 
 model DocumentAttachment {

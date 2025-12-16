@@ -16,6 +16,9 @@ import {
   submitDocument,
   approveDocument,
   addDocumentComment,
+  respondToInvitation,
+  getInvitationDetails,
+  acknowledgeAgendaItem,
 } from '../controllers/documentController';
 import {
   getDocumentTypes,
@@ -52,5 +55,8 @@ router.put('/:id', updateDocument);
 router.post('/:id/submit', submitDocument);
 router.post('/:id/approve', approveDocument);
 router.post('/:id/comments', addDocumentComment);
+router.get('/:documentId/invitation', getInvitationDetails);
+router.post('/:documentId/invitation/respond', respondToInvitation);
+router.post('/agenda-items/:itemId/acknowledge', acknowledgeAgendaItem);
 
 export default router;
