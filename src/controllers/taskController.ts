@@ -506,7 +506,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
@@ -554,6 +554,32 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
 
     // Initialize AND array for complex filters
     const additionalFilters: any[] = [];
+
+    // Handle search query - search in title, description, and assignee name
+    if (search && typeof search === 'string' && search.trim().length > 0) {
+      const searchTerm = search.trim();
+      // Get user IDs that match the search term (by name or email)
+      const matchingUsers = await prisma.user.findMany({
+        where: {
+          organizationId: req.user?.organizationId || undefined,
+          OR: [
+            { name: { contains: searchTerm, mode: 'insensitive' } },
+            { email: { contains: searchTerm, mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true },
+      });
+      const matchingUserIds = matchingUsers.map(u => u.id);
+
+      // Add search filter - search in title, description, or assignee
+      additionalFilters.push({
+        OR: [
+          { title: { contains: searchTerm, mode: 'insensitive' } },
+          { description: { contains: searchTerm, mode: 'insensitive' } },
+          ...(matchingUserIds.length > 0 ? [{ assigneeId: { in: matchingUserIds } }] : []),
+        ],
+      });
+    }
 
     // Handle overdue filter - use status = 'overdue' instead of checking dueDate
     if (isQueryParamTrue(showOverdueOnly)) {

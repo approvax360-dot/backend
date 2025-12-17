@@ -61,7 +61,7 @@ export const calculateNextReminderDate = (
         // Fallback: if no weekday match found, use interval-based weekly
         return addWeeks(date, reminderFrequency);
       } else {
-        return addWeeks(date, reminderFrequency);
+      return addWeeks(date, reminderFrequency);
       }
     
     case 'biweekly':
@@ -160,7 +160,7 @@ export const processReminders = async (io?: any): Promise<{
 
         // Parse reminder rule if available
         const reminderRule = parseReminderRule(task.reminderRule || null);
-        
+
         // Calculate next reminder date
         const nextReminderDate = calculateNextReminderDate(
           task.reminderType!,

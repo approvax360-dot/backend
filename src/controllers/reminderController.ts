@@ -144,7 +144,7 @@ export const updateReminderSettings = async (req: AuthRequest, res: Response): P
     const { id } = req.params;
     const { 
       reminderType, 
-      reminderFrequency,
+      reminderFrequency, 
       reminderRule,
       reminderStartDate, 
       reminderEndDate 
