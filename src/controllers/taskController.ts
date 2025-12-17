@@ -60,6 +60,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       // Reminder fields
       reminderType,
       reminderFrequency,
+      reminderRule,
       reminderStartDate,
       reminderEndDate,
     } = req.body;
@@ -352,7 +353,8 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         reminderType,
         reminderFrequency || 1,
         startDateForReminder,
-        endDateForReminder
+        endDateForReminder,
+        reminderRule || null
       );
     }
 
@@ -437,6 +439,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         ...(reminderType && reminderType !== 'none' ? {
           reminderType: reminderType,
           reminderFrequency: reminderFrequency || 1,
+          reminderRule: reminderRule ? (typeof reminderRule === 'string' ? reminderRule : JSON.stringify(reminderRule)) : null,
           reminderStartDate: reminderStartDate
             ? (typeof reminderStartDate === 'string'
               ? new Date(reminderStartDate)
@@ -2094,14 +2097,18 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
     const isAdmin = req.user!.role === 'admin';
     const isCreator = task.creatorId === req.user!.userId;
 
+    // Admin can always edit regardless of status
+    if (isAdmin) {
+      // Allow admin to edit - no restrictions
+    }
     // Assignee can always edit
-    if (isAssignee) {
+    else if (isAssignee) {
       // Allow assignee to edit - no restrictions
     } 
-    // Creator or admin can only edit if task hasn't been started (status is 'open')
-    else if ((isAdmin || isCreator) && task.status !== 'open') {
+    // Creator can only edit if task hasn't been started (status is 'open')
+    else if (isCreator && task.status !== 'open') {
       res.status(403).json({ 
-        error: 'Creator and admin can only edit tasks before assignee starts working on them. Task status must be "open".' 
+        error: 'Creator can only edit tasks before assignee starts working on them. Task status must be "open".' 
       });
       return;
     }

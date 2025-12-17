@@ -1,26 +1,86 @@
 import prisma from '../database';
-import { addDays, addWeeks, addMonths, isBefore, format } from 'date-fns';
+import { addDays, addWeeks, addMonths, isBefore, format, getDay } from 'date-fns';
 import { createNotification, NotificationTypes } from './notificationService';
 
+interface ReminderRule {
+  interval?: number; // e.g., every 2 days, every 3 weeks
+  weekdays?: string[]; // ['MO', 'TU', 'WE', ...] for weekly
+  monthlyDay?: number; // Day of month (1-31) for monthly
+}
+
 /**
- * Calculate the next reminder date based on reminder type and frequency
+ * Parse reminder rule from JSON string
+ */
+export const parseReminderRule = (ruleString: string | null): ReminderRule | null => {
+  if (!ruleString) return null;
+  try {
+    return JSON.parse(ruleString);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Calculate the next reminder date based on reminder type, frequency, and rule
  */
 export const calculateNextReminderDate = (
   reminderType: string,
   reminderFrequency: number,
-  fromDate: Date
+  fromDate: Date,
+  reminderRule: ReminderRule | null = null
 ): Date => {
   const date = new Date(fromDate);
   
   switch (reminderType) {
     case 'daily':
       return addDays(date, reminderFrequency);
+    
     case 'weekly':
-      return addWeeks(date, reminderFrequency);
+      // For weekly, find the next occurrence based on weekdays if specified
+      if (reminderRule?.weekdays && reminderRule.weekdays.length > 0) {
+        const weekdayMap: { [key: string]: number } = {
+          'MO': 1, 'TU': 2, 'WE': 3, 'TH': 4, 'FR': 5, 'SA': 6, 'SU': 0
+        };
+        
+        let candidateDate = addDays(date, 1);
+        let attempts = 0;
+        const maxAttempts = 14; // Don't search more than 2 weeks ahead
+        
+        while (attempts < maxAttempts) {
+          const dayOfWeek = candidateDate.getDay();
+          const dayName = Object.keys(weekdayMap).find(key => weekdayMap[key] === dayOfWeek);
+          
+          if (dayName && reminderRule.weekdays.includes(dayName)) {
+            return candidateDate;
+          }
+          
+          candidateDate = addDays(candidateDate, 1);
+          attempts++;
+        }
+        
+        // Fallback: if no weekday match found, use interval-based weekly
+        return addWeeks(date, reminderFrequency);
+      } else {
+        return addWeeks(date, reminderFrequency);
+      }
+    
     case 'biweekly':
       return addWeeks(date, reminderFrequency * 2);
+    
     case 'monthly':
-      return addMonths(date, reminderFrequency);
+      // For monthly, add interval months, then adjust to the specified day
+      const nextMonth = addMonths(date, reminderFrequency);
+      if (reminderRule?.monthlyDay) {
+        // Set to the specified day of the month
+        const year = nextMonth.getFullYear();
+        const month = nextMonth.getMonth();
+        const daysInMonth = new Date(year, month + 1, 0).getDate();
+        const day = Math.min(reminderRule.monthlyDay, daysInMonth);
+        return new Date(year, month, day);
+      } else {
+        return nextMonth;
+      }
+    
     default:
       return date;
   }
@@ -98,11 +158,15 @@ export const processReminders = async (io?: any): Promise<{
           }
         }, io);
 
+        // Parse reminder rule if available
+        const reminderRule = parseReminderRule(task.reminderRule || null);
+        
         // Calculate next reminder date
         const nextReminderDate = calculateNextReminderDate(
           task.reminderType!,
           task.reminderFrequency || 1,
-          now
+          now,
+          reminderRule
         );
 
         // Check if next reminder date exceeds end date
@@ -159,7 +223,8 @@ export const initializeReminder = async (
   reminderType: string,
   reminderFrequency: number,
   reminderStartDate: Date | null,
-  reminderEndDate: Date | null
+  reminderEndDate: Date | null,
+  reminderRule: string | null = null
 ): Promise<Date | null> => {
   if (!reminderType || reminderType === 'none') {
     return null;
@@ -168,11 +233,15 @@ export const initializeReminder = async (
   // Use reminderStartDate if provided, otherwise use task startDate or current date
   const startDate = reminderStartDate || new Date();
   
+  // Parse reminder rule if available
+  const parsedRule = parseReminderRule(reminderRule);
+  
   // Calculate first reminder date
   const firstReminderDate = calculateNextReminderDate(
     reminderType,
     reminderFrequency,
-    startDate
+    startDate,
+    parsedRule
   );
 
   // Check if first reminder date exceeds end date

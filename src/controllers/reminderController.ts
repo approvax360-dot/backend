@@ -144,7 +144,8 @@ export const updateReminderSettings = async (req: AuthRequest, res: Response): P
     const { id } = req.params;
     const { 
       reminderType, 
-      reminderFrequency, 
+      reminderFrequency,
+      reminderRule,
       reminderStartDate, 
       reminderEndDate 
     } = req.body;
@@ -207,6 +208,10 @@ export const updateReminderSettings = async (req: AuthRequest, res: Response): P
       updateData.reminderFrequency = Math.max(1, parseInt(reminderFrequency) || 1);
     }
 
+    if (reminderRule !== undefined) {
+      updateData.reminderRule = reminderRule ? (typeof reminderRule === 'string' ? reminderRule : JSON.stringify(reminderRule)) : null;
+    }
+
     if (reminderStartDate !== undefined) {
       updateData.reminderStartDate = reminderStartDate ? new Date(reminderStartDate) : null;
     }
@@ -220,13 +225,15 @@ export const updateReminderSettings = async (req: AuthRequest, res: Response): P
       const startDate = updateData.reminderStartDate || task.reminderStartDate || task.startDate || new Date();
       const endDate = updateData.reminderEndDate || task.reminderEndDate || task.dueDate;
       const frequency = updateData.reminderFrequency || task.reminderFrequency || 1;
+      const rule = updateData.reminderRule || task.reminderRule || null;
 
       updateData.nextReminderDate = await initializeReminder(
         id,
         updateData.reminderType,
         frequency,
         startDate ? new Date(startDate) : null,
-        endDate ? new Date(endDate) : null
+        endDate ? new Date(endDate) : null,
+        rule
       );
     }
 
