@@ -1,26 +1,93 @@
 import { Response } from 'express';
-import { PrismaClient } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth';
-
-const prisma = new PrismaClient();
+import prisma from '../database';
+import { checkTaskAccess } from '../utils/taskAccessFilter';
+import { verifyOrganizationAccess } from '../utils/organizationFilter';
 
 // Get all checklist items for a task
 export const getChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { taskId } = req.params;
+    console.log('[Checklist] Fetching items for taskId:', taskId);
+    
+    // Verify task exists and user has access
+    const task = await prisma.task.findUnique({
+      where: { id: taskId },
+      include: {
+        creator: { select: { organizationId: true } },
+        assignee: { select: { organizationId: true } },
+        department: { select: { organizationId: true } },
+        project: { select: { organizationId: true } },
+      },
+    });
+
+    if (!task) {
+      console.log('[Checklist] Task not found:', taskId);
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check task access (role-based permissions)
+    const userId = req.user!.userId;
+    const accessCheck = await checkTaskAccess(req, taskId);
+    if (!accessCheck.hasAccess) {
+      // Fallback: Allow if user is creator, assignee, or admin
+      const isCreator = task.creatorId === userId;
+      const isAssignee = task.assigneeId === userId;
+      const isAdmin = req.user!.role === 'admin';
+      
+      if (!isCreator && !isAssignee && !isAdmin) {
+        console.log('[Checklist] Access denied:', accessCheck.reason);
+        res.status(403).json({ 
+          error: accessCheck.reason || 'Access denied' 
+        });
+        return;
+      } else {
+        console.log('[Checklist] Access granted via fallback (creator/assignee/admin)');
+      }
+    }
+
+    // Verify organization access
+    const taskOrgId = task.creator?.organizationId || 
+                      task.assignee?.organizationId || 
+                      task.department?.organizationId || 
+                      task.project?.organizationId;
+    
+    const hasOrgAccess = await verifyOrganizationAccess(req, taskOrgId || null);
+    if (!hasOrgAccess) {
+      console.log('[Checklist] Organization access denied for task:', taskId);
+      // Don't block if user is admin or has direct task access
+      const isAdmin = req.user!.role === 'admin';
+      const isCreator = task.creatorId === userId;
+      const isAssignee = task.assigneeId === userId;
+      
+      if (!isAdmin && !isCreator && !isAssignee) {
+        res.status(403).json({ error: 'Access denied: Task belongs to a different organization' });
+        return;
+      } else {
+        console.log('[Checklist] Organization check bypassed (admin/creator/assignee)');
+      }
+    }
     
     const items = await prisma.checklistItem.findMany({
       where: { taskId },
       include: {
         user: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
+        completedByUser: { select: { id: true, name: true, email: true } },
       },
       orderBy: { createdAt: 'asc' },
     });
 
+    console.log('[Checklist] Found items:', items.length, 'for taskId:', taskId);
+    if (items.length > 0) {
+      console.log('[Checklist] Item IDs:', items.map(i => i.id));
+      console.log('[Checklist] Item titles:', items.map(i => i.title));
+    }
     res.json(items);
   } catch (error: any) {
-    console.error('Get checklist items error:', error);
+    console.error('[Checklist] Get checklist items error:', error);
+    console.error('[Checklist] Error stack:', error.stack);
     res.status(500).json({ error: 'Failed to fetch checklist items' });
   }
 };
@@ -88,11 +155,11 @@ export const createChecklistItem = async (req: AuthRequest, res: Response): Prom
   }
 };
 
-// Update checklist item (toggle completion or update title/assignee)
+// Update checklist item (toggle completion or update title/assignee/description)
 export const updateChecklistItem = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { itemId } = req.params;
-    const { title, completed, assigneeId } = req.body;
+    const { title, completed, assigneeId, description } = req.body;
 
     const item = await prisma.checklistItem.findUnique({
       where: { id: itemId },
@@ -119,7 +186,7 @@ export const updateChecklistItem = async (req: AuthRequest, res: Response): Prom
 
     const updateData: any = {};
     if (title !== undefined) updateData.title = title.trim();
-    if (completed !== undefined) updateData.completed = completed;
+    if (description !== undefined) updateData.description = description?.trim() || null;
     if (assigneeId !== undefined) {
       if (assigneeId) {
         const assignee = await prisma.user.findUnique({ where: { id: assigneeId } });
@@ -130,6 +197,20 @@ export const updateChecklistItem = async (req: AuthRequest, res: Response): Prom
       }
       updateData.assigneeId = assigneeId || null;
     }
+    
+    // Handle completion acknowledgment
+    if (completed !== undefined) {
+      updateData.completed = completed;
+      if (completed && !item.completed) {
+        // Marking as completed - set completion timestamp and user
+        updateData.completedAt = new Date();
+        updateData.completedBy = req.user!.userId;
+      } else if (!completed && item.completed) {
+        // Marking as incomplete - clear completion data
+        updateData.completedAt = null;
+        updateData.completedBy = null;
+      }
+    }
 
     const updatedItem = await prisma.checklistItem.update({
       where: { id: itemId },
@@ -137,25 +218,41 @@ export const updateChecklistItem = async (req: AuthRequest, res: Response): Prom
       include: {
         user: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
+        completedByUser: { select: { id: true, name: true, email: true } },
       },
     });
 
-    // Create activity log
-    const action = completed !== undefined 
-      ? (completed ? 'checklist_item_completed' : 'checklist_item_uncompleted')
-      : 'checklist_item_updated';
-    
-    await prisma.taskActivity.create({
-      data: {
-        taskId: item.taskId,
-        userId: req.user!.userId,
-        action,
-        fieldName: 'checklist',
-        description: completed !== undefined
-          ? `Checklist item "${updatedItem.title}" ${completed ? 'completed' : 'marked as incomplete'}`
-          : `Checklist item "${updatedItem.title}" updated`,
-      },
-    });
+    // Create activity log ONLY for final changes (not intermediate edits)
+    // Only log when completion status changes or description is added/updated
+    const completionChanged = completed !== undefined && completed !== item.completed;
+    const descriptionChanged = description !== undefined && description !== (item.description || '');
+    const shouldLog = completionChanged || descriptionChanged;
+
+    if (shouldLog) {
+      const action = completionChanged
+        ? (completed ? 'checklist_item_completed' : 'checklist_item_uncompleted')
+        : 'checklist_item_updated';
+      
+      let logDescription = '';
+      if (completionChanged) {
+        logDescription = `Checklist item "${updatedItem.title}" ${completed ? 'completed' : 'marked as incomplete'}`;
+        if (description && description.trim()) {
+          logDescription += ` with note: "${description.trim()}"`;
+        }
+      } else if (descriptionChanged) {
+        logDescription = `Checklist item "${updatedItem.title}" updated${description && description.trim() ? ` with note: "${description.trim()}"` : ' (note removed)'}`;
+      }
+      
+      await prisma.taskActivity.create({
+        data: {
+          taskId: item.taskId,
+          userId: req.user!.userId,
+          action,
+          fieldName: 'checklist',
+          description: logDescription,
+        },
+      });
+    }
 
     res.json(updatedItem);
   } catch (error: any) {

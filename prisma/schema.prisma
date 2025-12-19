@@ -35,6 +35,7 @@ model User {
   attachments            Attachment[]
   checklistItems         ChecklistItem[]
   assignedChecklistItems ChecklistItem[] @relation("ChecklistItemAssignee")
+  completedChecklistItems ChecklistItem[] @relation("ChecklistItemCompletedBy")
 
   // Cheque Management Relations
   initiatedCheques        Cheque[]                 @relation("ChequeInitiator")
@@ -376,17 +377,21 @@ model Attachment {
 }
 
 model ChecklistItem {
-  id         String   @id @default(uuid()) @map("_id")
-  taskId     String
-  task       Task     @relation(fields: [taskId], references: [id])
-  userId     String
-  user       User     @relation(fields: [userId], references: [id])
-  assigneeId String?
-  assignee   User?    @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
-  title      String
-  completed  Boolean  @default(false)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  id          String    @id @default(uuid()) @map("_id")
+  taskId      String
+  task        Task      @relation(fields: [taskId], references: [id])
+  userId      String
+  user        User      @relation(fields: [userId], references: [id])
+  assigneeId  String?
+  assignee    User?     @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
+  title       String
+  description String?   // Description/notes for the checklist item
+  completed   Boolean   @default(false)
+  completedAt DateTime? // When the item was completed/acknowledged
+  completedBy String?   // User who completed/acknowledged it
+  completedByUser User? @relation("ChecklistItemCompletedBy", fields: [completedBy], references: [id])
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   @@map("checklist_items")
 }

@@ -416,6 +416,25 @@ export const createRecurringTaskInstance = async (
       });
     }
 
+    // Copy checklist items from parent task to child instance
+    const parentChecklistItems = await prisma.checklistItem.findMany({
+      where: { taskId: parentTask.id },
+    });
+
+    for (const item of parentChecklistItems) {
+      await prisma.checklistItem.create({
+        data: {
+          taskId: newTask.id,
+          userId: item.userId, // Keep same creator
+          title: item.title,
+          description: item.description, // Copy description if exists
+          completed: false, // Always start as incomplete for new instance
+          assigneeId: item.assigneeId, // Copy assignee if exists
+          // Don't copy completedAt or completedBy - new instance starts fresh
+        },
+      });
+    }
+
     // Create activity log
     await prisma.taskActivity.create({
       data: {

@@ -32,6 +32,7 @@ import {
   deleteTask,
   testRecurringTasks,
   stopRecurringTask,
+  syncChecklistToChildren,
   recoverDeletedRecurringParents,
   softDeleteRecurringTask,
   restoreRecurringTask,
@@ -122,6 +123,7 @@ router.post('/recover-deleted-parents', recoverDeletedRecurringParents); // Admi
 router.post('/recurring/reset-all', resetAllRecurringTasks); // Admin-only: Soft delete all recurring tasks
 router.post('/recurring/force-stop-all', forceStopAllRecurringTasks); // Admin-only: HARD STOP all recurring tasks (destructive)
 router.post('/:id/stop-recurring', stopRecurringTask);
+router.post('/:id/sync-checklist-to-children', syncChecklistToChildren);
 router.post('/:id/recurring/soft-delete', softDeleteRecurringTask); // Admin-only: Soft delete single recurring task
 router.post('/:id/recurring/restore', restoreRecurringTask); // Admin-only: Restore soft-deleted recurring task
 router.get('/', getTasks);
@@ -130,6 +132,11 @@ router.get('/:id/timeline', getTaskTimeline);
 router.get('/:id/approvers', getTaskApprovers);
 router.get('/:id/attachments', getTaskAttachments);
 router.get('/:id/reminder-history', getReminderHistory);
+// Checklist routes - MUST come before /:id to avoid route conflicts
+router.get('/:taskId/checklist', getChecklistItems);
+router.post('/:taskId/checklist', createChecklistItem);
+router.patch('/:taskId/checklist/:itemId', updateChecklistItem);
+router.delete('/:taskId/checklist/:itemId', deleteChecklistItem);
 router.get('/:id', getTaskById);
 router.post('/', createTask);
 // PATCH routes - specific routes must come before general /:id route
@@ -155,11 +162,6 @@ router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format
 router.delete('/:id/attachments/:attachmentId', deleteAttachment);
 router.delete('/:taskId/attachments/:attachmentId', deleteAttachment); // Alternative route format
-// Checklist routes
-router.get('/:taskId/checklist', getChecklistItems);
-router.post('/:taskId/checklist', createChecklistItem);
-router.patch('/:taskId/checklist/:itemId', updateChecklistItem);
-router.delete('/:taskId/checklist/:itemId', deleteChecklistItem);
 router.delete('/:id', deleteTask); // Delete task (must be after specific routes but before PATCH)
 
 export default router;

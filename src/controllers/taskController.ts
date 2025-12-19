@@ -951,6 +951,13 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
         ...attachment,
         createdAt: attachment.createdAt ? new Date(attachment.createdAt).toISOString() : null,
       })),
+      // Serialize checklistItems dates
+      checklistItems: task.checklistItems?.map((item: any) => ({
+        ...item,
+        createdAt: item.createdAt ? new Date(item.createdAt).toISOString() : null,
+        updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : null,
+        completedAt: item.completedAt ? new Date(item.completedAt).toISOString() : null,
+      })),
     };
 
     res.json(serializedTask);
@@ -3591,6 +3598,138 @@ export const stopRecurringTask = async (req: AuthRequest, res: Response): Promis
   } catch (error: any) {
     console.error('Stop recurring task error:', error);
     res.status(500).json({ error: 'Failed to stop recurring task' });
+  }
+};
+
+/**
+ * Sync checklist items from parent recurring task to all incomplete child instances
+ * Only syncs to tasks with status: open, in_progress, pending_approval, overdue
+ * Skips: completed, rejected
+ */
+export const syncChecklistToChildren = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params; // Parent task ID
+    
+    // Verify task exists and is a parent recurring task
+    const parentTask = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        checklistItems: true,
+        childTasks: {
+          select: { id: true, title: true, status: true }
+        }
+      }
+    });
+
+    if (!parentTask) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    if (parentTask.parentTaskId) {
+      res.status(400).json({ error: 'This is a child task. Only parent tasks can sync checklist items.' });
+      return;
+    }
+
+    if (!parentTask.recurrenceType || parentTask.recurrenceType === 'none') {
+      res.status(400).json({ error: 'This task is not a recurring task.' });
+      return;
+    }
+
+    if (parentTask.checklistItems.length === 0) {
+      res.status(400).json({ error: 'Parent task has no checklist items to sync.' });
+      return;
+    }
+
+    // Check permissions - only creator or admin can sync
+    const isCreator = parentTask.creatorId === req.user!.userId;
+    const user = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { role: true },
+    });
+    const isAdmin = user?.role === 'admin';
+    
+    if (!isCreator && !isAdmin) {
+      res.status(403).json({ error: 'Only the task creator or admin can sync checklist items.' });
+      return;
+    }
+
+    // Filter to only incomplete child tasks (Option A)
+    // Only sync to: open, in_progress, pending_approval, overdue
+    // Skip: completed, rejected
+    const incompleteStatuses = ['open', 'in_progress', 'pending_approval', 'overdue'];
+    const eligibleChildren = parentTask.childTasks.filter(child => 
+      incompleteStatuses.includes(child.status)
+    );
+
+    if (eligibleChildren.length === 0) {
+      res.json({
+        success: true,
+        synced: 0,
+        skipped: 0,
+        totalEligible: 0,
+        message: 'No incomplete child tasks found to sync.',
+      });
+      return;
+    }
+
+    let syncedCount = 0;
+    let skippedCount = 0;
+    const skippedTasks: string[] = [];
+
+    // Sync to eligible child tasks
+    for (const childTask of eligibleChildren) {
+      // Check if child already has checklist items
+      const existingItems = await prisma.checklistItem.findMany({
+        where: { taskId: childTask.id }
+      });
+
+      if (existingItems.length > 0) {
+        // Skip if already has items (don't overwrite)
+        skippedCount++;
+        skippedTasks.push(childTask.title || childTask.id);
+        continue;
+      }
+
+      // Copy checklist items from parent to child
+      for (const item of parentTask.checklistItems) {
+        await prisma.checklistItem.create({
+          data: {
+            taskId: childTask.id,
+            userId: item.userId,
+            title: item.title,
+            description: item.description,
+            completed: false, // Always start as incomplete
+            assigneeId: item.assigneeId,
+          },
+        });
+      }
+
+      syncedCount++;
+    }
+
+    // Create activity log on parent task
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'checklist_synced_to_children',
+        fieldName: 'checklist',
+        description: `Checklist items synced to ${syncedCount} incomplete child task(s)${skippedCount > 0 ? ` (${skippedCount} skipped - already had items)` : ''}`,
+      },
+    });
+
+    res.json({
+      success: true,
+      synced: syncedCount,
+      skipped: skippedCount,
+      totalEligible: eligibleChildren.length,
+      skippedTasks: skippedTasks.length > 0 ? skippedTasks : undefined,
+      message: `Checklist items synced to ${syncedCount} incomplete child task(s)${skippedCount > 0 ? `. ${skippedCount} child task(s) already had checklist items and were skipped.` : ''}`,
+    });
+  } catch (error: any) {
+    console.error('Sync checklist error:', error);
+    res.status(500).json({ error: 'Failed to sync checklist items' });
   }
 };
 
