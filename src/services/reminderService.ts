@@ -105,8 +105,10 @@ export const processReminders = async (io?: any): Promise<{
     // Step 1: Get all tasks with past due reminders (basic filter)
     const tasksWithPastReminders = await prisma.task.findMany({
       where: {
-        reminderType: { not: 'none' },
-        reminderType: { not: null },
+        AND: [
+          { reminderType: { not: 'none' } },
+          { reminderType: { not: null } }
+        ],
         nextReminderDate: { lte: now },
         assigneeId: { not: null }
       },
@@ -238,9 +240,10 @@ export const processReminders = async (io?: any): Promise<{
         // Use transaction to ensure atomicity
         await prisma.$transaction(async (tx) => {
           // Send notification to assignee
+          // assigneeId is guaranteed to be non-null due to earlier check
           try {
             await createNotification({
-              userId: currentTask.assigneeId,
+              userId: currentTask.assigneeId!,
               type: NotificationTypes.REMINDER_DUE,
               title: 'Task Reminder',
               message: `Reminder: "${currentTask.title}"${currentTask.dueDate ? ` is due on ${format(new Date(currentTask.dueDate), 'MMM d, yyyy')}` : ''}`,
@@ -271,11 +274,12 @@ export const processReminders = async (io?: any): Promise<{
           });
 
           // Create activity log (non-blocking - don't fail if this fails)
+          // assigneeId is guaranteed to be non-null due to earlier check
           try {
             await tx.taskActivity.create({
               data: {
                 taskId: currentTask.id,
-                userId: currentTask.assigneeId,
+                userId: currentTask.assigneeId!,
                 action: 'reminder_sent',
                 description: `Reminder sent for task "${currentTask.title}"`,
                 fieldName: 'reminder',

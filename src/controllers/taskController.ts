@@ -3973,6 +3973,9 @@ export const testRecurringTasks = async (req: AuthRequest, res: Response): Promi
       return nextDate <= now && task.status !== 'rejected';
     });
     
+    // Get count before processing
+    const recurringTasksBefore = allRecurringTasks.length;
+    
     // Process recurring tasks
     const createdCount = await processRecurringTasks();
     
@@ -4855,8 +4858,10 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
     // Use same approach as processReminders - query first, then filter in JS
     const tasksWithPastReminders = await prisma.task.findMany({
       where: {
-        reminderType: { not: 'none' },
-        reminderType: { not: null },
+        AND: [
+          { reminderType: { not: 'none' } },
+          { reminderType: { not: null } }
+        ],
         nextReminderDate: { lte: now },
         assigneeId: { not: null }
       },
