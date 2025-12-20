@@ -1735,12 +1735,13 @@ export const getResubmissionTasks = async (req: AuthRequest, res: Response): Pro
     const userId = req.user!.userId;
     
     // Get tasks that require resubmission and are assigned to current user
-    // Include all possible statuses for backward compatibility (old rejected tasks may have status 'open' or 'overdue')
+    // Only show tasks with status 'changes_requested' or 'rejected'
     const tasks = await prisma.task.findMany({
       where: {
         requiresResubmission: true,
         assigneeId: userId,
-        // Don't filter by status - include all statuses for backward compatibility
+        // Only show tasks with status 'changes_requested' or 'rejected'
+        status: { in: ['changes_requested', 'rejected'] },
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -2652,12 +2653,12 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
         if (reminderRule !== undefined) {
           updateData.reminderRule = rule;
         }
-        // Always set reminderStartDate - use provided value or default to current date
+        // Always set reminderStartDate - use provided value or default to task startDate or current date
         if (reminderStartDate !== undefined) {
           updateData.reminderStartDate = startDateForReminder || new Date();
         } else if (!oldTask.reminderStartDate) {
-          // If enabling reminder and no start date exists, set to current date
-          updateData.reminderStartDate = new Date();
+          // If enabling reminder and no start date exists, use task startDate or current date
+          updateData.reminderStartDate = oldTask.startDate || new Date();
         }
         if (reminderEndDate !== undefined) {
           updateData.reminderEndDate = endDateForReminder;
@@ -3018,11 +3019,13 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
     const waitingOnCount = allWaitingOnTaskIds.size;
 
     // Resubmission count (tasks requiring resubmission assigned to user)
+    // Only count tasks with status 'changes_requested' or 'rejected'
     const resubmissionCount = await prisma.task.count({
       where: {
         requiresResubmission: true,
         assigneeId: userId,
-        status: { in: ['open', 'in_progress'] },
+        // Only count tasks with status 'changes_requested' or 'rejected'
+        status: { in: ['changes_requested', 'rejected'] },
       },
     });
 

@@ -45,6 +45,7 @@ import {
   createChecklistItem,
   updateChecklistItem,
   deleteChecklistItem,
+  bulkUpdateChecklistItems,
 } from '../controllers/checklistController';
 import {
   acknowledgeReminder,
@@ -135,8 +136,10 @@ router.get('/:id/approvers', getTaskApprovers);
 router.get('/:id/attachments', getTaskAttachments);
 router.get('/:id/reminder-history', getReminderHistory);
 // Checklist routes - MUST come before /:id to avoid route conflicts
+// Bulk update route must come before individual item routes to avoid route conflicts
 router.get('/:taskId/checklist', getChecklistItems);
 router.post('/:taskId/checklist', createChecklistItem);
+router.patch('/:taskId/checklist/bulk', bulkUpdateChecklistItems);
 router.patch('/:taskId/checklist/:itemId', updateChecklistItem);
 router.delete('/:taskId/checklist/:itemId', deleteChecklistItem);
 router.get('/:id', getTaskById);

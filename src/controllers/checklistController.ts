@@ -303,4 +303,109 @@ export const deleteChecklistItem = async (req: AuthRequest, res: Response): Prom
   }
 };
 
+// Bulk update checklist items (creates single consolidated activity log)
+export const bulkUpdateChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { taskId } = req.params;
+    const { itemIds, description, completed } = req.body;
+
+    if (!itemIds || !Array.isArray(itemIds) || itemIds.length === 0) {
+      res.status(400).json({ error: 'itemIds array is required and must not be empty' });
+      return;
+    }
+
+    // Verify task exists
+    const task = await prisma.task.findUnique({
+      where: { id: taskId },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Fetch all items to verify they exist and user has permission
+    const items = await prisma.checklistItem.findMany({
+      where: {
+        id: { in: itemIds },
+        taskId: taskId,
+      },
+      include: { task: true },
+    });
+
+    if (items.length !== itemIds.length) {
+      res.status(400).json({ error: 'Some checklist items not found' });
+      return;
+    }
+
+    // Check permissions for all items
+    const userId = req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isTaskAssignee = task.assigneeId === userId;
+    const isTaskCreator = task.creatorId === userId;
+
+    const hasPermission = items.every(item => {
+      const isAssignee = item.assigneeId === userId;
+      const isCreator = item.userId === userId;
+      return isAssignee || isCreator || isAdmin || isTaskAssignee || isTaskCreator;
+    });
+
+    if (!hasPermission) {
+      res.status(403).json({ error: 'You do not have permission to update some checklist items' });
+      return;
+    }
+
+    // Prepare update data
+    const updateData: any = {};
+    if (description !== undefined) {
+      updateData.description = description?.trim() || null;
+    }
+    if (completed !== undefined) {
+      updateData.completed = completed;
+      if (completed) {
+        updateData.completedAt = new Date();
+        updateData.completedBy = userId;
+      } else {
+        updateData.completedAt = null;
+        updateData.completedBy = null;
+      }
+    }
+
+    // Update all items in a transaction
+    const updatedItems = await prisma.$transaction(
+      itemIds.map(itemId =>
+        prisma.checklistItem.update({
+          where: { id: itemId },
+          data: updateData,
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+            assignee: { select: { id: true, name: true, email: true } },
+            completedByUser: { select: { id: true, name: true, email: true } },
+          },
+        })
+      )
+    );
+
+    // Create a SINGLE consolidated activity log for bulk update
+    const itemTitles = updatedItems.map(item => item.title).join(', ');
+    const action = completed ? 'checklist_items_bulk_completed' : 'checklist_items_bulk_updated';
+    const logDescription = `${updatedItems.length} checklist item(s) ${completed ? 'completed' : 'updated'}: ${itemTitles}${description && description.trim() ? ` with note: "${description.trim()}"` : ''}`;
+
+    await prisma.taskActivity.create({
+      data: {
+        taskId: taskId,
+        userId: userId,
+        action,
+        fieldName: 'checklist',
+        description: logDescription,
+      },
+    });
+
+    res.json(updatedItems);
+  } catch (error: any) {
+    console.error('Bulk update checklist items error:', error);
+    res.status(500).json({ error: 'Failed to bulk update checklist items' });
+  }
+};
+
 

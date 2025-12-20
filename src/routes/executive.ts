@@ -9,6 +9,10 @@ import {
   getPendingDocs,
   getPendingWithWhom,
   getDepartmentHealth,
+  getDepartmentPendingApprovals,
+  getDepartmentOpenBeyondSla,
+  getDepartmentOverdue,
+  getResubmissionTasks,
 } from '../controllers/executiveController';
 
 const router = Router();
@@ -24,8 +28,13 @@ router.get('/pending-approvals', getPendingApprovals);
 router.get('/pending-docs', getPendingDocs);
 router.get('/pending-with-whom', getPendingWithWhom);
 router.get('/department-health', getDepartmentHealth);
+router.get('/department/:departmentId/pending-approvals', getDepartmentPendingApprovals);
+router.get('/department/:departmentId/open-beyond-sla', getDepartmentOpenBeyondSla);
+router.get('/department/:departmentId/overdue', getDepartmentOverdue);
+router.get('/resubmission', getResubmissionTasks);
 
 export default router;
+
 
 
 

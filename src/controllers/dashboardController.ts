@@ -53,13 +53,16 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
     });
 
     // Approval Bucket Count - only count approvals for tasks in user's organization
+    // Only count tasks actually submitted for approval
     const approvalBucketCount = await prisma.taskApprover.count({
       where: {
         approverUserId: userId,
         status: 'pending',
-        ...(Object.keys(orgTaskFilter).length > 0 && {
-          task: orgTaskFilter,
-        }),
+        task: {
+          // Only count tasks that are actually submitted for approval
+          status: { in: ['pending_approval', 'completed'] },
+          ...(Object.keys(orgTaskFilter).length > 0 && orgTaskFilter),
+        },
       },
     });
 
@@ -328,15 +331,20 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
       overdueTasks = [];
     }
 
-    // Pending approvals
+    // Pending approvals - only count tasks actually submitted for approval
     const approvalWhere: any = {
       status: 'pending',
+      task: {
+        // Only count tasks that are actually submitted for approval
+        status: { in: ['pending_approval', 'completed'] },
+      },
     };
     
     // Add organization filter for approvals if we have org users
     if (orgUserIds.length > 0) {
       // Only get tasks where creator is in org (ensures creatorId is not null for relation)
       approvalWhere.task = {
+        ...approvalWhere.task,
         creatorId: { in: orgUserIds },
       };
     } else if (!req.user?.isSuperAdmin) {
@@ -517,13 +525,19 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     }
 
     // Approval queue summary - urgent = pending approvals for tasks created > 3 days ago
+    // Only count tasks actually submitted for approval
     const urgentApprovalWhere: any = {
       status: 'pending',
+      task: {
+        // Only count tasks that are actually submitted for approval
+        status: { in: ['pending_approval', 'completed'] },
+      },
     };
     
     if (orgUserIds.length > 0) {
       // Only get tasks where creator is in org and task was created more than 3 days ago
       urgentApprovalWhere.task = {
+        ...urgentApprovalWhere.task,
         AND: [
           { creatorId: { in: orgUserIds } },
           { createdAt: { lt: subDays(now, 3) } },
@@ -532,11 +546,13 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
     } else if (!req.user?.isSuperAdmin) {
       urgentApprovalWhere.approverUserId = userId;
       urgentApprovalWhere.task = {
+        ...urgentApprovalWhere.task,
         createdAt: { lt: subDays(now, 3) },
       };
     } else {
       // Super admin - filter by task creation date
       urgentApprovalWhere.task = {
+        ...urgentApprovalWhere.task,
         createdAt: { lt: subDays(now, 3) },
       };
     }
