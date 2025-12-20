@@ -68,7 +68,6 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
         });
 
         if (!existingTask) {
-          console.log(`[Overdue Tasks] Task ${task.id} no longer exists, skipping...`);
           continue;
         }
 
@@ -85,7 +84,6 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
       } catch (error: any) {
         // Handle case where task doesn't exist (P2025) or other errors
         if (error.code === 'P2025') {
-          console.log(`[Overdue Tasks] Task ${task.id} not found, skipping...`);
           continue;
         }
         // Log other errors but continue processing

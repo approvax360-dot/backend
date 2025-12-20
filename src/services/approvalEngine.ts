@@ -497,6 +497,17 @@ export const processRejection = async (
     return { success: false, error: 'No target user found for rejection' };
   }
 
+  // Get user information for activity logs
+  const approver = await prisma.user.findUnique({
+    where: { id: approverUserId },
+    select: { name: true, email: true },
+  });
+  
+  const targetUser = await prisma.user.findUnique({
+    where: { id: targetUserId },
+    select: { name: true, email: true },
+  });
+
   if (rejectionType === 'reject') {
     // REJECT: Clear all approvers, restart approval cycle
     await prisma.taskApprover.update({
@@ -512,14 +523,27 @@ export const processRejection = async (
       where: { taskId },
     });
 
-    // Update task
+    // Update task - status should be 'rejected', not 'open'
     await prisma.task.update({
       where: { id: taskId },
       data: {
         assigneeId: targetUserId,
-        status: 'open',
+        status: 'rejected', // Changed from 'open' to 'rejected'
         requiresResubmission: true,
         rejectionReason: rejectionReason || null,
+      },
+    });
+
+    // Create comprehensive activity log for rejection
+    await prisma.taskActivity.create({
+      data: {
+        taskId,
+        userId: approverUserId,
+        action: 'rejected',
+        fieldName: 'status',
+        oldValue: 'pending_approval',
+        newValue: 'rejected',
+        description: `Task REJECTED by ${approver?.name || 'Unknown'} (${approver?.email || 'N/A'}) and sent back to ${targetUser?.name || 'Unknown'}${rejectionReason ? `. Reason: "${rejectionReason}"` : '. No reason provided.'}`,
       },
     });
   } else {
@@ -532,17 +556,27 @@ export const processRejection = async (
       },
     });
 
-    // Update task but keep approvers - store who suggested changes in rejectionReason
-    // We'll use a special format to identify this
+    // Update task - status should be 'changes_requested', not 'open'
     await prisma.task.update({
       where: { id: taskId },
       data: {
         assigneeId: targetUserId,
-        status: 'open',
+        status: 'changes_requested', // Changed from 'open' to 'changes_requested'
         requiresResubmission: true,
         rejectionReason: rejectionReason || null,
-        // Store approver ID in a JSON field or use rejectionReason format
-        // For now, we'll check approvers with changes_requested status
+      },
+    });
+
+    // Create comprehensive activity log for changes requested
+    await prisma.taskActivity.create({
+      data: {
+        taskId,
+        userId: approverUserId,
+        action: 'changes_requested',
+        fieldName: 'status',
+        oldValue: 'pending_approval',
+        newValue: 'changes_requested',
+        description: `CHANGES REQUESTED by ${approver?.name || 'Unknown'} (${approver?.email || 'N/A'}) and sent back to ${targetUser?.name || 'Unknown'}${rejectionReason ? `. Changes needed: "${rejectionReason}"` : '. No specific changes mentioned.'}`,
       },
     });
   }

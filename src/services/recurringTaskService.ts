@@ -464,8 +464,6 @@ export const processRecurringTasks = async (): Promise<number> => {
     const now = new Date();
     now.setHours(0, 0, 0, 0);
 
-    console.log(`[Recurring Tasks] Processing at ${now.toISOString()}`);
-
     // Find all tasks with recurrence that are due today or in the past
     // Only process parent tasks (not child instances)
     // Note: Fetch all and filter in JavaScript because Prisma queries don't work well with MongoDB
@@ -522,8 +520,6 @@ export const processRecurringTasks = async (): Promise<number> => {
       nextDate.setHours(0, 0, 0, 0);
       return nextDate <= now;
     });
-
-    console.log(`[Recurring Tasks] Found ${recurringTasks.length} tasks to process`);
 
     let createdCount = 0;
     let skippedCount = 0;
@@ -584,8 +580,6 @@ export const processRecurringTasks = async (): Promise<number> => {
           });
 
           if (existingInstance) {
-            console.log(`[Recurring Tasks] Instance already exists for task ${task.id} on ${targetDate.toISOString().split('T')[0]}. Skipping.`);
-            
             // Get organizationId from relations
             const organizationId = getTaskOrganizationId(task as any);
             
@@ -657,7 +651,6 @@ export const processRecurringTasks = async (): Promise<number> => {
       }
     }
 
-    console.log(`[Recurring Tasks] Processed ${recurringTasks.length} tasks: ${createdCount} created, ${skippedCount} skipped, ${errorCount} errors`);
     return createdCount;
   } catch (error) {
     console.error('Error processing recurring tasks:', error);

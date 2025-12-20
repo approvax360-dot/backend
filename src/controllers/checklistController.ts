@@ -8,7 +8,6 @@ import { verifyOrganizationAccess } from '../utils/organizationFilter';
 export const getChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { taskId } = req.params;
-    console.log('[Checklist] Fetching items for taskId:', taskId);
     
     // Verify task exists and user has access
     const task = await prisma.task.findUnique({
@@ -22,7 +21,6 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
     });
 
     if (!task) {
-      console.log('[Checklist] Task not found:', taskId);
       res.status(404).json({ error: 'Task not found' });
       return;
     }
@@ -37,13 +35,10 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
       const isAdmin = req.user!.role === 'admin';
       
       if (!isCreator && !isAssignee && !isAdmin) {
-        console.log('[Checklist] Access denied:', accessCheck.reason);
         res.status(403).json({ 
           error: accessCheck.reason || 'Access denied' 
         });
         return;
-      } else {
-        console.log('[Checklist] Access granted via fallback (creator/assignee/admin)');
       }
     }
 
@@ -55,7 +50,6 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
     
     const hasOrgAccess = await verifyOrganizationAccess(req, taskOrgId || null);
     if (!hasOrgAccess) {
-      console.log('[Checklist] Organization access denied for task:', taskId);
       // Don't block if user is admin or has direct task access
       const isAdmin = req.user!.role === 'admin';
       const isCreator = task.creatorId === userId;
@@ -64,8 +58,6 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
       if (!isAdmin && !isCreator && !isAssignee) {
         res.status(403).json({ error: 'Access denied: Task belongs to a different organization' });
         return;
-      } else {
-        console.log('[Checklist] Organization check bypassed (admin/creator/assignee)');
       }
     }
     
@@ -79,15 +71,9 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
       orderBy: { createdAt: 'asc' },
     });
 
-    console.log('[Checklist] Found items:', items.length, 'for taskId:', taskId);
-    if (items.length > 0) {
-      console.log('[Checklist] Item IDs:', items.map(i => i.id));
-      console.log('[Checklist] Item titles:', items.map(i => i.title));
-    }
     res.json(items);
   } catch (error: any) {
     console.error('[Checklist] Get checklist items error:', error);
-    console.error('[Checklist] Error stack:', error.stack);
     res.status(500).json({ error: 'Failed to fetch checklist items' });
   }
 };

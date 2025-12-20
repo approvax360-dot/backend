@@ -389,7 +389,6 @@ export async function createRecurringTaskInstance(
       },
     });
 
-    console.log(`[Recurring V2] Created task instance ${newTask.id} from parent ${parentTask.id}`);
     return newTask;
   } catch (error: any) {
     console.error('[Recurring V2] Failed to create task instance:', error);
@@ -410,8 +409,6 @@ export async function processRecurringTasks(): Promise<{
   created: number;
   errors: number;
 }> {
-  console.log('[Recurring V2] Starting recurring task processing...');
-  
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
@@ -435,8 +432,6 @@ export async function processRecurringTasks(): Promise<{
       },
     });
 
-    console.log(`[Recurring V2] Found ${dueRecurringTasks.length} recurring tasks due for processing`);
-
     let created = 0;
     let errors = 0;
 
@@ -452,7 +447,6 @@ export async function processRecurringTasks(): Promise<{
         // Check if recurrence should continue
         const occurrenceCount = (parentTask as any)._count?.childTasks || 0;
         if (!shouldContinueRecurrence(rule, occurrenceCount)) {
-          console.log(`[Recurring V2] Recurrence ended for task ${parentTask.id} (count: ${occurrenceCount})`);
           // Stop recurrence by clearing recurrenceType
           await prisma.task.update({
             where: { id: parentTask.id },
@@ -477,8 +471,6 @@ export async function processRecurringTasks(): Promise<{
         errors++;
       }
     }
-
-    console.log(`[Recurring V2] Processing complete. Created: ${created}, Errors: ${errors}`);
 
     return {
       processed: dueRecurringTasks.length,

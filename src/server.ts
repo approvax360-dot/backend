@@ -116,8 +116,6 @@ app.set('trust proxy', 1);
 // Handle preflight OPTIONS requests FIRST - before ANY other middleware
 app.options('*', (req, res) => {
   const origin = req.headers.origin;
-  console.log(`[CORS] 🔄 Preflight OPTIONS request from: ${origin}`);
-  console.log(`[CORS] Request method: ${req.method}, URL: ${req.url}`);
   
   // Allow all origins (for development and production)
   // Explicitly allow the production domains
@@ -135,7 +133,6 @@ app.options('*', (req, res) => {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Max-Age', '86400');
-    console.log(`[CORS] ✅ Preflight allowed for: ${origin}`);
     return res.status(200).end();
   } else if (origin) {
     // Allow any origin in production (for flexibility)
@@ -144,7 +141,6 @@ app.options('*', (req, res) => {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Max-Age', '86400');
-    console.log(`[CORS] ✅ Preflight allowed for: ${origin} (wildcard)`);
     return res.status(200).end();
   }
   
@@ -159,10 +155,6 @@ app.options('*', (req, res) => {
 const corsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
     // Allow all origins
-    // Explicitly log production origins for debugging
-    if (origin && (origin.includes('approvax360.cloud') || origin.includes('localhost'))) {
-      console.log(`[CORS] ✅ Allowing origin: ${origin}`);
-    }
     callback(null, true);
   },
   credentials: true,

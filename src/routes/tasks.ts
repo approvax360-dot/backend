@@ -38,6 +38,7 @@ import {
   restoreRecurringTask,
   resetAllRecurringTasks,
   forceStopAllRecurringTasks,
+  getReminderDiagnostics,
 } from '../controllers/taskController';
 import {
   getChecklistItems,
@@ -113,6 +114,7 @@ const excelUpload = multer({
 });
 
 router.get('/counts', getTaskCounts);
+router.get('/reminder-diagnostics', getReminderDiagnostics);
 router.get('/approval/bucket', requireFeature('approval_bucket'), getApprovalBucket);
 router.get('/resubmission', getResubmissionTasks);
 router.get('/waiting-on', getWaitingOnTasks);
