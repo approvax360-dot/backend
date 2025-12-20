@@ -27,6 +27,13 @@ const getSlaConfig = async (organizationId: string | null | undefined) => {
     overdueSlaDays: 3,
     approvalSlaHours: 48,
     resubmissionSlaCycles: 2,
+    // Status thresholds for department health
+    criticalOpenThreshold: 5,
+    criticalOverdueThreshold: 5,
+    criticalPendingThreshold: 10,
+    warningOpenThreshold: 2,
+    warningOverdueThreshold: 2,
+    warningPendingThreshold: 5,
   };
 
   if (!organizationId) return defaultSla;
@@ -44,6 +51,13 @@ const getSlaConfig = async (organizationId: string | null | undefined) => {
         overdueSlaDays: settings.sla?.overdueSlaDays || defaultSla.overdueSlaDays,
         approvalSlaHours: settings.sla?.approvalSlaHours || defaultSla.approvalSlaHours,
         resubmissionSlaCycles: settings.sla?.resubmissionSlaCycles || defaultSla.resubmissionSlaCycles,
+        // Status thresholds
+        criticalOpenThreshold: settings.sla?.criticalOpenThreshold || defaultSla.criticalOpenThreshold,
+        criticalOverdueThreshold: settings.sla?.criticalOverdueThreshold || defaultSla.criticalOverdueThreshold,
+        criticalPendingThreshold: settings.sla?.criticalPendingThreshold || defaultSla.criticalPendingThreshold,
+        warningOpenThreshold: settings.sla?.warningOpenThreshold || defaultSla.warningOpenThreshold,
+        warningOverdueThreshold: settings.sla?.warningOverdueThreshold || defaultSla.warningOverdueThreshold,
+        warningPendingThreshold: settings.sla?.warningPendingThreshold || defaultSla.warningPendingThreshold,
       };
     }
   } catch (error) {
