@@ -1014,3 +1014,169 @@ export const getResubmissionTasks = async (req: AuthRequest, res: Response): Pro
   }
 };
 
+/**
+ * GET /api/executive/unacknowledged-reminders
+ * Get tasks with unacknowledged reminders
+ */
+export const getUnacknowledgedReminders = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const cacheKey = `unacknowledged-reminders-${req.user!.organizationId || 'none'}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const taskFilter = await buildOrgTaskFilter(req);
+    
+    // Find tasks where reminder was sent but not acknowledged
+    const tasks = await prisma.task.findMany({
+      where: {
+        ...taskFilter,
+        lastReminderSentAt: { not: null },
+        reminderAcknowledgedAt: null,
+        status: { notIn: ['completed', 'approved'] },
+        assigneeId: { not: null },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+      },
+      orderBy: { lastReminderSentAt: 'desc' },
+    });
+
+    // Calculate max days since reminder (oldest unacknowledged reminder)
+    let maxDaysSince = 0;
+    if (tasks.length > 0) {
+      const now = new Date();
+      const daysSinceList = tasks
+        .map(task => task.lastReminderSentAt ? differenceInDays(now, task.lastReminderSentAt) : 0)
+        .filter(days => days > 0);
+      maxDaysSince = daysSinceList.length > 0 ? Math.max(...daysSinceList) : 0;
+    }
+
+    const result = {
+      count: tasks.length,
+      maxDaysSince,
+      items: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        department: task.department?.name || 'No Department',
+        assignedTo: task.assignee?.name || 'Unassigned',
+        assigneeId: task.assigneeId,
+        reminderSentAt: task.lastReminderSentAt?.toISOString() || null,
+        daysSinceReminder: task.lastReminderSentAt 
+          ? differenceInDays(new Date(), task.lastReminderSentAt)
+          : 0,
+        reminderCount: task.reminderCount || 0,
+      })),
+    };
+
+    setCached(cacheKey, result);
+    res.json(result);
+  } catch (error: any) {
+    console.error('Error fetching unacknowledged reminders:', error);
+    res.status(500).json({ error: 'Failed to fetch unacknowledged reminders' });
+  }
+};
+
+/**
+ * GET /api/executive/tasks-not-touched
+ * Get tasks not touched (no user activity) for more than 7 days
+ */
+export const getTasksNotTouched = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const cacheKey = `tasks-not-touched-${req.user!.organizationId || 'none'}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    const taskFilter = await buildOrgTaskFilter(req);
+    const oneWeekAgo = subDays(new Date(), 7);
+    
+    // Get all active tasks with assignees, created more than 7 days ago
+    const allTasks = await prisma.task.findMany({
+      where: {
+        ...taskFilter,
+        status: { notIn: ['completed', 'approved'] },
+        assigneeId: { not: null },
+        createdAt: { lt: oneWeekAgo }, // Exclude tasks created less than 7 days ago
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+      },
+    });
+
+    // Get all task IDs
+    const taskIds = allTasks.map(t => t.id);
+
+    // Get most recent activity for all tasks in one query (only if there are tasks)
+    let lastActivities: any[] = [];
+    if (taskIds.length > 0) {
+      lastActivities = await prisma.taskActivity.groupBy({
+        by: ['taskId'],
+        where: {
+          taskId: { in: taskIds },
+        },
+        _max: {
+          createdAt: true,
+        },
+      });
+    }
+
+    // Create a map of taskId -> last activity date
+    const lastActivityMap = new Map<string, Date>();
+    lastActivities.forEach(activity => {
+      if (activity._max.createdAt) {
+        lastActivityMap.set(activity.taskId, activity._max.createdAt);
+      }
+    });
+
+    // Filter tasks that haven't been touched in 7+ days
+    const tasksNotTouched: any[] = [];
+    const now = new Date();
+    
+    for (const task of allTasks) {
+      // Determine last touch date: use last user activity if exists, otherwise use updatedAt
+      const lastActivityDate = lastActivityMap.get(task.id);
+      const lastTouchDate = lastActivityDate || task.updatedAt;
+      const daysSinceTouch = differenceInDays(now, lastTouchDate);
+
+      // If no user activity in last 7 days, include in results
+      if (daysSinceTouch >= 7) {
+        tasksNotTouched.push({
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          department: task.department?.name || 'No Department',
+          assignedTo: task.assignee?.name || 'Unassigned',
+          assigneeId: task.assigneeId,
+          lastTouchDate: lastTouchDate.toISOString(),
+          daysSinceTouch,
+          hasUserActivity: !!lastActivityDate,
+        });
+      }
+    }
+
+    // Sort by days since touch (oldest first)
+    tasksNotTouched.sort((a, b) => b.daysSinceTouch - a.daysSinceTouch);
+
+    const result = {
+      count: tasksNotTouched.length,
+      items: tasksNotTouched,
+    };
+
+    setCached(cacheKey, result);
+    res.json(result);
+  } catch (error: any) {
+    console.error('Error fetching tasks not touched:', error);
+    res.status(500).json({ error: 'Failed to fetch tasks not touched' });
+  }
+};
+

@@ -534,6 +534,10 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'documentController.ts:532',message:'getDocumentById - agendaItems taskId check',data:{documentId:id,agendaItemsCount:document.agendaItems?.length||0,agendaItemsWithTaskId:(document.agendaItems||[]).filter((ai:any)=>ai.taskId).map((ai:any)=>({id:ai.id,title:ai.title,taskId:ai.taskId,category:ai.category})),allAgendaItems:(document.agendaItems||[]).map((ai:any)=>({id:ai.id,title:ai.title,taskId:ai.taskId,category:ai.category}))},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
+    // #endregion
+
     // Verify organization access via project
     const hasAccess = await verifyOrganizationAccess(req, document.project?.organizationId || null);
     if (!hasAccess) {
@@ -1045,6 +1049,38 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
 
     // Update agenda items if provided
     if (agendaItems !== undefined) {
+      // IMPORTANT: Before deleting agenda items, find and delete linked tasks
+      // Get all agenda items that will be deleted (both parent and child)
+      const agendaItemsToDelete = await prisma.agendaItem.findMany({
+        where: { 
+          documentId: id,
+        },
+        select: { id: true },
+      });
+
+      const agendaItemIdsToDelete = agendaItemsToDelete.map(item => item.id);
+
+      // Find and delete tasks linked to these agenda items
+      if (agendaItemIdsToDelete.length > 0) {
+        const linkedTasks = await prisma.task.findMany({
+          where: {
+            sourceAgendaItemId: { in: agendaItemIdsToDelete },
+          },
+          select: { id: true },
+        });
+
+        // Delete the linked tasks
+        if (linkedTasks.length > 0) {
+          const taskIdsToDelete = linkedTasks.map(t => t.id);
+          await prisma.task.deleteMany({
+            where: {
+              id: { in: taskIdsToDelete },
+            },
+          });
+          console.log(`Deleted ${linkedTasks.length} task(s) linked to agenda items`);
+        }
+      }
+
       // IMPORTANT: Delete child agenda items (action items) FIRST
       // This must be done before deleting parent items due to the relation constraint
       // The relation has onDelete: NoAction, so we must delete children before parents

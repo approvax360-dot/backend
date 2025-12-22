@@ -52,19 +52,37 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
       take: 10,
     });
 
-    // Approval Bucket Count - only count approvals for tasks in user's organization
-    // Only count tasks actually submitted for approval
-    const approvalBucketCount = await prisma.taskApprover.count({
-      where: {
-        approverUserId: userId,
-        status: 'pending',
-        task: {
-          // Only count tasks that are actually submitted for approval
-          status: { in: ['pending_approval', 'completed'] },
-          ...(Object.keys(orgTaskFilter).length > 0 && orgTaskFilter),
+    // Approval Bucket Count - includes both tasks and documents
+    // Must match getApprovalBucket logic exactly
+    const [taskApprovalCount, documentApprovalCount] = await Promise.all([
+      // Task approvals count
+      prisma.taskApprover.count({
+        where: {
+          approverUserId: userId,
+          status: 'pending',
+          task: {
+            // Only count tasks that are actually submitted for approval
+            status: { in: ['pending_approval', 'completed'] },
+            ...(Object.keys(orgTaskFilter).length > 0 && orgTaskFilter),
+          },
         },
-      },
-    });
+      }),
+      // Document approvals count (with organization filter if applicable)
+      prisma.documentApprover.count({
+        where: {
+          approverUserId: userId,
+          status: 'pending',
+          document: {
+            status: { in: ['submitted', 'changes_requested'] }, // Documents in approval workflow
+            ...(orgUserIds.length > 0 && {
+              createdById: { in: orgUserIds },
+            }),
+          },
+        },
+      }),
+    ]);
+    
+    const approvalBucketCount = taskApprovalCount + documentApprovalCount;
 
     // Overdue Tasks (tasks created more than 7 days ago and still open/in_progress)
     const sevenDaysAgo = new Date();

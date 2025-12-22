@@ -13,6 +13,8 @@ import {
   getDepartmentOpenBeyondSla,
   getDepartmentOverdue,
   getResubmissionTasks,
+  getUnacknowledgedReminders,
+  getTasksNotTouched,
 } from '../controllers/executiveController';
 
 const router = Router();
@@ -32,6 +34,8 @@ router.get('/department/:departmentId/pending-approvals', getDepartmentPendingAp
 router.get('/department/:departmentId/open-beyond-sla', getDepartmentOpenBeyondSla);
 router.get('/department/:departmentId/overdue', getDepartmentOverdue);
 router.get('/resubmission', getResubmissionTasks);
+router.get('/unacknowledged-reminders', getUnacknowledgedReminders);
+router.get('/tasks-not-touched', getTasksNotTouched);
 
 export default router;
 

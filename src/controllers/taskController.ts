@@ -2200,6 +2200,9 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
 // General task update endpoint
 export const updateTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2201',message:'updateTask entry',data:{taskId:req.params.id,bodyKeys:Object.keys(req.body),projectIdInBody:req.body.projectId,folderIdInBody:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
+    // #endregion
     const { id } = req.params;
     const {
       title,
@@ -2211,6 +2214,8 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       dueDate,
       flagId,
       flag, // Accept flag name as alternative to flagId
+      projectId,      // Project ID
+      folderId,       // Folder ID (must belong to projectId if both provided)
       recurrenceType,
       recurrenceRule,
       // Reminder fields
@@ -2220,6 +2225,9 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       reminderStartDate,
       reminderEndDate,
     } = req.body;
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2222',message:'After destructuring req.body',data:{projectIdExtracted:undefined,folderIdExtracted:undefined,projectIdInBody:req.body.projectId,folderIdInBody:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
+    // #endregion
 
     const task = await prisma.task.findUnique({
       where: { id },
@@ -2268,6 +2276,9 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       res.status(404).json({ error: 'Task not found' });
       return;
     }
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2265',message:'Old task data loaded',data:{oldProjectId:oldTask.projectId,oldFolderId:oldTask.folderId,reqBodyProjectId:req.body.projectId,reqBodyFolderId:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
+    // #endregion
 
     // Build update data and track changes
     const updateData: any = {};
@@ -2764,6 +2775,87 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       }
     }
 
+    // Track project changes
+    if (projectId !== undefined && projectId !== oldTask.projectId) {
+      // Validate folder belongs to new project if folder is also being set
+      if (folderId && folderId !== oldTask.folderId) {
+        const folder = await prisma.taskFolder.findUnique({
+          where: { id: folderId },
+        });
+        if (folder && folder.projectId !== projectId) {
+          res.status(400).json({ error: 'Folder does not belong to the specified project' });
+          return;
+        }
+      }
+      
+      // If project changes and folder doesn't, clear folder if it doesn't belong to new project
+      if (oldTask.folderId && folderId === undefined) {
+        const oldFolder = await prisma.taskFolder.findUnique({
+          where: { id: oldTask.folderId },
+        });
+        if (oldFolder && oldFolder.projectId !== projectId) {
+          // Clear folder if it doesn't belong to new project
+          updateData.folderId = null;
+        }
+      }
+      
+      updateData.projectId = projectId || null;
+      
+      const oldProject = oldTask.projectId ? await prisma.project.findUnique({
+        where: { id: oldTask.projectId },
+        select: { name: true },
+      }) : null;
+      const newProject = projectId ? await prisma.project.findUnique({
+        where: { id: projectId },
+        select: { name: true },
+      }) : null;
+      
+      activities.push({
+        action: 'project_changed',
+        fieldName: 'project',
+        oldValue: oldProject?.name || '—',
+        newValue: newProject?.name || '—',
+        description: `Project changed from ${oldProject?.name || '—'} to ${newProject?.name || '—'}`,
+      });
+    }
+
+    // Track folder changes
+    if (folderId !== undefined && folderId !== oldTask.folderId) {
+      // Validate folder belongs to project
+      if (folderId) {
+        const folder = await prisma.taskFolder.findUnique({
+          where: { id: folderId },
+        });
+        const currentProjectId = projectId !== undefined ? projectId : oldTask.projectId;
+        if (folder && currentProjectId && folder.projectId !== currentProjectId) {
+          res.status(400).json({ error: 'Folder does not belong to the specified project' });
+          return;
+        }
+      }
+      
+      updateData.folderId = folderId || null;
+      
+      const oldFolder = oldTask.folderId ? await prisma.taskFolder.findUnique({
+        where: { id: oldTask.folderId },
+        select: { name: true },
+      }) : null;
+      const newFolder = folderId ? await prisma.taskFolder.findUnique({
+        where: { id: folderId },
+        select: { name: true },
+      }) : null;
+      
+      activities.push({
+        action: 'folder_changed',
+        fieldName: 'folder',
+        oldValue: oldFolder?.name || '—',
+        newValue: newFolder?.name || '—',
+        description: `Folder changed from ${oldFolder?.name || '—'} to ${newFolder?.name || '—'}`,
+      });
+    }
+
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2773',message:'Before database update',data:{updateDataKeys:Object.keys(updateData),updateDataProjectId:updateData.projectId,updateDataFolderId:updateData.folderId,oldProjectId:oldTask.projectId,reqBodyProjectId:req.body.projectId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'C'})}).catch(()=>{});
+    // #endregion
     // Update task
     const updatedTask = await prisma.task.update({
       where: { id },
@@ -2772,8 +2864,13 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: true,
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
       },
     });
+    // #region agent log
+    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2782',message:'After database update',data:{updatedProjectId:updatedTask.projectId,updatedFolderId:updatedTask.folderId,oldProjectId:oldTask.projectId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'D'})}).catch(()=>{});
+    // #endregion
 
     // Create activity log entries for all changes
     // Prevent duplicates by checking for recent identical activities
@@ -2930,16 +3027,32 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
   try {
     const userId = req.user!.userId;
 
-    // Approval bucket count (pending approvals) - only for tasks in approval workflow
-    const approvalBucketCount = await prisma.taskApprover.count({
-      where: {
-        approverUserId: userId,
-        status: 'pending',
-        task: {
-          status: { in: ['pending_approval', 'completed'] }, // Only tasks submitted for approval
+    // Approval bucket count (pending approvals) - includes both tasks and documents
+    // Must match getApprovalBucket logic exactly
+    const [taskApprovalCount, documentApprovalCount] = await Promise.all([
+      // Task approvals count
+      prisma.taskApprover.count({
+        where: {
+          approverUserId: userId,
+          status: 'pending',
+          task: {
+            status: { in: ['pending_approval', 'completed'] }, // Only tasks submitted for approval
+          },
         },
-      },
-    });
+      }),
+      // Document approvals count
+      prisma.documentApprover.count({
+        where: {
+          approverUserId: userId,
+          status: 'pending',
+          document: {
+            status: { in: ['submitted', 'changes_requested'] }, // Documents in approval workflow
+          },
+        },
+      }),
+    ]);
+    
+    const approvalBucketCount = taskApprovalCount + documentApprovalCount;
 
     // Waiting on count - must match getWaitingOnTasks logic:
     // 1. Tasks forwarded by user (excluding pending_approval)
@@ -3045,45 +3158,73 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
     const { all } = req.query;
     const userId = req.user!.userId;
 
-    // If 'all' query param is true, return all approvers (pending, approved, rejected)
-    // Otherwise, return only pending (default behavior for backward compatibility)
-    const whereClause: any = {
+    // Build where clause for task approvals
+    const taskWhereClause: any = {
       approverUserId: userId,
-      // Only show tasks that have been submitted for approval (pending_approval) or completed
-      // Remove 'in_progress' - tasks should only enter approval workflow when completed/submitted
       task: {
+        // Only show tasks that have been submitted for approval (pending_approval) or completed
         status: { in: ['pending_approval', 'completed'] },
       },
     };
 
     if (all !== 'true') {
-      whereClause.status = 'pending';
+      taskWhereClause.status = 'pending';
     }
 
-    const approvals = await prisma.taskApprover.findMany({
-      where: whereClause,
-      include: {
-        task: {
-          include: {
-            creator: { select: { id: true, name: true, email: true } },
-            assignee: { select: { id: true, name: true, email: true } },
-            department: true,
-            _count: {
-              select: {
-                approvers: true,
-                comments: true,
+    // Build where clause for document approvals
+    const documentWhereClause: any = {
+      approverUserId: userId,
+      document: {
+        // Documents in approval workflow (submitted or changes_requested)
+        status: { in: ['submitted', 'changes_requested'] },
+      },
+    };
+
+    if (all !== 'true') {
+      documentWhereClause.status = 'pending';
+    }
+
+    // Fetch both task and document approvals in parallel
+    const [taskApprovals, documentApprovals] = await Promise.all([
+      // Task approvals
+      prisma.taskApprover.findMany({
+        where: taskWhereClause,
+        include: {
+          task: {
+            include: {
+              creator: { select: { id: true, name: true, email: true } },
+              assignee: { select: { id: true, name: true, email: true } },
+              department: true,
+              _count: {
+                select: {
+                  approvers: true,
+                  comments: true,
+                },
               },
             },
           },
+          approver: { select: { id: true, name: true, email: true } },
         },
-        approver: { select: { id: true, name: true, email: true } },
-      },
-      orderBy: { task: { createdAt: 'desc' } },
-    });
+        orderBy: { task: { createdAt: 'desc' } },
+      }),
+      // Document approvals
+      prisma.documentApprover.findMany({
+        where: documentWhereClause,
+        include: {
+          document: {
+            include: {
+              createdBy: { select: { id: true, name: true, email: true } },
+              department: { select: { id: true, name: true } },
+            },
+          },
+          approver: { select: { id: true, name: true, email: true } },
+        },
+        orderBy: { document: { createdAt: 'desc' } },
+      }),
+    ]);
 
-    // Filter out approvals where task is null (deleted/soft-deleted tasks)
-    // Also transform to match frontend expected format
-    const validApprovals = approvals
+    // Transform task approvals
+    const taskItems = taskApprovals
       .filter((approval) => approval.task !== null)
       .map((approval) => ({
         id: approval.id,
@@ -3095,7 +3236,31 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
         approver: approval.approver,
       }));
 
-    res.json(validApprovals);
+    // Transform document approvals
+    const documentItems = documentApprovals
+      .filter((approval) => approval.document !== null)
+      .map((approval) => ({
+        id: approval.id,
+        type: 'document' as const,
+        status: approval.status,
+        levelOrder: approval.levelOrder,
+        actionAt: approval.actionAt,
+        document: approval.document,
+        approver: approval.approver,
+      }));
+
+    // Combine and sort by creation date (most recent first)
+    const allApprovals = [...taskItems, ...documentItems].sort((a, b) => {
+      const aDate = a.type === 'task' 
+        ? new Date(a.task?.createdAt || 0).getTime()
+        : new Date(a.document?.createdAt || 0).getTime();
+      const bDate = b.type === 'task'
+        ? new Date(b.task?.createdAt || 0).getTime()
+        : new Date(b.document?.createdAt || 0).getTime();
+      return bDate - aDate; // Descending order
+    });
+
+    res.json(allApprovals);
   } catch (error: any) {
     console.error('Get approval bucket error:', error);
     res.status(500).json({ error: 'Failed to fetch approval bucket' });

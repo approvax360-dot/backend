@@ -535,6 +535,55 @@ export const processRecurringTasks = async (): Promise<number> => {
           continue;
         }
 
+        // Get organizationId from relations
+        const organizationId = getTaskOrganizationId(task as any);
+
+        // ✅ Check if the scheduled date (or today) is a working day
+        // If nextRecurrenceDate is in the past, use today; otherwise use nextRecurrenceDate
+        const scheduledDate = task.nextRecurrenceDate 
+          ? new Date(task.nextRecurrenceDate)
+          : now;
+        scheduledDate.setHours(0, 0, 0, 0);
+        
+        // Use today if scheduled date is in the past
+        const targetDate = scheduledDate <= now ? now : scheduledDate;
+        
+        // Check if target date is a working day
+        if (organizationId) {
+          const isWorkingDay = await isValidWorkingDay(targetDate, organizationId);
+          
+          if (!isWorkingDay) {
+            // Skip creating instance on non-working day
+            // Update nextRecurrenceDate to the next working day
+            // For daily: move forward, for others: move forward as well (to avoid missing the occurrence)
+            const nextWorkingDate = await adjustToWorkingDay(
+              addDays(targetDate, 1), // Start checking from next day
+              task.recurrenceType || 'none',
+              organizationId
+            );
+            
+            if (nextWorkingDate) {
+              const currentTask = await prisma.task.findUnique({
+                where: { id: task.id },
+                select: { updatedAt: true },
+              });
+              
+              await prisma.task.update({
+                where: { id: task.id },
+                data: {
+                  nextRecurrenceDate: nextWorkingDate,
+                  updatedAt: currentTask?.updatedAt, // Preserve original updatedAt
+                },
+              });
+              
+              console.log(`[Recurring Tasks] Task ${task.id} skipped on non-working day ${format(targetDate, 'yyyy-MM-dd')}, rescheduled to ${format(nextWorkingDate, 'yyyy-MM-dd')}`);
+            }
+            
+            skippedCount++;
+            continue; // Skip creating instance on non-working day
+          }
+        }
+
         // Count existing child tasks to check occurrence limit
         const childTasksCount = await prisma.task.count({
           where: { parentTaskId: task.id },
@@ -562,11 +611,11 @@ export const processRecurringTasks = async (): Promise<number> => {
 
         // ✅ Check for duplicate instance before creating
         // Prevent creating multiple instances for the same nextRecurrenceDate
-        const targetDate = task.nextRecurrenceDate || task.startDate;
-        if (targetDate) {
-          const dateStart = new Date(targetDate);
+        const targetDateForDuplicate = task.nextRecurrenceDate || task.startDate;
+        if (targetDateForDuplicate) {
+          const dateStart = new Date(targetDateForDuplicate);
           dateStart.setHours(0, 0, 0, 0);
-          const dateEnd = new Date(targetDate);
+          const dateEnd = new Date(targetDateForDuplicate);
           dateEnd.setHours(23, 59, 59, 999);
 
           const existingInstance = await prisma.task.findFirst({
@@ -609,7 +658,7 @@ export const processRecurringTasks = async (): Promise<number> => {
           }
         }
 
-        // Create new instance
+        // Create new instance (only if we reach here, meaning it's a working day)
         const newTask = await createRecurringTaskInstance(task as any);
 
         if (newTask) {
