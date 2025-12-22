@@ -1116,26 +1116,42 @@ export const getTasksNotTouched = async (req: AuthRequest, res: Response): Promi
     // Get all task IDs
     const taskIds = allTasks.map(t => t.id);
 
-    // Get most recent activity for all tasks in one query (only if there are tasks)
-    let lastActivities: any[] = [];
+    // Get most recent activity for all tasks using findMany with distinct
+    // We'll get the latest activity per task by ordering and grouping in memory
+    let lastActivities: Array<{ taskId: string; createdAt: Date }> = [];
     if (taskIds.length > 0) {
-      lastActivities = await prisma.taskActivity.groupBy({
-        by: ['taskId'],
+      const activities = await prisma.taskActivity.findMany({
         where: {
           taskId: { in: taskIds },
         },
-        _max: {
+        select: {
+          taskId: true,
           createdAt: true,
         },
+        orderBy: {
+          createdAt: 'desc',
+        },
       });
+
+      // Group by taskId and keep only the most recent (first) activity per task
+      const activityMap = new Map<string, Date>();
+      for (const activity of activities) {
+        if (!activityMap.has(activity.taskId)) {
+          activityMap.set(activity.taskId, activity.createdAt);
+        }
+      }
+      
+      // Convert map to array format
+      lastActivities = Array.from(activityMap.entries()).map(([taskId, createdAt]) => ({
+        taskId,
+        createdAt,
+      }));
     }
 
     // Create a map of taskId -> last activity date
     const lastActivityMap = new Map<string, Date>();
     lastActivities.forEach(activity => {
-      if (activity._max.createdAt) {
-        lastActivityMap.set(activity.taskId, activity._max.createdAt);
-      }
+      lastActivityMap.set(activity.taskId, activity.createdAt);
     });
 
     // Filter tasks that haven't been touched in 7+ days
