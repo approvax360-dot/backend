@@ -2238,29 +2238,14 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Check permissions: only assignee or admin can update
-    const isAssignee = task.assigneeId === req.user!.userId;
+    // Check permissions: only creator (owner) or admin can update
     const isAdmin = req.user!.role === 'admin';
     const isCreator = task.creatorId === req.user!.userId;
 
-    // Admin can always edit regardless of status
-    if (isAdmin) {
-      // Allow admin to edit - no restrictions
-    }
-    // Assignee can always edit
-    else if (isAssignee) {
-      // Allow assignee to edit - no restrictions
-    } 
-    // Creator can only edit if task hasn't been started (status is 'open')
-    else if (isCreator && task.status !== 'open') {
+    if (!isAdmin && !isCreator) {
       res.status(403).json({ 
-        error: 'Creator can only edit tasks before assignee starts working on them. Task status must be "open".' 
+        error: 'Only the task owner or admin can edit this task' 
       });
-      return;
-    }
-    // User doesn't have permission
-    else if (!isAssignee && !isAdmin && !isCreator) {
-      res.status(403).json({ error: 'Only assignee, creator, or admin can update task' });
       return;
     }
 
@@ -3028,20 +3013,33 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
     const userId = req.user!.userId;
 
     // Approval bucket count (pending approvals) - includes both tasks and documents
-    // Must match getApprovalBucket logic exactly
-    const [taskApprovalCount, documentApprovalCount] = await Promise.all([
-      // Task approvals count
-      prisma.taskApprover.count({
-        where: {
-          approverUserId: userId,
-          status: 'pending',
+    // Must match getApprovalBucket logic exactly - only count if user is next in line
+    const [taskApprovals, documentApprovals] = await Promise.all([
+      // Fetch task approvals with all approvers to check if user is next
+      prisma.taskApprover.findMany({
+      where: {
+        approverUserId: userId,
+        status: 'pending',
+        task: {
+          status: { in: ['pending_approval', 'completed'] }, // Only tasks submitted for approval
+        },
+      },
+        include: {
           task: {
-            status: { in: ['pending_approval', 'completed'] }, // Only tasks submitted for approval
+            include: {
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
+                select: {
+                  levelOrder: true,
+                  status: true,
+                },
+              },
+            },
           },
         },
       }),
-      // Document approvals count
-      prisma.documentApprover.count({
+      // Fetch document approvals with all approvers to check if user is next
+      prisma.documentApprover.findMany({
         where: {
           approverUserId: userId,
           status: 'pending',
@@ -3049,8 +3047,38 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
             status: { in: ['submitted', 'changes_requested'] }, // Documents in approval workflow
           },
         },
+        include: {
+          document: {
+            include: {
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
+                select: {
+                  levelOrder: true,
+                  status: true,
+                },
+              },
+            },
+          },
+        },
       }),
     ]);
+    
+    // Filter to only count approvals where user is next in line
+    const taskApprovalCount = taskApprovals.filter((approval) => {
+      if (!approval.task || !approval.task.approvers) return false;
+      return isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.task.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+    }).length;
+    
+    const documentApprovalCount = documentApprovals.filter((approval) => {
+      if (!approval.document || !approval.document.approvers) return false;
+      return isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.document.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+    }).length;
     
     const approvalBucketCount = taskApprovalCount + documentApprovalCount;
 
@@ -3153,6 +3181,20 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
   }
 };
 
+/**
+ * Helper function to check if a user is the next approver in line
+ * (i.e., all previous approvers with lower levelOrder have status 'approved')
+ */
+const isNextApprover = (userApproval: { levelOrder: number; status: string }, allApprovers: Array<{ levelOrder: number; status: string }>): boolean => {
+  // Find previous approvers (with lower levelOrder)
+  const previousApprovers = allApprovers.filter(
+    (a) => a.levelOrder < userApproval.levelOrder
+  );
+  
+  // User is next in line only if all previous approvers are approved
+  return previousApprovers.every((a) => a.status === 'approved');
+};
+
 export const getApprovalBucket = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { all } = req.query;
@@ -3186,28 +3228,37 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
 
     // Fetch both task and document approvals in parallel
     const [taskApprovals, documentApprovals] = await Promise.all([
-      // Task approvals
+      // Task approvals - include all approvers to check if user is next in line
       prisma.taskApprover.findMany({
         where: taskWhereClause,
-        include: {
-          task: {
-            include: {
-              creator: { select: { id: true, name: true, email: true } },
-              assignee: { select: { id: true, name: true, email: true } },
-              department: true,
-              _count: {
+      include: {
+        task: {
+          include: {
+            creator: { select: { id: true, name: true, email: true } },
+            assignee: { select: { id: true, name: true, email: true } },
+            department: true,
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
                 select: {
-                  approvers: true,
-                  comments: true,
+                  id: true,
+                  levelOrder: true,
+                  status: true,
+                  approverUserId: true,
                 },
+              },
+            _count: {
+              select: {
+                approvers: true,
+                comments: true,
               },
             },
           },
-          approver: { select: { id: true, name: true, email: true } },
         },
-        orderBy: { task: { createdAt: 'desc' } },
+        approver: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { task: { createdAt: 'desc' } },
       }),
-      // Document approvals
+      // Document approvals - include all approvers to check if user is next in line
       prisma.documentApprover.findMany({
         where: documentWhereClause,
         include: {
@@ -3215,6 +3266,15 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
             include: {
               createdBy: { select: { id: true, name: true, email: true } },
               department: { select: { id: true, name: true } },
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
+                select: {
+                  id: true,
+                  levelOrder: true,
+                  status: true,
+                  approverUserId: true,
+                },
+              },
             },
           },
           approver: { select: { id: true, name: true, email: true } },
@@ -3223,8 +3283,40 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
       }),
     ]);
 
+    // Filter task approvals: only show if user is the next in line (all previous approvers are approved)
+    const filteredTaskApprovals = taskApprovals.filter((approval) => {
+      if (!approval.task || !approval.task.approvers) return false;
+      
+      // Check if user is next in line
+      const isNext = isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.task.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      
+      // Also check if this approval itself is pending (unless 'all' is true)
+      const isPending = all !== 'true' ? approval.status === 'pending' : true;
+      
+      return isNext && isPending;
+    });
+
+    // Filter document approvals: only show if user is the next in line (all previous approvers are approved)
+    const filteredDocumentApprovals = documentApprovals.filter((approval) => {
+      if (!approval.document || !approval.document.approvers) return false;
+      
+      // Check if user is next in line
+      const isNext = isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.document.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      
+      // Also check if this approval itself is pending (unless 'all' is true)
+      const isPending = all !== 'true' ? approval.status === 'pending' : true;
+      
+      return isNext && isPending;
+    });
+
     // Transform task approvals
-    const taskItems = taskApprovals
+    const taskItems = filteredTaskApprovals
       .filter((approval) => approval.task !== null)
       .map((approval) => ({
         id: approval.id,
@@ -3237,7 +3329,7 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
       }));
 
     // Transform document approvals
-    const documentItems = documentApprovals
+    const documentItems = filteredDocumentApprovals
       .filter((approval) => approval.document !== null)
       .map((approval) => ({
         id: approval.id,

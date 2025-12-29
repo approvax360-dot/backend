@@ -95,6 +95,15 @@ model User {
   dueDateChangeRequestsRequested DueDateChangeRequest[] @relation("DueDateChangeRequestRequester")
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
+  // InfoDesk Relations
+  infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
+  infoDeskItemsPublished    InfoDeskItem[]        @relation("InfoDeskPublisher")
+  infoDeskContactItems      InfoDeskItem[]        @relation("InfoDeskContactUser")
+  infoDeskRecipients        InfoDeskRecipient[]   @relation("InfoDeskRecipientUser")
+  infoDeskAcknowledgments   InfoDeskAcknowledgment[] @relation("InfoDeskAcknowledgmentUser")
+  infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
+  infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
+
   @@map("users")
 }
 
@@ -111,6 +120,8 @@ model Department {
   tasks           Task[]
   documentFolders DocumentFolder[]
   documents       Document[] // Documents tagged with this department
+  infoDeskContactItems      InfoDeskItem[]        @relation("InfoDeskContactDepartment")
+  infoDeskRecipients        InfoDeskRecipient[]   @relation("InfoDeskRecipientDepartment")
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
@@ -1047,6 +1058,7 @@ model Organization {
   vendors              Vendor[]              @relation("VendorOrganization")
   workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
   broadcastMessages    BroadcastMessage[]
+  infoDeskItems        InfoDeskItem[]
   
   @@index([status])
   @@index([plan])
@@ -1266,4 +1278,129 @@ model DueDateChangeRequest {
   @@index([requestedById])
   @@index([status])
   @@map("due_date_change_requests")
+}
+
+// ============================================
+// InfoDesk Models - Information Distribution System
+// ============================================
+
+model InfoDeskItem {
+  id                    String   @id @default(uuid()) @map("_id")
+  title                 String
+  informationType       String   // 'announcement' | 'policy_update' | 'operational_instruction' | 'urgent_notice' | 'reference_fyi'
+  content               String   // Rich text HTML
+  status                String   @default("draft") // 'draft' | 'published' | 'archived'
+  
+  // Target Audience
+  targetAudience        String   // 'specific_persons' | 'group_role' | 'department' | 'entire_organisation'
+  targetUserIds         String[] @default([])
+  targetRoleIds         String[] @default([])
+  targetDepartmentIds   String[] @default([])
+  
+  // Acknowledgment Settings
+  acknowledgmentRequired String @default("optional") // 'mandatory' | 'optional' | 'none'
+  acknowledgeBy          DateTime?
+  autoReminderEnabled    Boolean @default(false)
+  autoReminderInterval   Int?    // Hours (24, 48, or custom)
+  
+  // Contact for Clarification
+  contactUserId         String?
+  contactUser           User?    @relation("InfoDeskContactUser", fields: [contactUserId], references: [id])
+  contactDepartmentId   String?
+  contactDepartment     Department? @relation("InfoDeskContactDepartment", fields: [contactDepartmentId], references: [id])
+  contactNote           String?
+  
+  // Visibility & Control
+  editableAfterPublish  Boolean @default(false)
+  pinned                 Boolean @default(false)
+  expiryDate            DateTime?
+  
+  // Metadata
+  organizationId        String?
+  organization         Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdById          String
+  creator              User     @relation("InfoDeskCreator", fields: [createdById], references: [id])
+  publishedAt          DateTime?
+  publishedById        String?
+  publishedBy          User?    @relation("InfoDeskPublisher", fields: [publishedById], references: [id])
+  
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  
+  // Relations
+  recipients           InfoDeskRecipient[]
+  acknowledgments     InfoDeskAcknowledgment[]
+  attachments         InfoDeskAttachment[]
+  reminders            InfoDeskReminder[]
+  
+  @@index([organizationId])
+  @@index([status, publishedAt])
+  @@index([pinned, publishedAt])
+  @@index([expiryDate])
+  @@map("infodesk_items")
+}
+
+model InfoDeskRecipient {
+  id              String        @id @default(uuid()) @map("_id")
+  infoDeskItemId  String
+  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId          String?
+  user            User?         @relation("InfoDeskRecipientUser", fields: [userId], references: [id])
+  departmentId    String?
+  department      Department?   @relation("InfoDeskRecipientDepartment", fields: [departmentId], references: [id])
+  role            String?       // For role-based recipients
+  isRead          Boolean       @default(false)
+  readAt          DateTime?
+  createdAt       DateTime      @default(now())
+  
+  @@unique([infoDeskItemId, userId, departmentId, role])
+  @@index([infoDeskItemId])
+  @@index([userId])
+  @@map("infodesk_recipients")
+}
+
+model InfoDeskAcknowledgment {
+  id              String        @id @default(uuid()) @map("_id")
+  infoDeskItemId  String
+  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User          @relation("InfoDeskAcknowledgmentUser", fields: [userId], references: [id])
+  acknowledgedAt  DateTime      @default(now())
+  comment         String?       // Optional comment
+  createdAt       DateTime      @default(now())
+  
+  @@unique([infoDeskItemId, userId])
+  @@index([infoDeskItemId])
+  @@index([userId])
+  @@map("infodesk_acknowledgments")
+}
+
+model InfoDeskAttachment {
+  id              String        @id @default(uuid()) @map("_id")
+  infoDeskItemId  String
+  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  filename        String
+  filepath        String
+  fileSize        Int
+  mimeType        String?
+  uploadedById    String
+  uploadedBy      User          @relation("InfoDeskAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt       DateTime      @default(now())
+  
+  @@index([infoDeskItemId])
+  @@map("infodesk_attachments")
+}
+
+model InfoDeskReminder {
+  id              String        @id @default(uuid()) @map("_id")
+  infoDeskItemId  String
+  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User          @relation("InfoDeskReminderUser", fields: [userId], references: [id])
+  reminderSentAt  DateTime      @default(now())
+  reminderType    String        // 'auto_24h' | 'auto_48h' | 'custom'
+  createdAt       DateTime      @default(now())
+  
+  @@index([infoDeskItemId, userId])
+  @@map("infodesk_reminders")
 }

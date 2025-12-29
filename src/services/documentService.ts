@@ -14,6 +14,44 @@ export const createTaskFromActionItem = async (
     return null;
   }
 
+  // CHECK: If a task already exists for this agenda item, return it instead of creating a new one
+  if (agendaItem.taskId) {
+    // Task already exists, fetch and return it
+    const existingTask = await prisma.task.findUnique({
+      where: { id: agendaItem.taskId },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        project: { select: { id: true, name: true, color: true } },
+      },
+    });
+    
+    if (existingTask) {
+      console.log(`Task ${existingTask.id} already exists for agenda item ${agendaItem.id}, skipping creation`);
+      return existingTask;
+    }
+  }
+
+  // Additional safeguard: Check if a task with this sourceAgendaItemId already exists
+  const existingTaskBySource = await prisma.task.findFirst({
+    where: {
+      sourceAgendaItemId: agendaItem.id,
+    },
+  });
+
+  if (existingTaskBySource) {
+    console.log(`Task ${existingTaskBySource.id} already exists for agenda item ${agendaItem.id} via sourceAgendaItemId, updating agenda item link`);
+    
+    // Update agenda item to link to existing task
+    await prisma.agendaItem.update({
+      where: { id: agendaItem.id },
+      data: { taskId: existingTaskBySource.id },
+    });
+    
+    return existingTaskBySource;
+  }
+
   // Get document with department info
   const docWithDept = await prisma.document.findUnique({
     where: { id: document.id },
@@ -50,27 +88,27 @@ export const createTaskFromActionItem = async (
 
   // Create approver if reportToId is specified
   if (agendaItem.reportToId && approvalType === 'specific') {
-    await prisma.taskApprover.create({
-      data: {
+    // Check if approver already exists to prevent duplicates
+    const existingApprover = await prisma.taskApprover.findFirst({
+      where: {
         taskId: task.id,
-        levelOrder: 1,
         approverUserId: agendaItem.reportToId,
-        status: 'pending',
       },
     });
+
+    if (!existingApprover) {
+      await prisma.taskApprover.create({
+        data: {
+          taskId: task.id,
+          levelOrder: 1,
+          approverUserId: agendaItem.reportToId,
+          status: 'pending',
+        },
+      });
+    }
   }
 
   // Update agenda item with task link
-  // Check if this task is already linked to another agenda item (safeguard)
-  const existingLink = await prisma.agendaItem.findFirst({
-    where: { taskId: task.id },
-  });
-  
-  if (existingLink && existingLink.id !== agendaItem.id) {
-    console.warn(`Task ${task.id} is already linked to agenda item ${existingLink.id}`);
-    // Still update, but log the warning
-  }
-  
   await prisma.agendaItem.update({
     where: { id: agendaItem.id },
     data: { taskId: task.id },

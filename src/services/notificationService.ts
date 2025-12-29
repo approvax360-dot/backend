@@ -83,6 +83,8 @@ export const NotificationTypes = {
   MEETING_INVITATION: 'meeting_invitation',
   MEETING_INVITATION_RESPONSE: 'meeting_invitation_response',
   AGENDA_ITEM_ACKNOWLEDGED: 'agenda_item_acknowledged',
+  INFO_DESK_PUBLISHED: 'info_desk_published',
+  INFO_DESK_REMINDER: 'info_desk_reminder',
 } as const;
 
 /**

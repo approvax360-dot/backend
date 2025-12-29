@@ -271,20 +271,40 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
     const taskFilter = await buildOrgTaskFilter(req);
     const slaConfig = await getSlaConfig(req.user!.organizationId);
     const now = new Date();
-    const slaThreshold = subDays(now, slaConfig.overdueSlaDays);
+    const todayStart = startOfDay(now);
+    const slaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
 
     const tasks = await prisma.task.findMany({
       where: {
         ...taskFilter,
-        assigneeId: { not: null },
+        OR: [
+          // Include tasks explicitly marked as overdue, BUT only if they're overdue by more than 3 days
+          {
+            status: 'overdue',
+            OR: [
+              {
+                dueDate: { not: null },
+                dueDate: { lt: slaThreshold }, // Must be overdue by more than 3 days
+              },
+              {
+                dueDate: null,
+                createdAt: { lt: slaThreshold }, // Created more than 3 days ago
+              },
+            ],
+          },
+          // Include tasks past their due date (beyond SLA threshold) with active statuses
+          {
         status: { in: ['open', 'in_progress', 'pending_approval'] },
         OR: [
           {
+                dueDate: { not: null },
             dueDate: { lt: slaThreshold },
           },
           {
             dueDate: null,
             createdAt: { lt: slaThreshold },
+              },
+            ],
           },
         ],
       },
@@ -296,10 +316,19 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
       orderBy: { dueDate: 'asc' },
     });
 
+    // Additional filter: Only include tasks that are actually overdue by more than 3 days
+    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
+    const filteredTasks = tasks.filter((task) => {
+      const dueDate = task.dueDate || task.createdAt;
+      const overdueBy = differenceInDays(now, dueDate);
+      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
+      return overdueBy > slaConfig.overdueSlaDays;
+    });
+
     const result = {
-      count: tasks.length,
+      count: filteredTasks.length,
       slaDays: slaConfig.overdueSlaDays,
-      tasks: tasks.map((task) => {
+      tasks: filteredTasks.map((task) => {
         const dueDate = task.dueDate || task.createdAt;
         const overdueBy = differenceInDays(now, dueDate);
         return {
@@ -310,6 +339,7 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
           overdueBy,
           severity: overdueBy > 5 ? 'critical' : overdueBy > 3 ? 'high' : 'medium',
           department: task.department?.name || 'No Department',
+          status: task.status, // Include status to identify explicitly overdue tasks
         };
       }),
     };
@@ -343,12 +373,12 @@ export const getPendingApprovals = async (req: AuthRequest, res: Response): Prom
     const allPending = await prisma.taskApprover.findMany({
       where: {
         status: 'pending',
-        task: {
+          task: {
           // Only count tasks that are actually submitted for approval
           status: { in: ['pending_approval', 'completed'] },
           ...(orgUserIds.length > 0 && {
             creatorId: { in: orgUserIds },
-          }),
+        }),
         },
       },
       include: {
@@ -707,17 +737,54 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
         });
 
         // Overdue tasks beyond SLA (due date or creation date before threshold)
-        const overdueBeyondSla = await prisma.task.count({
+        // First, get tasks that match the criteria
+        const overdueTasks = await prisma.task.findMany({
           where: {
             ...deptTaskFilter,
-            assigneeId: { not: null },
+            OR: [
+              // Include tasks explicitly marked as overdue, BUT only if they're overdue by more than 3 days
+              {
+                status: 'overdue',
+                OR: [
+                  {
+                    dueDate: { not: null },
+                    dueDate: { lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
+                  },
+                  {
+                    dueDate: null,
+                    createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
+                  },
+                ],
+              },
+              // Include tasks past their due date (beyond SLA threshold) with active statuses
+              {
             status: { in: ['open', 'in_progress', 'pending_approval'] },
             OR: [
-              { dueDate: { lt: overdueSlaThreshold } },
-              { dueDate: null, createdAt: { lt: overdueSlaThreshold } },
+                  {
+                    dueDate: { not: null },
+                    dueDate: { lt: overdueSlaThreshold },
+                  },
+                  {
+                    dueDate: null,
+                    createdAt: { lt: overdueSlaThreshold },
+                  },
+                ],
+              },
             ],
           },
+          select: {
+            id: true,
+            dueDate: true,
+            createdAt: true,
+          },
         });
+
+        // Filter to only include tasks overdue by MORE than 3 days
+        const overdueBeyondSla = overdueTasks.filter((task) => {
+          const dueDate = task.dueDate || task.createdAt;
+          const overdueBy = differenceInDays(now, dueDate);
+          return overdueBy > slaConfig.overdueSlaDays;
+        }).length;
 
         // Pending approvals - only count tasks actually submitted for approval
         const pendingApprovals = await prisma.taskApprover.count({
@@ -918,11 +985,35 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
       where: {
         ...taskFilter,
         departmentId: departmentId,
-        assigneeId: { not: null },
-        status: { in: ['open', 'in_progress', 'pending_approval'] },
         OR: [
-          { dueDate: { lt: overdueSlaThreshold } },
-          { dueDate: null, createdAt: { lt: overdueSlaThreshold } },
+          // Include tasks explicitly marked as overdue, BUT only if they're overdue by more than 3 days
+          {
+            status: 'overdue',
+            OR: [
+              {
+                dueDate: { not: null },
+                dueDate: { lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
+              },
+              {
+                dueDate: null,
+                createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
+              },
+            ],
+          },
+          // Include tasks past their due date (beyond SLA threshold) with active statuses
+          {
+            status: { in: ['open', 'in_progress', 'pending_approval'] },
+            OR: [
+              {
+                dueDate: { not: null },
+                dueDate: { lt: overdueSlaThreshold },
+              },
+              {
+                dueDate: null,
+                createdAt: { lt: overdueSlaThreshold },
+              },
+            ],
+          },
         ],
       },
       include: {
@@ -933,7 +1024,16 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
       orderBy: { dueDate: 'asc' },
     });
 
-    const result = tasks.map((task) => {
+    // Additional filter: Only include tasks that are actually overdue by more than 3 days
+    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
+    const filteredTasks = tasks.filter((task) => {
+      const dueDate = task.dueDate || task.createdAt;
+      const overdueBy = differenceInDays(now, dueDate);
+      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
+      return overdueBy > slaConfig.overdueSlaDays;
+    });
+
+    const result = filteredTasks.map((task) => {
       const dueDate = task.dueDate || task.createdAt;
       const overdueBy = differenceInDays(now, dueDate);
       return {

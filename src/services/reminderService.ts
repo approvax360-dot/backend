@@ -264,26 +264,26 @@ export const processReminders = async (io?: any): Promise<{
           // Update task (always update even if notification failed, to prevent duplicate reminders)
           await tx.task.update({
             where: { id: currentTask.id },
-            data: {
-              lastReminderSentAt: now,
-              reminderCount: { increment: 1 },
-              nextReminderDate: finalNextReminderDate,
-              // Reset acknowledgment flag for next reminder cycle
-              reminderAcknowledgedAt: null
-            }
-          });
+          data: {
+            lastReminderSentAt: now,
+            reminderCount: { increment: 1 },
+            nextReminderDate: finalNextReminderDate,
+            // Reset acknowledgment flag for next reminder cycle
+            reminderAcknowledgedAt: null
+          }
+        });
 
           // Create activity log (non-blocking - don't fail if this fails)
           // assigneeId is guaranteed to be non-null due to earlier check
           try {
             await tx.taskActivity.create({
-              data: {
+          data: {
                 taskId: currentTask.id,
                 userId: currentTask.assigneeId!,
-                action: 'reminder_sent',
+            action: 'reminder_sent',
                 description: `Reminder sent for task "${currentTask.title}"`,
-                fieldName: 'reminder',
-                oldValue: null,
+            fieldName: 'reminder',
+            oldValue: null,
                 newValue: `Reminder #${(currentTask.reminderCount || 0) + 1}`
               }
             });

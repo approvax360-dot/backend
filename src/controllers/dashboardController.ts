@@ -53,10 +53,10 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
     });
 
     // Approval Bucket Count - includes both tasks and documents
-    // Must match getApprovalBucket logic exactly
-    const [taskApprovalCount, documentApprovalCount] = await Promise.all([
-      // Task approvals count
-      prisma.taskApprover.count({
+    // Must match getApprovalBucket logic exactly - only count if user is next in line
+    const [taskApprovals, documentApprovals] = await Promise.all([
+      // Fetch task approvals with all approvers to check if user is next
+      prisma.taskApprover.findMany({
         where: {
           approverUserId: userId,
           status: 'pending',
@@ -66,21 +66,70 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
             ...(Object.keys(orgTaskFilter).length > 0 && orgTaskFilter),
           },
         },
+        include: {
+          task: {
+            include: {
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
+                select: {
+                  levelOrder: true,
+                  status: true,
+                },
+              },
+            },
+          },
+        },
       }),
-      // Document approvals count (with organization filter if applicable)
-      prisma.documentApprover.count({
-        where: {
-          approverUserId: userId,
-          status: 'pending',
+      // Fetch document approvals with all approvers to check if user is next
+      prisma.documentApprover.findMany({
+      where: {
+        approverUserId: userId,
+        status: 'pending',
           document: {
             status: { in: ['submitted', 'changes_requested'] }, // Documents in approval workflow
             ...(orgUserIds.length > 0 && {
               createdById: { in: orgUserIds },
-            }),
+        }),
+      },
+        },
+        include: {
+          document: {
+            include: {
+              approvers: {
+                orderBy: { levelOrder: 'asc' },
+                select: {
+                  levelOrder: true,
+                  status: true,
+                },
+              },
+            },
           },
         },
       }),
     ]);
+    
+    // Helper to check if user is next in line (all previous approvers are approved)
+    const isNextApprover = (userApproval: { levelOrder: number; status: string }, allApprovers: Array<{ levelOrder: number; status: string }>): boolean => {
+      const previousApprovers = allApprovers.filter((a) => a.levelOrder < userApproval.levelOrder);
+      return previousApprovers.every((a) => a.status === 'approved');
+    };
+    
+    // Filter to only count approvals where user is next in line
+    const taskApprovalCount = taskApprovals.filter((approval) => {
+      if (!approval.task || !approval.task.approvers) return false;
+      return isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.task.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+    }).length;
+    
+    const documentApprovalCount = documentApprovals.filter((approval) => {
+      if (!approval.document || !approval.document.approvers) return false;
+      return isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.document.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+    }).length;
     
     const approvalBucketCount = taskApprovalCount + documentApprovalCount;
 

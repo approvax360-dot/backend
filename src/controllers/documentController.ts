@@ -976,7 +976,6 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
     }
 
     // Check permissions: only creator or admin can update
-    // For documents with 'changes_requested' status, allow creator to edit
     const isCreator = document.createdById === req.user!.userId;
     const isAdmin = req.user!.role === 'admin';
     
@@ -989,6 +988,27 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
     if (document.status === 'changes_requested' && !isCreator) {
       res.status(403).json({ error: 'Only the document creator can edit when changes are requested' });
       return;
+    }
+
+    // Allow editing if status is 'submitted' but not all approvers have approved
+    if (document.status === 'submitted') {
+      // Check if all approvers have approved
+      const allApprovers = await prisma.documentApprover.findMany({
+        where: { documentId: id },
+      });
+      
+      const allApproved = allApprovers.length > 0 && allApprovers.every(a => a.status === 'approved');
+      
+      if (allApproved) {
+        res.status(403).json({ error: 'Document has been fully approved and cannot be edited' });
+        return;
+      }
+      
+      // If not all approved, only creator can edit (not admin unless they're also creator)
+      if (!isCreator) {
+        res.status(403).json({ error: 'Only the document creator can edit a submitted document that is still pending approval' });
+        return;
+      }
     }
 
     // Parse meeting date if provided
