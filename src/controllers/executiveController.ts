@@ -283,8 +283,7 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
             status: 'overdue',
             OR: [
               {
-                dueDate: { not: null },
-                dueDate: { lt: slaThreshold }, // Must be overdue by more than 3 days
+                dueDate: { not: null, lt: slaThreshold }, // Must be overdue by more than 3 days
               },
               {
                 dueDate: null,
@@ -294,15 +293,14 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
           },
           // Include tasks past their due date (beyond SLA threshold) with active statuses
           {
-        status: { in: ['open', 'in_progress', 'pending_approval'] },
-        OR: [
-          {
-                dueDate: { not: null },
-            dueDate: { lt: slaThreshold },
-          },
-          {
-            dueDate: null,
-            createdAt: { lt: slaThreshold },
+            status: { in: ['open', 'in_progress', 'pending_approval'] },
+            OR: [
+              {
+                dueDate: { not: null, lt: slaThreshold },
+              },
+              {
+                dueDate: null,
+                createdAt: { lt: slaThreshold },
               },
             ],
           },
@@ -747,8 +745,7 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
                 status: 'overdue',
                 OR: [
                   {
-                    dueDate: { not: null },
-                    dueDate: { lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
+                    dueDate: { not: null, lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
                   },
                   {
                     dueDate: null,
@@ -758,11 +755,10 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
               },
               // Include tasks past their due date (beyond SLA threshold) with active statuses
               {
-            status: { in: ['open', 'in_progress', 'pending_approval'] },
-            OR: [
+                status: { in: ['open', 'in_progress', 'pending_approval'] },
+                OR: [
                   {
-                    dueDate: { not: null },
-                    dueDate: { lt: overdueSlaThreshold },
+                    dueDate: { not: null, lt: overdueSlaThreshold },
                   },
                   {
                     dueDate: null,
@@ -991,8 +987,7 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
             status: 'overdue',
             OR: [
               {
-                dueDate: { not: null },
-                dueDate: { lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
+                dueDate: { not: null, lt: overdueSlaThreshold }, // Must be overdue by more than 3 days
               },
               {
                 dueDate: null,
@@ -1005,8 +1000,7 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
             status: { in: ['open', 'in_progress', 'pending_approval'] },
             OR: [
               {
-                dueDate: { not: null },
-                dueDate: { lt: overdueSlaThreshold },
+                dueDate: { not: null, lt: overdueSlaThreshold },
               },
               {
                 dueDate: null,

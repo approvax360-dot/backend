@@ -22,7 +22,7 @@ const calculateRecipients = async (
     const users = await prisma.user.findMany({
       where: {
         organizationId: organizationId || undefined,
-        isActive: true,
+        active: true,
       },
       select: { id: true },
     });
@@ -35,7 +35,7 @@ const calculateRecipients = async (
     const users = await prisma.user.findMany({
       where: {
         organizationId: organizationId || undefined,
-        isActive: true,
+        active: true,
         role: { in: targetRoleIds },
       },
       select: { id: true },
@@ -47,7 +47,7 @@ const calculateRecipients = async (
       const users = await prisma.user.findMany({
         where: {
           organizationId: organizationId || undefined,
-          isActive: true,
+          active: true,
           departmentId: { in: targetDepartmentIds },
         },
         select: { id: true },
