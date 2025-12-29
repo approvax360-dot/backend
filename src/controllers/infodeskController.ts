@@ -403,19 +403,23 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
     // Map created items (if not already in recipientItemsMap)
     createdItems.forEach((item) => {
       if (!recipientItemsMap.has(item.id)) {
-        const recipient = item.recipients[0];
-        recipientItemsMap.set(item.id, {
+        const recipient = item.recipients && item.recipients.length > 0 ? item.recipients[0] : null;
+        const mappedItem = {
           ...item,
-          isRead: recipient?.isRead || true, // Creator sees it as read
-          readAt: recipient?.readAt || null,
-          isAcknowledged: item.acknowledgments.length > 0,
-          acknowledgment: item.acknowledgments[0] || null,
+          recipients: undefined, // Remove recipients array to avoid serialization issues
+          isRead: recipient?.isRead ?? true, // Creator sees it as read
+          readAt: recipient?.readAt ?? null,
+          isAcknowledged: item.acknowledgments && item.acknowledgments.length > 0,
+          acknowledgment: item.acknowledgments && item.acknowledgments.length > 0 ? item.acknowledgments[0] : null,
           isExpired: item.expiryDate ? isAfter(now, item.expiryDate) : false,
           isOverdue: item.acknowledgmentRequired === 'mandatory' &&
                      item.acknowledgeBy &&
-                     !item.acknowledgments.length &&
+                     (!item.acknowledgments || item.acknowledgments.length === 0) &&
                      isAfter(now, item.acknowledgeBy),
-        });
+        };
+        // Explicitly remove recipients to avoid any issues
+        delete mappedItem.recipients;
+        recipientItemsMap.set(item.id, mappedItem);
       }
     });
 
