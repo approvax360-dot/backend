@@ -325,13 +325,18 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
       select: { organizationId: true },
     });
 
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
     // Get all published items where user is a recipient
     const recipientItems = await prisma.infoDeskRecipient.findMany({
       where: {
         userId,
         infoDeskItem: {
           status: 'published',
-          organizationId: user?.organizationId || null,
+          organizationId: user.organizationId || null,
         },
       },
       include: {
@@ -350,27 +355,81 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
           },
         },
       },
-      orderBy: {
-        infoDeskItem: {
-          pinned: 'desc',
-          publishedAt: 'desc',
+    });
+
+    // Get items created by the user (even if not a recipient) - for "All" tab
+    const createdItems = await prisma.infoDeskItem.findMany({
+      where: {
+        createdById: userId,
+        status: 'published',
+        organizationId: user.organizationId || null,
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        acknowledgments: {
+          where: { userId },
+        },
+        recipients: {
+          where: { userId },
+        },
+        _count: {
+          select: {
+            recipients: true,
+            acknowledgments: true,
+          },
         },
       },
     });
 
     const now = new Date();
-    let filteredItems = recipientItems.map((r) => ({
-      ...r.infoDeskItem,
-      isRead: r.isRead,
-      readAt: r.readAt,
-      isAcknowledged: r.infoDeskItem.acknowledgments.length > 0,
-      acknowledgment: r.infoDeskItem.acknowledgments[0] || null,
-      isExpired: r.infoDeskItem.expiryDate ? isAfter(now, r.infoDeskItem.expiryDate) : false,
-      isOverdue: r.infoDeskItem.acknowledgmentRequired === 'mandatory' &&
-                 r.infoDeskItem.acknowledgeBy &&
-                 !r.infoDeskItem.acknowledgments.length &&
-                 isAfter(now, r.infoDeskItem.acknowledgeBy),
-    }));
+    
+    // Map recipient items
+    const recipientItemsMap = new Map();
+    recipientItems.forEach((r) => {
+      recipientItemsMap.set(r.infoDeskItem.id, {
+        ...r.infoDeskItem,
+        isRead: r.isRead,
+        readAt: r.readAt,
+        isAcknowledged: r.infoDeskItem.acknowledgments.length > 0,
+        acknowledgment: r.infoDeskItem.acknowledgments[0] || null,
+        isExpired: r.infoDeskItem.expiryDate ? isAfter(now, r.infoDeskItem.expiryDate) : false,
+        isOverdue: r.infoDeskItem.acknowledgmentRequired === 'mandatory' &&
+                   r.infoDeskItem.acknowledgeBy &&
+                   !r.infoDeskItem.acknowledgments.length &&
+                   isAfter(now, r.infoDeskItem.acknowledgeBy),
+      });
+    });
+
+    // Map created items (if not already in recipientItemsMap)
+    createdItems.forEach((item) => {
+      if (!recipientItemsMap.has(item.id)) {
+        const recipient = item.recipients[0];
+        recipientItemsMap.set(item.id, {
+          ...item,
+          isRead: recipient?.isRead || true, // Creator sees it as read
+          readAt: recipient?.readAt || null,
+          isAcknowledged: item.acknowledgments.length > 0,
+          acknowledgment: item.acknowledgments[0] || null,
+          isExpired: item.expiryDate ? isAfter(now, item.expiryDate) : false,
+          isOverdue: item.acknowledgmentRequired === 'mandatory' &&
+                     item.acknowledgeBy &&
+                     !item.acknowledgments.length &&
+                     isAfter(now, item.acknowledgeBy),
+        });
+      }
+    });
+
+    let filteredItems = Array.from(recipientItemsMap.values());
+
+    // Sort by pinned first, then by publishedAt (descending)
+    filteredItems.sort((a, b) => {
+      if (a.pinned !== b.pinned) {
+        return a.pinned ? -1 : 1;
+      }
+      const aDate = a.publishedAt ? new Date(a.publishedAt).getTime() : 0;
+      const bDate = b.publishedAt ? new Date(b.publishedAt).getTime() : 0;
+      return bDate - aDate;
+    });
 
     // Apply tab filter
     if (tab === 'unread') {
@@ -388,7 +447,45 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
     res.json(filteredItems);
   } catch (error: any) {
     console.error('Get InfoDesk inbox error:', error);
-    res.status(500).json({ error: 'Failed to fetch InfoDesk inbox' });
+    res.status(500).json({ error: 'Failed to fetch InfoDesk inbox', details: error.message });
+  }
+};
+
+/**
+ * GET /api/infodesk/my-drafts
+ * Get InfoDesk items created by the current user (drafts)
+ */
+export const getMyDrafts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.user!.userId;
+
+    // Get both drafts AND published items created by the user
+    const myItems = await prisma.infoDeskItem.findMany({
+      where: {
+        createdById: userId,
+        status: { in: ['draft', 'published'] }, // Show both drafts and published
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        contactUser: { select: { id: true, name: true, email: true } },
+        contactDepartment: { select: { id: true, name: true } },
+        attachments: true,
+        _count: {
+          select: {
+            recipients: true,
+            acknowledgments: true,
+          },
+        },
+      },
+      orderBy: {
+        updatedAt: 'desc',
+      },
+    });
+
+    res.json(myItems);
+  } catch (error: any) {
+    console.error('Get my drafts error:', error);
+    res.status(500).json({ error: 'Failed to fetch drafts', details: error.message });
   }
 };
 

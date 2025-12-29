@@ -5,6 +5,7 @@ import {
   updateInfoDeskItem,
   publishInfoDeskItem,
   getInfoDeskInbox,
+  getMyDrafts,
   getInfoDeskItem,
   acknowledgeInfoDeskItem,
   getInfoDeskTracking,
@@ -27,6 +28,9 @@ router.post('/:id/publish', publishInfoDeskItem);
 
 // Get user's inbox
 router.get('/inbox', getInfoDeskInbox);
+
+// Get my drafts
+router.get('/my-drafts', getMyDrafts);
 
 // Get InfoDesk item detail
 router.get('/:id', getInfoDeskItem);
