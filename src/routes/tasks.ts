@@ -39,6 +39,12 @@ import {
   resetAllRecurringTasks,
   forceStopAllRecurringTasks,
   getReminderDiagnostics,
+  getTasksNeedingApprovalManagement,
+  replaceUserInTasks,
+  replaceUserInApprovals,
+  getInactiveUsersWithCounts,
+  addOrOverrideApprovers,
+  adminOverrideApproval,
 } from '../controllers/taskController';
 import {
   getChecklistItems,
@@ -117,6 +123,11 @@ const excelUpload = multer({
 router.get('/counts', getTaskCounts);
 router.get('/reminder-diagnostics', getReminderDiagnostics);
 router.get('/approval/bucket', requireFeature('approval_bucket'), getApprovalBucket);
+// Approval Management Routes (Admin only)
+router.get('/admin/approval-management', getTasksNeedingApprovalManagement);
+router.post('/admin/replace-user-tasks', replaceUserInTasks);
+router.post('/admin/replace-user-approvals', replaceUserInApprovals);
+router.get('/admin/inactive-users', getInactiveUsersWithCounts);
 router.get('/resubmission', getResubmissionTasks);
 router.get('/waiting-on', getWaitingOnTasks);
 router.get('/export', exportTasks);
@@ -133,6 +144,8 @@ router.get('/', getTasks);
 // Specific routes must come before /:id route
 router.get('/:id/timeline', getTaskTimeline);
 router.get('/:id/approvers', getTaskApprovers);
+router.post('/:id/approvers', addOrOverrideApprovers);
+router.post('/:id/approvers/override', adminOverrideApproval);
 router.get('/:id/attachments', getTaskAttachments);
 router.get('/:id/reminder-history', getReminderHistory);
 // Checklist routes - MUST come before /:id to avoid route conflicts

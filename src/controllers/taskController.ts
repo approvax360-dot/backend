@@ -1212,6 +1212,215 @@ export const getTaskApprovers = async (req: AuthRequest, res: Response): Promise
   }
 };
 
+// Add or override approvers for a task (Admin only)
+export const addOrOverrideApprovers = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { approvers, overrideExisting } = req.body;
+
+    // Only admins can do this
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can add or override approvers' });
+      return;
+    }
+
+    if (!Array.isArray(approvers) || approvers.length === 0) {
+      res.status(400).json({ error: 'Approvers array is required' });
+      return;
+    }
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: { approvers: true },
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // If overrideExisting is true, delete existing approvers
+    if (overrideExisting && task.approvers.length > 0) {
+      await prisma.taskApprover.deleteMany({
+        where: { taskId: id },
+      });
+    }
+
+    // Create new approvers
+    const createdApprovers = [];
+    for (const approver of approvers) {
+      const { approverUserId, levelOrder } = approver;
+      
+      if (!approverUserId || !levelOrder) {
+        continue; // Skip invalid entries
+      }
+
+      // Check if approver already exists at this level
+      const existing = await prisma.taskApprover.findFirst({
+        where: {
+          taskId: id,
+          levelOrder: levelOrder,
+        },
+      });
+
+      if (existing) {
+        // Update existing approver
+        const updated = await prisma.taskApprover.update({
+          where: { id: existing.id },
+          data: {
+            approverUserId,
+            status: 'pending', // Reset to pending
+            actionAt: null,
+          },
+        });
+        createdApprovers.push(updated);
+      } else {
+        // Create new approver
+        const newApprover = await prisma.taskApprover.create({
+          data: {
+            taskId: id,
+            approverUserId,
+            levelOrder,
+            status: 'pending',
+          },
+        });
+        createdApprovers.push(newApprover);
+      }
+    }
+
+    // Update task status if it was completed/rejected and now has approvers
+    if (task.status === 'completed' || task.status === 'rejected' || task.status === 'open') {
+      await prisma.task.update({
+        where: { id },
+        data: { status: 'pending_approval' },
+      });
+    }
+
+    // Create activity log
+    const admin = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { name: true },
+    });
+
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'approvers_modified',
+        fieldName: 'approvers',
+        oldValue: JSON.stringify(task.approvers),
+        newValue: JSON.stringify(createdApprovers),
+        description: `Admin ${admin?.name || 'Unknown'} ${overrideExisting ? 'overrode' : 'added'} approvers for this task`,
+      },
+    });
+
+    // Fetch updated approvers with user details
+    const updatedApprovers = await prisma.taskApprover.findMany({
+      where: { taskId: id },
+      include: {
+        approver: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { levelOrder: 'asc' },
+    });
+
+    res.json({
+      message: overrideExisting ? 'Approvers overridden successfully' : 'Approvers added successfully',
+      approvers: updatedApprovers,
+    });
+  } catch (error: any) {
+    console.error('Add/override approvers error:', error);
+    res.status(500).json({ error: 'Failed to add/override approvers', details: error.message });
+  }
+};
+
+// Admin override approval (approve on behalf of approver)
+export const adminOverrideApproval = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { approverId, action } = req.body; // action: 'approve' | 'reject'
+
+    // Only admins can do this
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can override approvals' });
+      return;
+    }
+
+    if (!approverId || !['approve', 'reject'].includes(action)) {
+      res.status(400).json({ error: 'approverId and action (approve/reject) are required' });
+      return;
+    }
+
+    const approver = await prisma.taskApprover.findUnique({
+      where: { id: approverId },
+      include: {
+        task: true,
+        approver: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (!approver || approver.taskId !== id) {
+      res.status(404).json({ error: 'Approver not found for this task' });
+      return;
+    }
+
+    // Update approver status
+    await prisma.taskApprover.update({
+      where: { id: approverId },
+      data: {
+        status: action === 'approve' ? 'approved' : 'rejected',
+        actionAt: new Date(),
+      },
+    });
+
+    // If approved, check if all approvers are approved
+    if (action === 'approve') {
+      const allApprovers = await prisma.taskApprover.findMany({
+        where: { taskId: id },
+      });
+
+      const allApproved = allApprovers.every(a => a.status === 'approved');
+      
+      if (allApproved) {
+        await prisma.task.update({
+          where: { id },
+          data: { status: 'completed' },
+        });
+      }
+    } else {
+      // If rejected, update task status
+      await prisma.task.update({
+        where: { id },
+        data: { status: 'rejected' },
+      });
+    }
+
+    // Create activity log
+    const admin = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { name: true },
+    });
+
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: req.user!.userId,
+        action: 'admin_override',
+        fieldName: 'approval',
+        oldValue: approver.status,
+        newValue: action === 'approve' ? 'approved' : 'rejected',
+        description: `Admin ${admin?.name || 'Unknown'} ${action === 'approve' ? 'approved' : 'rejected'} on behalf of ${approver.approver.name}`,
+      },
+    });
+
+    res.json({
+      message: `Approval ${action === 'approve' ? 'approved' : 'rejected'} successfully by admin`,
+    });
+  } catch (error: any) {
+    console.error('Admin override approval error:', error);
+    res.status(500).json({ error: 'Failed to override approval', details: error.message });
+  }
+};
+
 // Get task attachments
 export const getTaskAttachments = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -5255,5 +5464,382 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
   } catch (error: any) {
     console.error('Get reminder diagnostics error:', error);
     res.status(500).json({ error: 'Failed to get reminder diagnostics', details: error.message });
+  }
+};
+
+// Get tasks needing approval management (admin only)
+export const getTasksNeedingApprovalManagement = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can access this endpoint' });
+      return;
+    }
+
+    const { includeCompleted } = req.query;
+    
+    // Build organization filter for admin
+    let orgTaskFilter: any = {};
+    try {
+      orgTaskFilter = await buildTaskOrganizationFilter(req);
+    } catch (filterError: any) {
+      console.error('[Approval Management] Error building org filter:', filterError);
+      // Continue without org filter if it fails
+    }
+
+    // Build base where clause
+    const baseWhere: any = {
+      approvalType: { not: 'none' },
+      ...(includeCompleted !== 'true' ? { status: { not: 'completed' } } : {}),
+    };
+
+    // Add organization filter if available
+    if (Object.keys(orgTaskFilter).length > 0) {
+      baseWhere.AND = baseWhere.AND || [];
+      baseWhere.AND.push(orgTaskFilter);
+    }
+    
+    // Get tasks with no approvers
+    const tasksWithoutApprovers = await prisma.task.findMany({
+      where: {
+        ...baseWhere,
+        approvers: { none: {} },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true, active: true } },
+        assignee: { select: { id: true, name: true, email: true, active: true } },
+        department: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    // Get tasks with inactive approvers
+    // First, get all pending approvers and check their users separately
+    // This avoids Prisma errors when approver is null (deleted users)
+    const pendingApprovers = await prisma.taskApprover.findMany({
+      where: {
+        status: 'pending',
+      },
+      select: {
+        taskId: true,
+        approverUserId: true,
+      },
+    });
+
+    // Get unique approver user IDs (filter out nulls)
+    const approverUserIds = [...new Set(pendingApprovers.map(a => a.approverUserId).filter(Boolean))];
+
+    // Check which users are inactive
+    const inactiveUsers = approverUserIds.length > 0 ? await prisma.user.findMany({
+      where: {
+        id: { in: approverUserIds },
+        active: false,
+      },
+      select: {
+        id: true,
+      },
+    }) : [];
+
+    const inactiveUserIds = new Set(inactiveUsers.map(u => u.id));
+
+    // Get task IDs with inactive approvers
+    const taskIdsWithInactiveApprovers = [
+      ...new Set(
+        pendingApprovers
+          .filter((record) => record.approverUserId && inactiveUserIds.has(record.approverUserId))
+          .map((record) => record.taskId)
+      ),
+    ];
+
+    const tasksWithInactiveApprovers =
+      taskIdsWithInactiveApprovers.length > 0
+        ? await prisma.task.findMany({
+            where: {
+              id: { in: taskIdsWithInactiveApprovers },
+              ...baseWhere,
+            },
+            include: {
+              creator: { select: { id: true, name: true, email: true, active: true } },
+              assignee: { select: { id: true, name: true, email: true, active: true } },
+              department: { select: { id: true, name: true } },
+              approvers: {
+                include: {
+                  approver: { select: { id: true, name: true, email: true, active: true } },
+                },
+                orderBy: { levelOrder: 'asc' },
+              },
+            },
+            orderBy: { createdAt: 'desc' },
+          })
+        : [];
+
+    // Get tasks stuck in approval (pending for too long)
+    // Use task creation date instead of approver createdAt (which might not exist)
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    
+    const stuckApprovals = await prisma.task.findMany({
+      where: {
+        ...baseWhere,
+        status: 'pending_approval',
+        createdAt: { lte: thirtyDaysAgo },
+        approvers: {
+          some: {
+            status: 'pending',
+          },
+        },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true, active: true } },
+        assignee: { select: { id: true, name: true, email: true, active: true } },
+        department: { select: { id: true, name: true } },
+        approvers: {
+          include: {
+            approver: { select: { id: true, name: true, email: true, active: true } },
+          },
+          orderBy: { levelOrder: 'asc' },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    res.json({
+      tasksWithoutApprovers,
+      tasksWithInactiveApprovers,
+      stuckApprovals,
+      summary: {
+        noApprovers: tasksWithoutApprovers.length,
+        inactiveApprovers: tasksWithInactiveApprovers.length,
+        stuckApprovals: stuckApprovals.length,
+      },
+    });
+  } catch (error: any) {
+    console.error('Get tasks needing approval management error:', error);
+    console.error('Error stack:', error.stack);
+    res.status(500).json({ 
+      error: 'Failed to fetch tasks', 
+      details: error.message,
+      stack: process.env.NODE_ENV === 'development' ? error.stack : undefined,
+    });
+  }
+};
+
+// Replace user in tasks (Admin only)
+export const replaceUserInTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can replace users' });
+      return;
+    }
+
+    const { oldUserId, newUserId, replaceType } = req.body; // replaceType: 'assignee' | 'creator' | 'both'
+
+    if (!oldUserId || !newUserId) {
+      res.status(400).json({ error: 'oldUserId and newUserId are required' });
+      return;
+    }
+
+    if (oldUserId === newUserId) {
+      res.status(400).json({ error: 'Old and new user cannot be the same' });
+      return;
+    }
+
+    // Verify users exist
+    const [oldUser, newUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: oldUserId } }),
+      prisma.user.findUnique({ where: { id: newUserId } }),
+    ]);
+
+    if (!oldUser || !newUser) {
+      res.status(404).json({ error: 'One or both users not found' });
+      return;
+    }
+
+    if (!newUser.active) {
+      res.status(400).json({ error: 'New user must be active' });
+      return;
+    }
+
+    const updates: any = {};
+    let updateCount = 0;
+
+    // Replace assignee
+    if (replaceType === 'assignee' || replaceType === 'both') {
+      const assigneeTasks = await prisma.task.updateMany({
+        where: { assigneeId: oldUserId },
+        data: { assigneeId: newUserId },
+      });
+      updateCount += assigneeTasks.count;
+      updates.assigneeTasks = assigneeTasks.count;
+    }
+
+    // Replace creator (optional - usually we keep creator for audit)
+    if (replaceType === 'creator' || replaceType === 'both') {
+      const creatorTasks = await prisma.task.updateMany({
+        where: { creatorId: oldUserId },
+        data: { creatorId: newUserId },
+      });
+      updateCount += creatorTasks.count;
+      updates.creatorTasks = creatorTasks.count;
+    }
+
+    // Create activity log for affected tasks (limit to avoid too many logs)
+    const affectedTasks = await prisma.task.findMany({
+      where: {
+        ...(replaceType === 'assignee' || replaceType === 'both' ? { assigneeId: newUserId } : {}),
+        ...(replaceType === 'creator' || replaceType === 'both' ? { creatorId: newUserId } : {}),
+      },
+      select: { id: true },
+      take: 100, // Limit to avoid too many logs
+    });
+
+    if (affectedTasks.length > 0) {
+      await prisma.taskActivity.createMany({
+        data: affectedTasks.map(task => ({
+          taskId: task.id,
+          userId: req.user!.userId,
+          action: 'user_replaced',
+          fieldName: replaceType,
+          oldValue: oldUser.name,
+          newValue: newUser.name,
+          description: `Admin replaced ${oldUser.name} with ${newUser.name} in tasks (${replaceType})`,
+        })),
+      });
+    }
+
+    res.json({
+      message: 'User replaced successfully in tasks',
+      updates,
+      totalUpdated: updateCount,
+    });
+  } catch (error: any) {
+    console.error('Replace user in tasks error:', error);
+    res.status(500).json({ error: 'Failed to replace user', details: error.message });
+  }
+};
+
+// Replace user in approvals (Admin only)
+export const replaceUserInApprovals = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can replace approvers' });
+      return;
+    }
+
+    const { oldUserId, newUserId, taskId } = req.body; // taskId is optional - if provided, only replace in that task
+
+    if (!oldUserId || !newUserId) {
+      res.status(400).json({ error: 'oldUserId and newUserId are required' });
+      return;
+    }
+
+    if (oldUserId === newUserId) {
+      res.status(400).json({ error: 'Old and new user cannot be the same' });
+      return;
+    }
+
+    // Verify users exist
+    const [oldUser, newUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: oldUserId } }),
+      prisma.user.findUnique({ where: { id: newUserId } }),
+    ]);
+
+    if (!oldUser || !newUser) {
+      res.status(404).json({ error: 'One or both users not found' });
+      return;
+    }
+
+    if (!newUser.active) {
+      res.status(400).json({ error: 'New user must be active' });
+      return;
+    }
+
+    const where: any = {
+      approverUserId: oldUserId,
+    };
+
+    if (taskId) {
+      where.taskId = taskId;
+    }
+
+    // Replace approvers
+    const approversUpdated = await prisma.taskApprover.updateMany({
+      where,
+      data: { approverUserId: newUserId },
+    });
+
+    // Create activity logs for affected tasks
+    const affectedTasks = await prisma.taskApprover.findMany({
+      where: { approverUserId: newUserId, ...(taskId ? { taskId } : {}) },
+      select: { taskId: true },
+      distinct: ['taskId'],
+    });
+
+    if (affectedTasks.length > 0) {
+      await prisma.taskActivity.createMany({
+        data: affectedTasks.map(({ taskId }) => ({
+          taskId,
+          userId: req.user!.userId,
+          action: 'approver_replaced',
+          fieldName: 'approver',
+          oldValue: oldUser.name,
+          newValue: newUser.name,
+          description: `Admin replaced approver ${oldUser.name} with ${newUser.name}`,
+        })),
+      });
+    }
+
+    res.json({
+      message: 'User replaced successfully in approvals',
+      approversUpdated: approversUpdated.count,
+      tasksAffected: affectedTasks.length,
+    });
+  } catch (error: any) {
+    console.error('Replace user in approvals error:', error);
+    res.status(500).json({ error: 'Failed to replace approver', details: error.message });
+  }
+};
+
+// Get inactive users with their task/approval counts
+export const getInactiveUsersWithCounts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (req.user!.role !== 'admin') {
+      res.status(403).json({ error: 'Only admins can access this endpoint' });
+      return;
+    }
+
+    const inactiveUsers = await prisma.user.findMany({
+      where: { active: false },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        department: { select: { id: true, name: true } },
+      },
+    });
+
+    const usersWithCounts = await Promise.all(
+      inactiveUsers.map(async (user) => {
+        const [assigneeTasks, creatorTasks, approverCount] = await Promise.all([
+          prisma.task.count({ where: { assigneeId: user.id } }),
+          prisma.task.count({ where: { creatorId: user.id } }),
+          prisma.taskApprover.count({ where: { approverUserId: user.id, status: 'pending' } }),
+        ]);
+
+        return {
+          ...user,
+          counts: {
+            assignedTasks: assigneeTasks,
+            createdTasks: creatorTasks,
+            pendingApprovals: approverCount,
+          },
+        };
+      })
+    );
+
+    res.json(usersWithCounts);
+  } catch (error: any) {
+    console.error('Get inactive users error:', error);
+    res.status(500).json({ error: 'Failed to fetch inactive users', details: error.message });
   }
 };
