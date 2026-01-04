@@ -510,9 +510,12 @@ export const getPendingDocs = async (req: AuthRequest, res: Response): Promise<v
       orderBy: { document: { createdAt: 'asc' } },
     });
 
+    // Filter out approvers with null/deleted users
+    const validApprovers = pendingApprovers.filter((approver) => approver.approver !== null);
+    
     const result = {
-      count: pendingApprovers.length,
-      documents: pendingApprovers.map((approver) => ({
+      count: validApprovers.length,
+      documents: validApprovers.map((approver) => ({
         id: approver.documentId,
         documentName: approver.document.title,
         documentType: approver.document.documentType.name,

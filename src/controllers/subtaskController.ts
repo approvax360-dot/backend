@@ -1,4 +1,5 @@
-import { Request, Response } from 'express';
+import { Response } from 'express';
+import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import {
   checkIfSubtaskIsBlocked,
@@ -15,7 +16,7 @@ import {
 // ============================================
 // CREATE SUBTASK
 // ============================================
-export const createSubtask = async (req: Request, res: Response) => {
+export const createSubtask = async (req: AuthRequest, res: Response) => {
   try {
     const { parentTaskId } = req.params;
     const { title, description, assigneeId, startDate, dueDate, estimatedHours, priority } = req.body;
@@ -116,7 +117,7 @@ export const createSubtask = async (req: Request, res: Response) => {
 // ============================================
 // GET ALL SUBTASKS FOR A PARENT TASK
 // ============================================
-export const getSubtasks = async (req: Request, res: Response) => {
+export const getSubtasks = async (req: AuthRequest, res: Response) => {
   try {
     const { parentTaskId } = req.params;
     const userId = req.user!.userId;
@@ -185,7 +186,7 @@ export const getSubtasks = async (req: Request, res: Response) => {
 // ============================================
 // GET SINGLE SUBTASK DETAIL
 // ============================================
-export const getSubtask = async (req: Request, res: Response) => {
+export const getSubtask = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.user!.userId;
@@ -282,7 +283,7 @@ export const getSubtask = async (req: Request, res: Response) => {
 // ============================================
 // UPDATE SUBTASK
 // ============================================
-export const updateSubtask = async (req: Request, res: Response) => {
+export const updateSubtask = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const { title, description, assigneeId, dueDate, status, estimatedHours, priority, startDate } = req.body;
@@ -415,7 +416,7 @@ export const updateSubtask = async (req: Request, res: Response) => {
 // ============================================
 // DELETE SUBTASK
 // ============================================
-export const deleteSubtask = async (req: Request, res: Response) => {
+export const deleteSubtask = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.user!.userId;
@@ -465,7 +466,7 @@ export const deleteSubtask = async (req: Request, res: Response) => {
 // ============================================
 // ADD DEPENDENCY
 // ============================================
-export const addDependency = async (req: Request, res: Response) => {
+export const addDependency = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params; // subtask that will be blocked
     const { dependsOnId, type = 'finish_to_start' } = req.body;
@@ -578,7 +579,7 @@ export const addDependency = async (req: Request, res: Response) => {
 // ============================================
 // REMOVE DEPENDENCY
 // ============================================
-export const removeDependency = async (req: Request, res: Response) => {
+export const removeDependency = async (req: AuthRequest, res: Response) => {
   try {
     const { id, dependencyId } = req.params;
     const userId = req.user!.userId;
@@ -630,7 +631,7 @@ export const removeDependency = async (req: Request, res: Response) => {
 // ============================================
 // ADD COMMENT
 // ============================================
-export const addComment = async (req: Request, res: Response) => {
+export const addComment = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const { content } = req.body;
@@ -689,7 +690,7 @@ export const addComment = async (req: Request, res: Response) => {
 // ============================================
 // GET USER'S ASSIGNED SUBTASKS
 // ============================================
-export const getMySubtasks = async (req: Request, res: Response) => {
+export const getMySubtasks = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.user!.userId;
     const organizationId = req.user!.organizationId;
@@ -743,7 +744,7 @@ export const getMySubtasks = async (req: Request, res: Response) => {
 // ============================================
 // REORDER SUBTASKS
 // ============================================
-export const reorderSubtasks = async (req: Request, res: Response) => {
+export const reorderSubtasks = async (req: AuthRequest, res: Response) => {
   try {
     const { parentTaskId } = req.params;
     const { subtaskOrders } = req.body; // Array of { id, orderIndex }
