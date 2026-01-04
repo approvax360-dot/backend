@@ -95,6 +95,14 @@ model User {
   dueDateChangeRequestsRequested DueDateChangeRequest[] @relation("DueDateChangeRequestRequester")
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
+  // Subtask Relations
+  assignedSubtasks     Subtask[]                @relation("SubtaskAssignee")
+  createdSubtasks      Subtask[]                @relation("SubtaskCreator")
+  subtaskComments      SubtaskComment[]         @relation("SubtaskCommentAuthor")
+  subtaskActivities    SubtaskActivity[]        @relation("SubtaskActivityUser")
+  dependenciesCreated  SubtaskDependency[]      @relation("DependencyCreator")
+  subtaskAttachments   SubtaskAttachment[]      @relation("SubtaskAttachmentUploader")
+
   // InfoDesk Relations
   infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
   infoDeskItemsPublished    InfoDeskItem[]        @relation("InfoDeskPublisher")
@@ -240,11 +248,184 @@ model Task {
   activities              TaskActivity[]
   reminderAcknowledgments ReminderAcknowledgment[]
   dueDateChangeRequests   DueDateChangeRequest[]
+  subtasks                Subtask[]
 
   @@index([projectId])
   @@index([folderId])
   @@index([projectId, folderId])
   @@map("tasks")
+}
+
+// ============================================
+// SUBTASK SYSTEM
+// ============================================
+
+enum SubtaskStatus {
+  pending
+  in_progress
+  completed
+  blocked
+}
+
+enum DependencyType {
+  finish_to_start  // FS: Sequential work (blocking)
+  start_to_start   // SS: Parallel work
+}
+
+model Subtask {
+  id                String         @id @default(uuid()) @map("_id")
+  
+  // Parent relationship
+  parentTaskId      String
+  parentTask        Task           @relation(fields: [parentTaskId], references: [id], onDelete: Cascade)
+  
+  // Core fields
+  title             String
+  description       String?
+  status            SubtaskStatus  @default(pending)
+  priority          String?        // Optional: "low", "medium", "high"
+  
+  // Assignment & ownership
+  assigneeId        String?
+  assignee          User?          @relation("SubtaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  
+  createdById       String
+  createdBy         User           @relation("SubtaskCreator", fields: [createdById], references: [id])
+  
+  // Timing & scheduling
+  startDate         DateTime?      // User-defined start date
+  dueDate           DateTime?      // User-defined due date
+  completedAt       DateTime?      // Auto-set when status → completed
+  estimatedHours    Float?         // Estimated effort
+  actualHours       Float?         // Actual time spent (future: time tracking)
+  
+  // Ordering & display
+  orderIndex        Int            @default(0)  // For manual reordering
+  
+  // Dependencies
+  blockedBy         SubtaskDependency[] @relation("BlockedSubtask")
+  blocking          SubtaskDependency[] @relation("BlockingSubtask")
+  
+  // Comments & discussions
+  comments          SubtaskComment[]
+  
+  // Activity history
+  activities        SubtaskActivity[]
+  
+  // Attachments (future)
+  attachments       SubtaskAttachment[]
+  
+  // Metadata
+  organizationId    String?
+  organization      Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  
+  // Indexes for performance
+  @@index([parentTaskId])
+  @@index([assigneeId])
+  @@index([status])
+  @@index([dueDate])
+  @@index([organizationId])
+  @@index([createdById])
+  @@index([orderIndex])
+  @@map("subtasks")
+}
+
+model SubtaskDependency {
+  id                String         @id @default(uuid()) @map("_id")
+  
+  // The subtask that has the dependency (successor)
+  subtaskId         String
+  subtask           Subtask        @relation("BlockedSubtask", fields: [subtaskId], references: [id], onDelete: Cascade)
+  
+  // The subtask it depends on (predecessor)
+  dependsOnId       String
+  dependsOn         Subtask        @relation("BlockingSubtask", fields: [dependsOnId], references: [id], onDelete: Cascade)
+  
+  // Type of dependency
+  type              DependencyType @default(finish_to_start)
+  
+  // Metadata
+  createdById       String
+  createdBy         User           @relation("DependencyCreator", fields: [createdById], references: [id])
+  createdAt         DateTime       @default(now())
+  
+  @@unique([subtaskId, dependsOnId])  // Prevent duplicates
+  @@index([subtaskId])
+  @@index([dependsOnId])
+  @@map("subtask_dependencies")
+}
+
+model SubtaskComment {
+  id          String   @id @default(uuid()) @map("_id")
+  subtaskId   String
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  
+  userId      String
+  user        User     @relation("SubtaskCommentAuthor", fields: [userId], references: [id])
+  
+  content     String
+  
+  // Reply to another comment (threaded comments - future)
+  parentCommentId  String?
+  parentComment    SubtaskComment?  @relation("CommentReplies", fields: [parentCommentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replies          SubtaskComment[] @relation("CommentReplies")
+  
+  // Mentions (future: @username notifications)
+  mentions    String?  // JSON array of user IDs
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([subtaskId])
+  @@index([userId])
+  @@index([createdAt])
+  @@map("subtask_comments")
+}
+
+model SubtaskActivity {
+  id          String   @id @default(uuid()) @map("_id")
+  subtaskId   String
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  
+  userId      String
+  user        User     @relation("SubtaskActivityUser", fields: [userId], references: [id])
+  
+  // Action types:
+  // "created", "status_changed", "assigned", "completed",
+  // "dependency_added", "dependency_removed", "comment_added",
+  // "due_date_changed", "description_updated", etc.
+  action      String
+  
+  // JSON details specific to action type
+  details     String?  // JSON string
+  
+  createdAt   DateTime @default(now())
+  
+  @@index([subtaskId])
+  @@index([createdAt])
+  @@map("subtask_activities")
+}
+
+model SubtaskAttachment {
+  id          String   @id @default(uuid()) @map("_id")
+  subtaskId   String
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  
+  fileName    String
+  fileUrl     String
+  fileSize    Int      // bytes
+  mimeType    String
+  
+  uploadedById String
+  uploadedBy   User    @relation("SubtaskAttachmentUploader", fields: [uploadedById], references: [id])
+  
+  createdAt   DateTime @default(now())
+  
+  @@index([subtaskId])
+  @@map("subtask_attachments")
 }
 
 model Status {
@@ -1059,6 +1240,7 @@ model Organization {
   workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
   broadcastMessages    BroadcastMessage[]
   infoDeskItems        InfoDeskItem[]
+  subtasks             Subtask[]
   
   @@index([status])
   @@index([plan])

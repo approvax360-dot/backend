@@ -732,11 +732,54 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
             approver: { select: { id: true, name: true, email: true } },
           },
         },
+        subtasks: {
+          select: {
+            id: true,
+            title: true,
+            description: true,
+            status: true,
+            startDate: true,
+            dueDate: true,
+            completedAt: true,
+            priority: true,
+            estimatedHours: true,
+            orderIndex: true,
+            updatedAt: true,
+            createdAt: true,
+            assignee: {
+              select: { 
+                id: true, 
+                name: true, 
+                email: true,
+                departmentId: true,
+                department: { select: { id: true, name: true } }
+              }
+            },
+            createdBy: {
+              select: { id: true, name: true, email: true }
+            },
+            comments: {
+              select: {
+                id: true,
+                content: true,
+                createdAt: true,
+                user: { select: { id: true, name: true, email: true } }
+              },
+              orderBy: { createdAt: 'desc' },
+              take: 1
+            },
+            _count: {
+              select: { comments: true }
+            }
+          },
+          orderBy: { orderIndex: 'asc' }
+        },
         _count: {
           select: {
             approvers: true,
             comments: true,
             childTasks: true,
+            subtasks: true,
           },
         },
       },
@@ -4984,6 +5027,61 @@ export const requestDueDateChange = async (req: AuthRequest, res: Response): Pro
     // Check if user is creator - creators can change directly, no need to request
     if (task.creatorId === req.user!.userId) {
       res.status(400).json({ error: 'You are the task creator. You can change the due date directly.' });
+      return;
+    }
+
+    // Check if task is already overdue - prevent due date change requests
+    const now = new Date();
+    const todayUTC = new Date(Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+      0, 0, 0, 0
+    ));
+
+    // Check if task is overdue by status
+    if (task.status === 'overdue') {
+      res.status(400).json({ 
+        error: 'Cannot request due date change for tasks that are already overdue. Please contact the task creator or administrator.' 
+      });
+      return;
+    }
+
+    // Check if task is overdue by due date (even if status hasn't been updated yet)
+    if (task.dueDate) {
+      const dueDateUTC = new Date(Date.UTC(
+        task.dueDate.getUTCFullYear(),
+        task.dueDate.getUTCMonth(),
+        task.dueDate.getUTCDate(),
+        0, 0, 0, 0
+      ));
+      
+      // If due date is before today, task is overdue
+      if (dueDateUTC < todayUTC) {
+        res.status(400).json({ 
+          error: 'Cannot request due date change for tasks that are already overdue. Please contact the task creator or administrator.' 
+        });
+        return;
+      }
+    }
+
+    // Check permissions: Only assignee, admin, or approver can request due date change
+    const isAssignee = task.assigneeId === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    
+    // Check if user is a pending approver for this task
+    const isApprover = await prisma.taskApprover.findFirst({
+      where: {
+        taskId: id,
+        approverUserId: req.user!.userId,
+        status: 'pending',
+      },
+    });
+
+    if (!isAssignee && !isAdmin && !isApprover) {
+      res.status(403).json({ 
+        error: 'Only task assignee, admin, or pending approver can request due date changes.' 
+      });
       return;
     }
 
