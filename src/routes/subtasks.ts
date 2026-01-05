@@ -11,6 +11,13 @@ import {
   getMySubtasks,
   reorderSubtasks
 } from '../controllers/subtaskController';
+import {
+  createChecklistItem,
+  getChecklistItems,
+  updateChecklistItem,
+  deleteChecklistItem,
+  reorderChecklistItems
+} from '../controllers/subtaskChecklistController';
 import { authenticateToken } from '../middleware/auth';
 
 const router = express.Router();
@@ -37,6 +44,13 @@ router.delete('/:id/dependencies/:dependencyId', removeDependency);
 
 // Comments
 router.post('/:id/comments', addComment);
+
+// Checklist
+router.post('/:subtaskId/checklist', createChecklistItem);
+router.get('/:subtaskId/checklist', getChecklistItems);
+router.patch('/:subtaskId/checklist/:itemId', updateChecklistItem);
+router.delete('/:subtaskId/checklist/:itemId', deleteChecklistItem);
+router.put('/:subtaskId/checklist/reorder', reorderChecklistItems);
 
 export default router;
 

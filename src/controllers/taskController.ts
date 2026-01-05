@@ -1781,6 +1781,15 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
 
     const task = await prisma.task.findUnique({
       where: { id },
+      include: {
+        subtasks: {
+          select: { 
+            id: true, 
+            status: true, 
+            title: true 
+          }
+        }
+      }
     });
 
     if (!task) {
@@ -1792,6 +1801,25 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
     if (task.assigneeId !== req.user!.userId) {
       res.status(403).json({ error: 'Only assignee can complete task' });
       return;
+    }
+
+    // ✅ Validate all subtasks are completed before allowing task completion
+    if (task.subtasks && task.subtasks.length > 0) {
+      const incompleteSubtasks = task.subtasks.filter(
+        subtask => subtask.status !== 'completed'
+      );
+      
+      if (incompleteSubtasks.length > 0) {
+        res.status(400).json({ 
+          error: `Cannot complete task: ${incompleteSubtasks.length} subtask(s) must be completed first`,
+          incompleteSubtasks: incompleteSubtasks.map(s => ({ 
+            id: s.id, 
+            title: s.title,
+            status: s.status 
+          }))
+        });
+        return;
+      }
     }
 
     // Get old status before completion
