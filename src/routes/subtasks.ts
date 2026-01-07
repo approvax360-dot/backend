@@ -16,9 +16,16 @@ import {
   getChecklistItems,
   updateChecklistItem,
   deleteChecklistItem,
-  reorderChecklistItems
+  reorderChecklistItems,
+  bulkUpdateChecklistItems
 } from '../controllers/subtaskChecklistController';
+import {
+  getSubtaskAttachments,
+  uploadSubtaskAttachment,
+  deleteSubtaskAttachment
+} from '../controllers/subtaskAttachmentController';
 import { authenticateToken } from '../middleware/auth';
+import { upload } from '../controllers/uploadController';
 
 const router = express.Router();
 
@@ -48,10 +55,14 @@ router.post('/:id/comments', addComment);
 // Checklist
 router.post('/:subtaskId/checklist', createChecklistItem);
 router.get('/:subtaskId/checklist', getChecklistItems);
+router.patch('/:subtaskId/checklist/bulk', bulkUpdateChecklistItems);
 router.patch('/:subtaskId/checklist/:itemId', updateChecklistItem);
 router.delete('/:subtaskId/checklist/:itemId', deleteChecklistItem);
 router.put('/:subtaskId/checklist/reorder', reorderChecklistItems);
 
+// Attachments
+router.get('/:subtaskId/attachments', getSubtaskAttachments);
+router.post('/:subtaskId/attachments', upload.single('file'), uploadSubtaskAttachment);
+router.delete('/:subtaskId/attachments/:attachmentId', deleteSubtaskAttachment);
+
 export default router;
-
-

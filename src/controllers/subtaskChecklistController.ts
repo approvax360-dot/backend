@@ -1,151 +1,133 @@
-/**
- * Subtask Checklist Controller
- * 
- * Handles CRUD operations for subtask checklist items
- */
-
 import { Response } from 'express';
-import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { logSubtaskActivity, getTaskAccessLevel } from '../utils/subtaskHelpers';
+import { AuthRequest } from '../middleware/auth';
 
 // ============================================
-// CREATE CHECKLIST ITEM
+// ADD CHECKLIST ITEM TO SUBTASK
 // ============================================
-export const createChecklistItem = async (req: AuthRequest, res: Response): Promise<void> => {
+export const createChecklistItem = async (req: AuthRequest, res: Response) => {
   try {
     const { subtaskId } = req.params;
     const { title, description, assigneeId } = req.body;
     const userId = req.user!.userId;
-    
-    // Validation
+
     if (!title || title.trim() === '') {
-      res.status(400).json({ error: 'Title is required' });
+      res.status(400).json({ error: 'Checklist item title is required' });
       return;
     }
-    
-    // Check if subtask exists and user has access
-    const subtask = await prisma.subtask.findUnique({
+
+    const subtask = await prisma.subtask.findUnique({ 
       where: { id: subtaskId },
-      include: {
-        parentTask: {
-          select: { creatorId: true, assigneeId: true }
-        }
-      }
+      include: { parentTask: true }
     });
     
     if (!subtask) {
       res.status(404).json({ error: 'Subtask not found' });
       return;
     }
+
+    // Permission check: subtask creator, assignee, parent task creator, or admin
+    const canAdd = subtask.createdById === userId || 
+                   subtask.assigneeId === userId ||
+                   subtask.parentTask.creatorId === userId ||
+                   req.user!.role === 'admin';
     
-    // Check permissions
-    const accessLevel = await getTaskAccessLevel(userId, subtask.parentTaskId);
-    if (accessLevel === 'none') {
-      res.status(403).json({ error: 'Access denied' });
+    if (!canAdd) {
+      res.status(403).json({ error: 'You do not have permission to add checklist items to this subtask' });
       return;
     }
-    
-    // Get highest order index
-    const lastItem = await prisma.subtaskChecklistItem.findFirst({
+
+    // Get current max order index
+    const maxOrder = await prisma.subtaskChecklistItem.findFirst({
       where: { subtaskId },
-      orderBy: { orderIndex: 'desc' }
+      orderBy: { orderIndex: 'desc' },
+      select: { orderIndex: true }
     });
-    
-    const orderIndex = lastItem ? lastItem.orderIndex + 1 : 0;
-    
-    // Create checklist item
-    const checklistItem = await prisma.subtaskChecklistItem.create({
+
+    const newItem = await prisma.subtaskChecklistItem.create({
       data: {
         subtaskId,
         title: title.trim(),
         description: description?.trim() || null,
         assigneeId: assigneeId || null,
         createdById: userId,
-        orderIndex
+        orderIndex: (maxOrder?.orderIndex ?? -1) + 1
       },
       include: {
-        createdBy: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
-        completedByUser: { select: { id: true, name: true, email: true } }
-      }
+        createdBy: { select: { id: true, name: true, email: true } },
+      },
     });
-    
-    // Log activity
-    await logSubtaskActivity(
-      subtaskId,
-      userId,
-      'checklist_item_added',
-      { title: checklistItem.title }
-    );
-    
-    res.status(201).json(checklistItem);
+
+    res.status(201).json(newItem);
   } catch (error: any) {
-    console.error('Create checklist item error:', error);
-    res.status(500).json({ error: 'Failed to create checklist item' });
+    console.error('Error adding subtask checklist item:', error);
+    res.status(500).json({ error: 'Failed to add checklist item', details: error.message });
   }
 };
 
 // ============================================
-// GET CHECKLIST ITEMS
+// GET ALL CHECKLIST ITEMS FOR SUBTASK
 // ============================================
-export const getChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
+export const getChecklistItems = async (req: AuthRequest, res: Response) => {
   try {
     const { subtaskId } = req.params;
     const userId = req.user!.userId;
-    
-    // Check if subtask exists
-    const subtask = await prisma.subtask.findUnique({
+
+    const subtask = await prisma.subtask.findUnique({ 
       where: { id: subtaskId },
-      select: { parentTaskId: true }
+      include: { parentTask: true }
     });
     
     if (!subtask) {
       res.status(404).json({ error: 'Subtask not found' });
       return;
     }
+
+    // Permission check: subtask creator, assignee, parent task creator/assignee, or admin
+    const canView = subtask.createdById === userId || 
+                    subtask.assigneeId === userId ||
+                    subtask.parentTask.creatorId === userId ||
+                    subtask.parentTask.assigneeId === userId ||
+                    req.user!.role === 'admin';
     
-    // Check permissions
-    const accessLevel = await getTaskAccessLevel(userId, subtask.parentTaskId);
-    if (accessLevel === 'none') {
-      res.status(403).json({ error: 'Access denied' });
+    if (!canView) {
+      res.status(403).json({ error: 'You do not have permission to view checklist items for this subtask' });
       return;
     }
-    
-    // Get checklist items
+
     const items = await prisma.subtaskChecklistItem.findMany({
       where: { subtaskId },
       include: {
-        createdBy: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
-        completedByUser: { select: { id: true, name: true, email: true } }
+        createdBy: { select: { id: true, name: true, email: true } },
+        completedByUser: { select: { id: true, name: true, email: true } },
       },
-      orderBy: { orderIndex: 'asc' }
+      orderBy: { orderIndex: 'asc' },
     });
-    
+
     res.json(items);
   } catch (error: any) {
-    console.error('Get checklist items error:', error);
-    res.status(500).json({ error: 'Failed to get checklist items' });
+    console.error('Error fetching subtask checklist items:', error);
+    res.status(500).json({ error: 'Failed to fetch checklist items', details: error.message });
   }
 };
 
 // ============================================
 // UPDATE CHECKLIST ITEM
 // ============================================
-export const updateChecklistItem = async (req: AuthRequest, res: Response): Promise<void> => {
+export const updateChecklistItem = async (req: AuthRequest, res: Response) => {
   try {
     const { subtaskId, itemId } = req.params;
-    const { title, description, assigneeId, completed } = req.body;
+    const { title, description, completed, assigneeId } = req.body;
     const userId = req.user!.userId;
-    
-    // Check if item exists
-    const item = await prisma.subtaskChecklistItem.findUnique({
+
+    const item = await prisma.subtaskChecklistItem.findUnique({ 
       where: { id: itemId },
-      include: {
-        subtask: {
-          select: { parentTaskId: true }
-        }
+      include: { 
+        subtask: { 
+          include: { parentTask: true } 
+        } 
       }
     });
     
@@ -153,95 +135,67 @@ export const updateChecklistItem = async (req: AuthRequest, res: Response): Prom
       res.status(404).json({ error: 'Checklist item not found' });
       return;
     }
+
+    // Permission check
+    const canUpdate = item.createdById === userId || 
+                      item.assigneeId === userId || 
+                      item.subtask.createdById === userId || 
+                      item.subtask.assigneeId === userId ||
+                      item.subtask.parentTask.creatorId === userId ||
+                      req.user!.role === 'admin';
     
-    // Check permissions
-    const accessLevel = await getTaskAccessLevel(userId, item.subtask.parentTaskId);
-    if (accessLevel === 'none') {
-      res.status(403).json({ error: 'Access denied' });
+    if (!canUpdate) {
+      res.status(403).json({ error: 'You do not have permission to update this checklist item' });
       return;
     }
-    
-    // Build update data
+
     const updateData: any = {};
-    
-    if (title !== undefined) {
-      if (title.trim() === '') {
-        res.status(400).json({ error: 'Title cannot be empty' });
-        return;
-      }
-      updateData.title = title.trim();
-    }
-    
-    if (description !== undefined) {
-      updateData.description = description?.trim() || null;
-    }
-    
-    if (assigneeId !== undefined) {
-      updateData.assigneeId = assigneeId || null;
-    }
-    
-    // Handle completion
+    if (title !== undefined) updateData.title = title.trim();
+    if (description !== undefined) updateData.description = description?.trim() || null;
+    if (assigneeId !== undefined) updateData.assigneeId = assigneeId;
+
     if (completed !== undefined) {
       updateData.completed = completed;
       if (completed && !item.completed) {
-        // Marking as completed
         updateData.completedAt = new Date();
         updateData.completedBy = userId;
       } else if (!completed && item.completed) {
-        // Marking as incomplete
         updateData.completedAt = null;
         updateData.completedBy = null;
       }
     }
-    
-    // Update item
+
     const updatedItem = await prisma.subtaskChecklistItem.update({
       where: { id: itemId },
       data: updateData,
       include: {
-        createdBy: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
-        completedByUser: { select: { id: true, name: true, email: true } }
-      }
+        createdBy: { select: { id: true, name: true, email: true } },
+        completedByUser: { select: { id: true, name: true, email: true } },
+      },
     });
-    
-    // Log activity if completion status changed
-    if (completed !== undefined && completed !== item.completed) {
-      await logSubtaskActivity(
-        subtaskId,
-        userId,
-        completed ? 'checklist_item_completed' : 'checklist_item_reopened',
-        { title: updatedItem.title }
-      );
-    }
-    
+
     res.json(updatedItem);
   } catch (error: any) {
-    console.error('Update checklist item error:', error);
-    res.status(500).json({ error: 'Failed to update checklist item' });
+    console.error('Error updating subtask checklist item:', error);
+    res.status(500).json({ error: 'Failed to update checklist item', details: error.message });
   }
 };
 
 // ============================================
 // DELETE CHECKLIST ITEM
 // ============================================
-export const deleteChecklistItem = async (req: AuthRequest, res: Response): Promise<void> => {
+export const deleteChecklistItem = async (req: AuthRequest, res: Response) => {
   try {
     const { subtaskId, itemId } = req.params;
     const userId = req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    
-    // Check if item exists
-    const item = await prisma.subtaskChecklistItem.findUnique({
+
+    const item = await prisma.subtaskChecklistItem.findUnique({ 
       where: { id: itemId },
-      include: {
-        subtask: {
-          include: {
-            parentTask: {
-              select: { creatorId: true }
-            }
-          }
-        }
+      include: { 
+        subtask: { 
+          include: { parentTask: true } 
+        } 
       }
     });
     
@@ -249,99 +203,175 @@ export const deleteChecklistItem = async (req: AuthRequest, res: Response): Prom
       res.status(404).json({ error: 'Checklist item not found' });
       return;
     }
-    
-    // Only creator of checklist item, task creator, or admin can delete
-    const canDelete = 
-      item.createdById === userId ||
-      item.subtask.parentTask.creatorId === userId ||
-      item.subtask.createdById === userId ||
-      isAdmin;
+
+    // Permission check: only creator, subtask creator, or admin
+    const canDelete = item.createdById === userId || 
+                      item.subtask.createdById === userId || 
+                      item.subtask.parentTask.creatorId === userId ||
+                      req.user!.role === 'admin';
     
     if (!canDelete) {
-      res.status(403).json({ error: 'Only the creator or admin can delete this item' });
+      res.status(403).json({ error: 'You do not have permission to delete this checklist item' });
       return;
     }
-    
-    // Delete item
-    await prisma.subtaskChecklistItem.delete({
-      where: { id: itemId }
-    });
-    
-    // Log activity
-    await logSubtaskActivity(
-      subtaskId,
-      userId,
-      'checklist_item_deleted',
-      { title: item.title }
-    );
-    
-    res.json({ message: 'Checklist item deleted successfully' });
+
+    await prisma.subtaskChecklistItem.delete({ where: { id: itemId } });
+    res.status(204).send();
   } catch (error: any) {
-    console.error('Delete checklist item error:', error);
-    res.status(500).json({ error: 'Failed to delete checklist item' });
+    console.error('Error deleting subtask checklist item:', error);
+    res.status(500).json({ error: 'Failed to delete checklist item', details: error.message });
   }
 };
 
 // ============================================
 // REORDER CHECKLIST ITEMS
 // ============================================
-export const reorderChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
+export const reorderChecklistItems = async (req: AuthRequest, res: Response) => {
   try {
     const { subtaskId } = req.params;
     const { itemIds } = req.body; // Array of item IDs in new order
     const userId = req.user!.userId;
-    
+
     if (!Array.isArray(itemIds) || itemIds.length === 0) {
       res.status(400).json({ error: 'itemIds must be a non-empty array' });
       return;
     }
-    
-    // Check if subtask exists
-    const subtask = await prisma.subtask.findUnique({
+
+    const subtask = await prisma.subtask.findUnique({ 
       where: { id: subtaskId },
-      select: { parentTaskId: true }
+      include: { parentTask: true }
     });
     
     if (!subtask) {
       res.status(404).json({ error: 'Subtask not found' });
       return;
     }
+
+    // Permission check
+    const canReorder = subtask.createdById === userId || 
+                       subtask.assigneeId === userId ||
+                       subtask.parentTask.creatorId === userId ||
+                       req.user!.role === 'admin';
     
-    // Check permissions
-    const accessLevel = await getTaskAccessLevel(userId, subtask.parentTaskId);
-    if (accessLevel === 'none') {
-      res.status(403).json({ error: 'Access denied' });
+    if (!canReorder) {
+      res.status(403).json({ error: 'You do not have permission to reorder checklist items' });
       return;
     }
-    
-    // Update order indices
+
+    // Update order indexes
     await Promise.all(
       itemIds.map((itemId, index) =>
-        prisma.subtaskChecklistItem.updateMany({
-          where: { 
-            id: itemId,
-            subtaskId // Ensure item belongs to this subtask
-          },
+        prisma.subtaskChecklistItem.update({
+          where: { id: itemId, subtaskId },
           data: { orderIndex: index }
         })
       )
     );
-    
-    // Get updated items
+
+    // Return updated items
     const items = await prisma.subtaskChecklistItem.findMany({
       where: { subtaskId },
       include: {
-        createdBy: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
-        completedByUser: { select: { id: true, name: true, email: true } }
+        createdBy: { select: { id: true, name: true, email: true } },
+        completedByUser: { select: { id: true, name: true, email: true } },
       },
-      orderBy: { orderIndex: 'asc' }
+      orderBy: { orderIndex: 'asc' },
     });
-    
+
     res.json(items);
   } catch (error: any) {
-    console.error('Reorder checklist items error:', error);
-    res.status(500).json({ error: 'Failed to reorder checklist items' });
+    console.error('Error reordering subtask checklist items:', error);
+    res.status(500).json({ error: 'Failed to reorder checklist items', details: error.message });
   }
 };
 
+// ============================================
+// BULK UPDATE CHECKLIST ITEMS
+// ============================================
+export const bulkUpdateChecklistItems = async (req: AuthRequest, res: Response) => {
+  try {
+    const { subtaskId } = req.params;
+    const { itemIds, description, completed } = req.body;
+    const userId = req.user!.userId;
+
+    if (!itemIds || !Array.isArray(itemIds) || itemIds.length === 0) {
+      res.status(400).json({ error: 'itemIds array is required and must not be empty' });
+      return;
+    }
+
+    const subtask = await prisma.subtask.findUnique({ 
+      where: { id: subtaskId },
+      include: { parentTask: true }
+    });
+    
+    if (!subtask) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    // Fetch all items to verify they exist and user has permission
+    const items = await prisma.subtaskChecklistItem.findMany({
+      where: {
+        id: { in: itemIds },
+        subtaskId: subtaskId,
+      },
+    });
+
+    if (items.length !== itemIds.length) {
+      res.status(400).json({ error: 'Some checklist items not found' });
+      return;
+    }
+
+    // Check permissions for all items
+    const canUpdate = items.every(item => {
+      return item.createdById === userId || 
+             item.assigneeId === userId || 
+             subtask.createdById === userId || 
+             subtask.assigneeId === userId ||
+             subtask.parentTask.creatorId === userId ||
+             req.user!.role === 'admin';
+    });
+
+    if (!canUpdate) {
+      res.status(403).json({ error: 'You do not have permission to update some checklist items' });
+      return;
+    }
+
+    // Prepare update data
+    const updateData: any = {};
+    if (description !== undefined) {
+      updateData.description = description?.trim() || null;
+    }
+    if (completed !== undefined) {
+      updateData.completed = completed;
+      if (completed) {
+        updateData.completedAt = new Date();
+        updateData.completedBy = userId;
+      } else {
+        updateData.completedAt = null;
+        updateData.completedBy = null;
+      }
+    }
+
+    // Update all items in a transaction
+    const updatedItems = await prisma.$transaction(
+      itemIds.map(itemId =>
+        prisma.subtaskChecklistItem.update({
+          where: { id: itemId },
+          data: updateData,
+          include: {
+            assignee: { select: { id: true, name: true, email: true } },
+            createdBy: { select: { id: true, name: true, email: true } },
+            completedByUser: { select: { id: true, name: true, email: true } },
+          },
+        })
+      )
+    );
+
+    res.json(updatedItems);
+  } catch (error: any) {
+    console.error('Error bulk updating subtask checklist items:', error);
+    res.status(500).json({ error: 'Failed to bulk update checklist items', details: error.message });
+  }
+};

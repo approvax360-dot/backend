@@ -207,3 +207,7 @@ export const validateWorkingDaysConfig = (
   return settings.workingDays.length > 0;
 };
 
+
+
+
+

@@ -1,0 +1,203 @@
+import { Response } from 'express';
+import prisma from '../database';
+import { AuthRequest } from '../middleware/auth';
+import path from 'path';
+import fs from 'fs/promises';
+
+// ============================================
+// GET SUBTASK ATTACHMENTS
+// ============================================
+export const getSubtaskAttachments = async (req: AuthRequest, res: Response) => {
+  try {
+    const { subtaskId } = req.params;
+    const userId = req.user!.userId;
+
+    const subtask = await prisma.subtask.findUnique({
+      where: { id: subtaskId },
+      include: { parentTask: true }
+    });
+
+    if (!subtask) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    // Permission check: subtask creator, assignee, parent task creator/assignee, or admin
+    const canView = subtask.createdById === userId ||
+                    subtask.assigneeId === userId ||
+                    subtask.parentTask.creatorId === userId ||
+                    subtask.parentTask.assigneeId === userId ||
+                    req.user!.role === 'admin';
+
+    if (!canView) {
+      res.status(403).json({ error: 'You do not have permission to view attachments for this subtask' });
+      return;
+    }
+
+    const attachments = await prisma.subtaskAttachment.findMany({
+      where: { subtaskId },
+      include: {
+        uploadedBy: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.json(attachments);
+  } catch (error: any) {
+    console.error('Error fetching subtask attachments:', error);
+    res.status(500).json({ error: 'Failed to fetch attachments', details: error.message });
+  }
+};
+
+// ============================================
+// UPLOAD SUBTASK ATTACHMENT
+// ============================================
+export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) => {
+  try {
+    const { subtaskId } = req.params;
+    const userId = req.user!.userId;
+    const file = (req as any).file;
+
+    if (!file) {
+      res.status(400).json({ error: 'No file uploaded' });
+      return;
+    }
+
+    // Validate file size (2MB limit)
+    const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
+    if (file.size > MAX_FILE_SIZE) {
+      // Clean up uploaded file
+      await fs.unlink(file.path).catch(() => {});
+      res.status(400).json({ error: `File size exceeds 2MB limit. File size: ${(file.size / 1024 / 1024).toFixed(2)}MB` });
+      return;
+    }
+
+    const subtask = await prisma.subtask.findUnique({
+      where: { id: subtaskId },
+      include: { parentTask: true }
+    });
+
+    if (!subtask) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    // Permission check: subtask creator, assignee, parent task creator/assignee, or admin
+    const canUpload = subtask.createdById === userId ||
+                      subtask.assigneeId === userId ||
+                      subtask.parentTask.creatorId === userId ||
+                      subtask.parentTask.assigneeId === userId ||
+                      req.user!.role === 'admin';
+
+    if (!canUpload) {
+      res.status(403).json({ error: 'You do not have permission to upload attachments to this subtask' });
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, email: true },
+    });
+
+    const relativePath = path
+      .relative(path.join(__dirname, '../..'), file.path)
+      .replace(/\\/g, '/');
+
+    const attachment = await prisma.subtaskAttachment.create({
+      data: {
+        subtaskId,
+        uploadedById: userId,
+        fileName: file.originalname,
+        fileUrl: `/${relativePath}`,
+        fileSize: file.size,
+        mimeType: file.mimetype,
+      },
+      include: {
+        uploadedBy: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create activity log
+    await prisma.subtaskActivity.create({
+      data: {
+        subtaskId,
+        userId,
+        action: 'attachment_added',
+        details: {
+          fileName: file.originalname,
+          fileSize: file.size,
+        },
+      },
+    });
+
+    res.status(201).json(attachment);
+  } catch (error: any) {
+    console.error('Error uploading subtask attachment:', error);
+    res.status(500).json({ error: 'Failed to upload attachment', details: error.message });
+  }
+};
+
+// ============================================
+// DELETE SUBTASK ATTACHMENT
+// ============================================
+export const deleteSubtaskAttachment = async (req: AuthRequest, res: Response) => {
+  try {
+    const { subtaskId, attachmentId } = req.params;
+    const userId = req.user!.userId;
+
+    const attachment = await prisma.subtaskAttachment.findUnique({
+      where: { id: attachmentId },
+      include: {
+        subtask: {
+          include: { parentTask: true }
+        }
+      }
+    });
+
+    if (!attachment || attachment.subtaskId !== subtaskId) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    // Permission check: attachment uploader, subtask creator, parent task creator, or admin
+    const canDelete = attachment.uploadedById === userId ||
+                      attachment.subtask.createdById === userId ||
+                      attachment.subtask.parentTask.creatorId === userId ||
+                      req.user!.role === 'admin';
+
+    if (!canDelete) {
+      res.status(403).json({ error: 'You do not have permission to delete this attachment' });
+      return;
+    }
+
+    // Delete file from filesystem
+    if (attachment.fileUrl) {
+      const absolutePath = path.join(__dirname, '../..', attachment.fileUrl);
+      await fs.unlink(absolutePath).catch(() => {
+        console.warn(`Failed to delete file: ${absolutePath}`);
+      });
+    }
+
+    await prisma.subtaskAttachment.delete({
+      where: { id: attachmentId },
+    });
+
+    // Create activity log
+    await prisma.subtaskActivity.create({
+      data: {
+        subtaskId,
+        userId,
+        action: 'attachment_removed',
+        details: {
+          fileName: attachment.fileName,
+        },
+      },
+    });
+
+    res.json({ success: true, message: 'Attachment deleted successfully' });
+  } catch (error: any) {
+    console.error('Error deleting subtask attachment:', error);
+    res.status(500).json({ error: 'Failed to delete attachment', details: error.message });
+  }
+};
+
