@@ -123,10 +123,10 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
         subtaskId,
         userId,
         action: 'attachment_added',
-        details: {
+        details: JSON.stringify({
           fileName: file.originalname,
           fileSize: file.size,
-        },
+        }),
       },
     });
 
@@ -188,9 +188,9 @@ export const deleteSubtaskAttachment = async (req: AuthRequest, res: Response) =
         subtaskId,
         userId,
         action: 'attachment_removed',
-        details: {
+        details: JSON.stringify({
           fileName: attachment.fileName,
-        },
+        }),
       },
     });
 
