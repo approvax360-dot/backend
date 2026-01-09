@@ -204,9 +204,13 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
     const { name, email, role, departmentId, active, password } = req.body;
 
     // First, verify the user exists and belongs to the same organization
+    // Also get the old departmentId to update related tasks
     const existingUser = await prisma.user.findUnique({
       where: { id },
-      select: { organizationId: true },
+      select: { 
+        organizationId: true,
+        departmentId: true, // Get old departmentId
+      },
     });
 
     if (!existingUser) {
@@ -231,22 +235,47 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
       updateData.password = password; // Store as plaintext
     }
 
-    const user = await prisma.user.update({
-      where: { id },
-      data: updateData,
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        departmentId: true,
-        active: true,
-        createdAt: true,
-        updatedAt: true,
-      },
+    // Update user and related tasks in a transaction
+    const result = await prisma.$transaction(async (tx) => {
+      // Update the user
+      const user = await tx.user.update({
+        where: { id },
+        data: updateData,
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          departmentId: true,
+          active: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      });
+
+      // If department changed, update related tasks
+      if (departmentId !== undefined && 
+          departmentId !== existingUser.departmentId && 
+          existingUser.departmentId) {
+        // Update tasks assigned to this user where:
+        // - assigneeType is 'user' (not 'department')
+        // - task's departmentId matches the old department
+        await tx.task.updateMany({
+          where: {
+            assigneeId: id,
+            assigneeType: 'user',
+            departmentId: existingUser.departmentId, // Old department
+          },
+          data: {
+            departmentId: departmentId || null, // New department (or null if removed)
+          },
+        });
+      }
+
+      return user;
     });
 
-    res.json(user);
+    res.json(result);
   } catch (error: any) {
     console.error('Update user error:', error);
     res.status(500).json({ error: 'Failed to update user' });

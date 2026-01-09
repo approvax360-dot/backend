@@ -398,9 +398,9 @@ async function updateParentTaskStatusInTransaction(
   
   const now = new Date();
   const total = subtasks.length;
-  const completed = subtasks.filter(s => s.status === 'completed').length;
-  const inProgress = subtasks.filter(s => s.status === 'in_progress').length;
-  const overdue = subtasks.filter(s => 
+  const completed = subtasks.filter((s: { status: string; dueDate: Date | null }) => s.status === 'completed').length;
+  const inProgress = subtasks.filter((s: { status: string; dueDate: Date | null }) => s.status === 'in_progress').length;
+  const overdue = subtasks.filter((s: { status: string; dueDate: Date | null }) => 
     s.dueDate && s.dueDate < now && s.status !== 'completed'
   ).length;
   
@@ -541,8 +541,9 @@ export async function detectAllCycles(parentTaskId: string): Promise<{
   
   // Remove duplicate cycles (same cycle found from different starting points)
   const uniqueCycles = cycles.map(cycle => {
-    // Normalize cycle by starting from the smallest ID
-    const minIndex = cycle.indexOf(Math.min(...cycle.map(id => id)).toString());
+    // Normalize cycle by starting from the smallest ID (lexicographically)
+    const minId = cycle.reduce((min, id) => id < min ? id : min, cycle[0]);
+    const minIndex = cycle.indexOf(minId);
     return cycle.slice(minIndex).concat(cycle.slice(0, minIndex));
   });
   
