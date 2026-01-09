@@ -9,7 +9,9 @@ import {
   removeDependency,
   addComment,
   getMySubtasks,
-  reorderSubtasks
+  reorderSubtasks,
+  getCriticalPath,
+  checkDeadlocks
 } from '../controllers/subtaskController';
 import {
   createChecklistItem,
@@ -39,6 +41,8 @@ router.get('/my-subtasks', getMySubtasks);
 router.post('/tasks/:parentTaskId/subtasks', createSubtask);
 router.get('/tasks/:parentTaskId/subtasks', getSubtasks);
 router.put('/tasks/:parentTaskId/reorder', reorderSubtasks);
+router.get('/tasks/:parentTaskId/critical-path', getCriticalPath);
+router.get('/tasks/:parentTaskId/deadlocks', checkDeadlocks);
 
 // Individual subtask
 router.get('/:id', getSubtask);

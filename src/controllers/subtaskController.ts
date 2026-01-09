@@ -4,13 +4,16 @@ import prisma from '../database';
 import {
   checkIfSubtaskIsBlocked,
   hasCircularDependency,
+  detectAllCycles,
   updateParentTaskStatus,
   logSubtaskActivity,
   getTaskAccessLevel,
   canSubtaskStart,
   updateSubtaskBlockedStatus,
   onSubtaskStatusChange,
-  validateDependencyTypes
+  updateSubtaskStatusWithCascade,
+  validateDependencyTypes,
+  calculateCriticalPath
 } from '../utils/subtaskHelpers';
 
 // ============================================
@@ -383,32 +386,43 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       }
     });
     
-    // Log activity
+    // Use transaction-based status update for atomicity
     if (status && status !== existing.status) {
+      // Prepare update data
+      const cascadeUpdateData: any = {};
+      if (status === 'in_progress' && !existing.startDate) {
+        cascadeUpdateData.startDate = new Date();
+      }
+      if (status === 'completed') {
+        cascadeUpdateData.completedAt = new Date();
+      }
+      
+      // Use transaction-based cascade update
+      await updateSubtaskStatusWithCascade(id, status, userId, cascadeUpdateData);
+      
+      // Log activity
       await logSubtaskActivity(id, userId, 'status_changed', {
         from: existing.status,
         to: status
       });
+    } else {
+      // If status didn't change, still update other fields and parent status
+      if (assigneeId && assigneeId !== existing.assigneeId) {
+        await logSubtaskActivity(id, userId, 'assigned', {
+          assigneeId
+        });
+      }
       
-      // Trigger cascade update for dependent subtasks
-      await onSubtaskStatusChange(id, status);
+      if (title && title !== existing.title) {
+        await logSubtaskActivity(id, userId, 'title_changed', {
+          from: existing.title,
+          to: title
+        });
+      }
+      
+      // Update parent status
+      await updateParentTaskStatus(existing.parentTaskId);
     }
-    
-    if (assigneeId && assigneeId !== existing.assigneeId) {
-      await logSubtaskActivity(id, userId, 'assigned', {
-        assigneeId
-      });
-    }
-    
-    if (title && title !== existing.title) {
-      await logSubtaskActivity(id, userId, 'title_changed', {
-        from: existing.title,
-        to: title
-      });
-    }
-    
-    // Update parent status
-    await updateParentTaskStatus(existing.parentTaskId);
     
     res.json(updated);
   } catch (error) {
@@ -513,20 +527,29 @@ export const addDependency = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // Check for circular dependency
+    // Enhanced circular dependency check
+    // First check if adding this specific dependency creates a cycle
     const hasCircular = await hasCircularDependency(id, dependsOnId);
     if (hasCircular) {
       res.status(400).json({ 
-        error: 'Circular dependency detected. This would create an infinite loop.' 
+        error: 'Circular dependency detected. This would create an infinite loop.',
+        message: `Adding dependency from "${subtask.title}" to "${dependsOn.title}" would create a circular dependency.`
       });
       return;
     }
     
-    // Validate dependency type makes sense
+    // Also check for existing cycles in the entire graph (comprehensive check)
+    const { hasCycle, cycles } = await detectAllCycles(subtask.parentTaskId);
+    if (hasCycle) {
+      // Warn but don't block - the new dependency might not be part of the cycle
+      console.warn(`[Dependency Warning] Task ${subtask.parentTaskId} has existing cycles:`, cycles);
+    }
+    
+    // Validate dependency type makes sense (now supports all types: FS, SS, FF, SF)
     const validation = validateDependencyTypes(
       subtask.status,
       dependsOn.status,
-      type
+      type as 'finish_to_start' | 'start_to_start' | 'finish_to_finish' | 'start_to_finish'
     );
     
     if (!validation.valid) {
@@ -742,6 +765,95 @@ export const getMySubtasks = async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('Error fetching user subtasks:', error);
     res.status(500).json({ error: 'Failed to fetch subtasks' });
+  }
+};
+
+// ============================================
+// GET CRITICAL PATH
+// ============================================
+export const getCriticalPath = async (req: AuthRequest, res: Response) => {
+  try {
+    const { parentTaskId } = req.params;
+    const userId = req.user!.userId;
+    
+    // Verify parent task exists and user has access
+    const task = await prisma.task.findUnique({
+      where: { id: parentTaskId },
+      select: { creatorId: true, assigneeId: true }
+    });
+    
+    if (!task) {
+      res.status(404).json({ error: 'Parent task not found' });
+      return;
+    }
+    
+    const hasAccess = task.creatorId === userId || 
+                      task.assigneeId === userId || 
+                      req.user!.role === 'admin';
+    
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    
+    const criticalPath = await calculateCriticalPath(parentTaskId);
+    
+    res.json(criticalPath);
+  } catch (error) {
+    console.error('Error calculating critical path:', error);
+    res.status(500).json({ error: 'Failed to calculate critical path' });
+  }
+};
+
+// ============================================
+// CHECK FOR DEADLOCKS
+// ============================================
+export const checkDeadlocks = async (req: AuthRequest, res: Response) => {
+  try {
+    const { parentTaskId } = req.params;
+    const userId = req.user!.userId;
+    
+    // Verify parent task exists and user has access
+    const task = await prisma.task.findUnique({
+      where: { id: parentTaskId },
+      select: { id: true, title: true, creatorId: true, assigneeId: true }
+    });
+    
+    if (!task) {
+      res.status(404).json({ error: 'Parent task not found' });
+      return;
+    }
+    
+    const hasAccess = task.creatorId === userId || 
+                      task.assigneeId === userId || 
+                      req.user!.role === 'admin';
+    
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    
+    const { hasCycle, cycles, affectedSubtasks } = await detectAllCycles(parentTaskId);
+    
+    // Get subtask details for better reporting
+    const subtaskDetails = affectedSubtasks.length > 0
+      ? await prisma.subtask.findMany({
+          where: { id: { in: affectedSubtasks } },
+          select: { id: true, title: true, status: true }
+        })
+      : [];
+    
+    res.json({
+      hasDeadlock: hasCycle,
+      cycles: cycles.map(cycle => cycle.join(' → ')),
+      affectedSubtasks: subtaskDetails,
+      message: hasCycle
+        ? `Deadlock detected: ${cycles.length} circular dependency chain(s) found affecting ${affectedSubtasks.length} subtask(s)`
+        : 'No deadlocks detected'
+    });
+  } catch (error) {
+    console.error('Error checking for deadlocks:', error);
+    res.status(500).json({ error: 'Failed to check for deadlocks' });
   }
 };
 

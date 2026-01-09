@@ -271,8 +271,10 @@ enum SubtaskStatus {
 }
 
 enum DependencyType {
-  finish_to_start  // FS: Sequential work (blocking)
-  start_to_start   // SS: Parallel work
+  finish_to_start  // FS: Sequential work (blocking) - successor starts after predecessor completes
+  start_to_start   // SS: Parallel work - successor can start when predecessor starts
+  finish_to_finish // FF: Parallel work with finish sync - successor finishes after predecessor finishes
+  start_to_finish  // SF: Rare - successor finishes when predecessor starts
 }
 
 model Subtask {

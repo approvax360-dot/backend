@@ -1803,20 +1803,86 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
-    // ✅ Validate all subtasks are completed before allowing task completion
+    // ✅ Enhanced validation: Check for blocked and incomplete subtasks
     if (task.subtasks && task.subtasks.length > 0) {
-      const incompleteSubtasks = task.subtasks.filter(
-        subtask => subtask.status !== 'completed'
+      // Import helper functions
+      const { updateSubtaskBlockedStatus, canSubtaskStart, detectAllCycles } = await import('../utils/subtaskHelpers');
+      
+      // 1. Refresh all blocked statuses first to ensure they're current
+      await Promise.all(
+        task.subtasks.map(s => updateSubtaskBlockedStatus(s.id))
+      );
+      
+      // 2. Re-fetch subtasks with updated statuses
+      const updatedSubtasks = await prisma.subtask.findMany({
+        where: { parentTaskId: id },
+        select: { 
+          id: true, 
+          status: true, 
+          title: true 
+        }
+      });
+      
+      // 3. Check for circular dependencies (deadlocks)
+      const { hasCycle, cycles, affectedSubtasks } = await detectAllCycles(id);
+      if (hasCycle) {
+        res.status(400).json({
+          error: 'Cannot complete task: Circular dependencies detected (deadlock)',
+          deadlock: true,
+          cycles: cycles.map(cycle => cycle.join(' → ')),
+          affectedSubtasks: affectedSubtasks,
+          message: `The following subtasks are in a circular dependency:\n${cycles.map((cycle, i) => 
+            `Cycle ${i + 1}: ${cycle.join(' → ')}`
+          ).join('\n')}\n\nPlease remove dependencies to break the cycle.`
+        });
+        return;
+      }
+      
+      // 4. Check for blocked subtasks (most critical)
+      const blockedSubtasks = updatedSubtasks.filter(s => s.status === 'blocked');
+      if (blockedSubtasks.length > 0) {
+        // Get detailed blocking reasons
+        const blockedDetails = await Promise.all(
+          blockedSubtasks.map(async (s) => {
+            const { blockedBy, reason, blockingDetails } = await canSubtaskStart(s.id);
+            return {
+              id: s.id,
+              title: s.title,
+              status: s.status,
+              blockedBy,
+              reason,
+              blockingDetails
+            };
+          })
+        );
+        
+        res.status(400).json({
+          error: `Cannot complete task: ${blockedSubtasks.length} subtask(s) are blocked by dependencies`,
+          blocked: true,
+          blockedSubtasks: blockedDetails,
+          message: `The following subtasks are blocked:\n${blockedDetails.map(s => 
+            `• ${s.title}: ${s.reason}${s.blockedBy.length > 0 ? `\n  Blocked by: ${s.blockedBy.join(', ')}` : ''}`
+          ).join('\n')}\n\nPlease resolve dependencies before completing the task.`
+        });
+        return;
+      }
+      
+      // 5. Check for incomplete subtasks (not completed and not blocked)
+      const incompleteSubtasks = updatedSubtasks.filter(
+        s => s.status !== 'completed' && s.status !== 'blocked'
       );
       
       if (incompleteSubtasks.length > 0) {
-        res.status(400).json({ 
+        res.status(400).json({
           error: `Cannot complete task: ${incompleteSubtasks.length} subtask(s) must be completed first`,
-          incompleteSubtasks: incompleteSubtasks.map(s => ({ 
-            id: s.id, 
+          incompleteSubtasks: incompleteSubtasks.map(s => ({
+            id: s.id,
             title: s.title,
-            status: s.status 
-          }))
+            status: s.status
+          })),
+          message: `The following subtasks are not completed:\n${incompleteSubtasks.map(s => 
+            `• ${s.title} (${s.status})`
+          ).join('\n')}`
         });
         return;
       }
@@ -2702,6 +2768,65 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           newValue: newDateStr,
           description: `Due date changed from ${oldDateStr} to ${newDateStr}`,
         });
+        
+        // ✅ FIX: If task is overdue and new due date is in the future, reset status
+        if (oldTask.status === 'overdue' && newDueDate) {
+          const now = new Date();
+          const nowUTC = new Date(Date.UTC(
+            now.getUTCFullYear(),
+            now.getUTCMonth(),
+            now.getUTCDate(),
+            0, 0, 0, 0
+          ));
+          
+          // Normalize new due date to UTC midnight for comparison
+          const newDueDateUTC = new Date(Date.UTC(
+            newDueDate.getUTCFullYear(),
+            newDueDate.getUTCMonth(),
+            newDueDate.getUTCDate(),
+            0, 0, 0, 0
+          ));
+          
+          // If new due date is today or in the future, reset status
+          if (newDueDateUTC >= nowUTC) {
+            // Reset to 'open' if task was 'open' or 'in_progress' before becoming overdue
+            // Check activity logs to find previous status, or default to 'open'
+            const previousStatusActivity = await prisma.taskActivity.findFirst({
+              where: {
+                taskId: id,
+                fieldName: 'status',
+                action: 'status_changed',
+                NOT: {
+                  newValue: 'overdue'
+                }
+              },
+              orderBy: {
+                createdAt: 'desc'
+              }
+            });
+            
+            // Determine the appropriate status to restore
+            // If we found a previous status that's not overdue, use it
+            // Otherwise, default to 'open'
+            let restoredStatus = 'open';
+            if (previousStatusActivity && previousStatusActivity.newValue) {
+              const previousStatus = previousStatusActivity.newValue;
+              // Only restore to valid statuses
+              if (['open', 'in_progress'].includes(previousStatus)) {
+                restoredStatus = previousStatus;
+              }
+            }
+            
+            updateData.status = restoredStatus;
+            activities.push({
+              action: 'status_changed',
+              fieldName: 'status',
+              oldValue: 'overdue',
+              newValue: restoredStatus,
+              description: `Status reset from Overdue to ${restoredStatus === 'in_progress' ? 'In Progress' : 'Open'} because due date was extended`,
+            });
+          }
+        }
       }
     }
 
@@ -5295,11 +5420,62 @@ export const approveDueDateChangeRequest = async (req: AuthRequest, res: Respons
 
     // Update task due date
     const oldDueDate = task.dueDate;
+    
+    // ✅ FIX: If task is overdue and new due date is in the future, reset status
+    const updateData: any = {
+      dueDate: request.newDueDate,
+    };
+    
+    if (task.status === 'overdue' && request.newDueDate) {
+      const now = new Date();
+      const nowUTC = new Date(Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate(),
+        0, 0, 0, 0
+      ));
+      
+      // Normalize new due date to UTC midnight for comparison
+      const newDueDateUTC = new Date(Date.UTC(
+        request.newDueDate.getUTCFullYear(),
+        request.newDueDate.getUTCMonth(),
+        request.newDueDate.getUTCDate(),
+        0, 0, 0, 0
+      ));
+      
+      // If new due date is today or in the future, reset status
+      if (newDueDateUTC >= nowUTC) {
+        // Check activity logs to find previous status, or default to 'open'
+        const previousStatusActivity = await prisma.taskActivity.findFirst({
+          where: {
+            taskId: id,
+            fieldName: 'status',
+            action: 'status_changed',
+            NOT: {
+              newValue: 'overdue'
+            }
+          },
+          orderBy: {
+            createdAt: 'desc'
+          }
+        });
+        
+        // Determine the appropriate status to restore
+        let restoredStatus = 'open';
+        if (previousStatusActivity && previousStatusActivity.newValue) {
+          const previousStatus = previousStatusActivity.newValue;
+          if (['open', 'in_progress'].includes(previousStatus)) {
+            restoredStatus = previousStatus;
+          }
+        }
+        
+        updateData.status = restoredStatus;
+      }
+    }
+    
     await prisma.task.update({
       where: { id },
-      data: {
-        dueDate: request.newDueDate,
-      },
+      data: updateData,
     });
 
     // Create activity log
