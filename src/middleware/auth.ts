@@ -6,6 +6,7 @@ export interface AuthRequest extends Request {
   user?: {
     userId: string;
     id: string; // alias for userId
+    name: string;
     email: string;
     role: string;
     organizationId?: string;
@@ -39,6 +40,7 @@ export const authenticate = async (
       where: { id: userId },
       select: {
         id: true,
+        name: true,
         email: true,
         role: true,
         organizationId: true,
@@ -55,6 +57,7 @@ export const authenticate = async (
     req.user = {
       userId: user.id,
       id: user.id, // alias for userId
+      name: user.name,
       email: user.email,
       role: user.role,
       organizationId: user.organizationId || undefined,
