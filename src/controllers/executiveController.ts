@@ -1231,11 +1231,17 @@ export const getTasksNotTouched = async (req: AuthRequest, res: Response): Promi
     // Get all task IDs
     const taskIds = allTasks.map(t => t.id);
 
-    // Get most recent activity for all tasks using findMany with distinct
-    // We'll get the latest activity per task by ordering and grouping in memory
-    let lastActivities: Array<{ taskId: string; createdAt: Date }> = [];
+    // ✅ FIX: Get most recent activity from MULTIPLE sources
+    // 1. TaskActivity (field changes, status changes, etc.)
+    // 2. Comments (user comments)
+    // 3. Attachments (file uploads)
+    // 4. Subtask activity (subtask updates)
+    // 5. Reminder acknowledgments
+    const lastActivityMap = new Map<string, Date>();
+    
     if (taskIds.length > 0) {
-      const activities = await prisma.taskActivity.findMany({
+      // 1. Get TaskActivity
+      const taskActivities = await prisma.taskActivity.findMany({
         where: {
           taskId: { in: taskIds },
         },
@@ -1248,39 +1254,97 @@ export const getTasksNotTouched = async (req: AuthRequest, res: Response): Promi
         },
       });
 
-      // Group by taskId and keep only the most recent (first) activity per task
-      const activityMap = new Map<string, Date>();
-      for (const activity of activities) {
-        if (!activityMap.has(activity.taskId)) {
-          activityMap.set(activity.taskId, activity.createdAt);
+      // 2. Get Comments
+      const comments = await prisma.comment.findMany({
+        where: {
+          taskId: { in: taskIds },
+        },
+        select: {
+          taskId: true,
+          createdAt: true,
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+      });
+
+      // 3. Get Attachments
+      const attachments = await prisma.attachment.findMany({
+        where: {
+          taskId: { in: taskIds },
+        },
+        select: {
+          taskId: true,
+          createdAt: true,
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+      });
+
+      // 4. Get Subtask Activity (check if any subtask was updated recently)
+      const subtasks = await prisma.subtask.findMany({
+        where: {
+          parentTaskId: { in: taskIds },
+        },
+        select: {
+          parentTaskId: true,
+          updatedAt: true,
+        },
+        orderBy: {
+          updatedAt: 'desc',
+        },
+      });
+
+      // 5. Get Reminder Acknowledgments
+      const reminderAcks = await prisma.reminderAcknowledgment.findMany({
+        where: {
+          taskId: { in: taskIds },
+        },
+        select: {
+          taskId: true,
+          acknowledgedAt: true,
+        },
+        orderBy: {
+          acknowledgedAt: 'desc',
+        },
+      });
+
+      // Combine all activity sources and keep the most recent date per task
+      const allActivities = [
+        ...taskActivities.map(a => ({ taskId: a.taskId, date: a.createdAt })),
+        ...comments.map(c => ({ taskId: c.taskId, date: c.createdAt })),
+        ...attachments.map(a => ({ taskId: a.taskId, date: a.createdAt })),
+        ...subtasks.map(s => ({ taskId: s.parentTaskId!, date: s.updatedAt })),
+        ...reminderAcks.map(r => ({ taskId: r.taskId, date: r.acknowledgedAt })),
+      ];
+
+      // Group by taskId and keep only the most recent activity per task
+      for (const activity of allActivities) {
+        const existing = lastActivityMap.get(activity.taskId);
+        if (!existing || activity.date > existing) {
+          lastActivityMap.set(activity.taskId, activity.date);
         }
       }
-      
-      // Convert map to array format
-      lastActivities = Array.from(activityMap.entries()).map(([taskId, createdAt]) => ({
-        taskId,
-        createdAt,
-      }));
     }
-
-    // Create a map of taskId -> last activity date
-    const lastActivityMap = new Map<string, Date>();
-    lastActivities.forEach(activity => {
-      lastActivityMap.set(activity.taskId, activity.createdAt);
-    });
 
     // Filter tasks that haven't been touched in 7+ days
     const tasksNotTouched: any[] = [];
     const now = new Date();
     
     for (const task of allTasks) {
-      // Determine last touch date: use last user activity if exists, otherwise use updatedAt
+      // ✅ FIX: Only use user activity, don't fall back to updatedAt
+      // (updatedAt can be changed by system processes)
       const lastActivityDate = lastActivityMap.get(task.id);
-      const lastTouchDate = lastActivityDate || task.updatedAt;
+      
+      // ✅ FIX: If no user activity at all, use createdAt as baseline
+      // But only include if task was created more than 7 days ago
+      const lastTouchDate = lastActivityDate || task.createdAt;
       const daysSinceTouch = differenceInDays(now, lastTouchDate);
 
-      // If no user activity in last 7 days, include in results
-      if (daysSinceTouch >= 7) {
+      // ✅ FIX: Use strict comparison - must be >= 7 days (not just > 7)
+      // Also ensure the last touch date is actually before oneWeekAgo
+      if (daysSinceTouch >= 7 && lastTouchDate < oneWeekAgo) {
         tasksNotTouched.push({
           id: task.id,
           title: task.title,
