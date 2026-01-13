@@ -28,6 +28,7 @@ import {
 import path from 'path';
 import fs from 'fs/promises';
 import * as XLSX from 'xlsx';
+import { uploadBufferToCloudinary } from '../utils/cloudinary';
 
 // Helper function to safely convert query parameter to boolean
 const isQueryParamTrue = (value: any): boolean => {
@@ -1532,16 +1533,52 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
       select: { id: true, name: true, email: true },
     });
 
-    const relativePath = path
-      .relative(path.join(__dirname, '../..'), file.path)
-      .replace(/\\/g, '/');
+    // Check if Cloudinary is configured (support both CLOUDINARY_URL and separate variables)
+    const hasCloudinaryUrl = !!process.env.CLOUDINARY_URL;
+    const hasSeparateVars = !!(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
+    
+    if (!hasCloudinaryUrl && !hasSeparateVars) {
+      await fs.unlink(file.path).catch(() => {});
+      res.status(500).json({ error: 'Cloudinary is not configured. Please set either CLOUDINARY_URL or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in .env' });
+      return;
+    }
 
+    // Read file buffer
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await fs.readFile(file.path);
+    } catch (readError: any) {
+      await fs.unlink(file.path).catch(() => {});
+      console.error('Error reading file:', readError);
+      res.status(500).json({ error: 'Failed to read uploaded file', details: readError.message });
+      return;
+    }
+    
+    // Upload to Cloudinary
+    let cloudinaryResult;
+    try {
+      cloudinaryResult = await uploadBufferToCloudinary(
+        fileBuffer,
+        file.originalname,
+        file.mimetype
+      );
+    } catch (cloudinaryError: any) {
+      await fs.unlink(file.path).catch(() => {});
+      console.error('Cloudinary upload error:', cloudinaryError);
+      res.status(500).json({ error: 'Failed to upload to Cloudinary', details: cloudinaryError.message });
+      return;
+    }
+
+    // Delete local file after upload
+    await fs.unlink(file.path).catch(() => {});
+
+    // Store Cloudinary URL in database
     const attachment = await prisma.attachment.create({
       data: {
         taskId: actualTaskId,
         userId: req.user!.userId,
         filename: file.originalname,
-        filepath: `/${relativePath}`,
+        filepath: cloudinaryResult.secure_url, // Store Cloudinary URL
         fileSize: file.size,
         mimeType: file.mimetype,
       },
@@ -1566,6 +1603,10 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
     res.status(201).json(attachment);
   } catch (error: any) {
     console.error('Upload attachment error:', error);
+    // Clean up local file on error
+    if ((req as any).file?.path) {
+      await fs.unlink((req as any).file.path).catch(() => {});
+    }
     res.status(500).json({ error: 'Failed to upload attachment', details: error.message });
   }
 };

@@ -1,0 +1,212 @@
+import { v2 as cloudinary } from 'cloudinary';
+import { Readable } from 'stream';
+import fs from 'fs/promises';
+
+// Configure Cloudinary
+// Support both CLOUDINARY_URL and separate environment variables
+if (process.env.CLOUDINARY_URL) {
+  // Use CLOUDINARY_URL if provided (format: cloudinary://api_key:api_secret@cloud_name)
+  let url = process.env.CLOUDINARY_URL.trim();
+  // Remove angle brackets if present (sometimes added by editors for display)
+  url = url.replace(/^<|>$/g, '');
+  
+  const match = url.match(/cloudinary:\/\/([^:<>]+):([^@<>]+)@([^<>]+)/);
+  if (match) {
+    const [, apiKey, apiSecret, cloudName] = match;
+    cloudinary.config({
+      cloud_name: cloudName.trim(),
+      api_key: apiKey.trim(),
+      api_secret: apiSecret.trim(),
+    });
+    console.log('✅ Cloudinary configured from CLOUDINARY_URL');
+  } else {
+    console.warn('⚠️  Invalid CLOUDINARY_URL format. Expected: cloudinary://api_key:api_secret@cloud_name');
+    console.warn(`   Got: ${url.substring(0, 50)}...`);
+  }
+} else if (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET) {
+  // Use separate environment variables
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+  });
+  console.log('✅ Cloudinary configured from separate environment variables');
+} else {
+  console.warn('⚠️  Cloudinary credentials not found in environment variables. File uploads will fail.');
+  console.warn('   Please set either CLOUDINARY_URL or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET');
+}
+
+const FOLDER_NAME = 'Regular data'; // Cloudinary folder name
+
+/**
+ * Upload a file from local filesystem to Cloudinary
+ * Preserves original file format
+ */
+export async function uploadFileToCloudinary(
+  localFilePath: string,
+  publicId?: string
+): Promise<{ url: string; public_id: string; secure_url: string }> {
+  try {
+    // Ensure file exists
+    await fs.access(localFilePath);
+
+    // Extract file extension to determine resource type
+    const fileExtension = localFilePath.split('.').pop()?.toLowerCase() || '';
+    const imageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico'];
+    const isImage = imageExtensions.includes(fileExtension);
+    const resourceType = isImage ? 'image' : 'raw';
+
+    const uploadOptions: any = {
+      folder: FOLDER_NAME,
+      resource_type: resourceType,
+      overwrite: false,
+      use_filename: false,
+      unique_filename: true,
+    };
+
+    // Set public_id if provided
+    if (publicId) {
+      uploadOptions.public_id = publicId.replace(/\.[^/.]+$/, ''); // Remove extension
+    }
+
+    // For raw files, preserve the format
+    if (resourceType === 'raw' && fileExtension) {
+      uploadOptions.format = fileExtension;
+    }
+
+    const result = await cloudinary.uploader.upload(localFilePath, uploadOptions);
+
+    // For raw files, ensure the URL includes the file extension
+    let secureUrl = result.secure_url;
+    let regularUrl = result.url;
+    
+    if (resourceType === 'raw' && fileExtension && !secureUrl.endsWith(`.${fileExtension}`)) {
+      secureUrl = `${secureUrl}.${fileExtension}`;
+      regularUrl = `${regularUrl}.${fileExtension}`;
+    }
+
+    return {
+      url: regularUrl,
+      public_id: result.public_id,
+      secure_url: secureUrl,
+    };
+  } catch (error: any) {
+    console.error('Cloudinary upload error:', error);
+    throw new Error(`Failed to upload to Cloudinary: ${error.message}`);
+  }
+}
+
+/**
+ * Upload a file buffer to Cloudinary using stream method
+ * Preserves original file format
+ */
+export async function uploadBufferToCloudinary(
+  buffer: Buffer,
+  filename: string,
+  mimeType?: string
+): Promise<{ url: string; public_id: string; secure_url: string }> {
+  return new Promise((resolve, reject) => {
+    try {
+      // Determine resource type based on mime type
+      // Images: use 'image' to allow transformations if needed
+      // Everything else: use 'raw' to preserve original format
+      const isImage = mimeType?.startsWith('image/') || false;
+      const resourceType = isImage ? 'image' : 'raw';
+      
+      // Extract file extension for proper handling
+      const fileExtension = filename.split('.').pop()?.toLowerCase() || '';
+      
+      // Sanitize filename for Cloudinary (remove special characters)
+      const sanitizedFilename = filename
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/\s+/g, '_');
+      
+      // Remove extension from public_id (Cloudinary will add it back based on format)
+      const publicIdWithoutExt = sanitizedFilename.replace(/\.[^/.]+$/, '');
+      
+      // Create upload stream with proper configuration
+      const uploadStream = cloudinary.uploader.upload_stream(
+        {
+          folder: FOLDER_NAME,
+          resource_type: resourceType,
+          public_id: publicIdWithoutExt,
+          // For raw files, preserve the original format
+          ...(resourceType === 'raw' && fileExtension ? { format: fileExtension } : {}),
+          use_filename: false, // We're using our own public_id
+          unique_filename: true, // Add unique suffix to avoid conflicts
+          overwrite: false, // Don't overwrite existing files
+        },
+        (error: any, result: any) => {
+          if (error) {
+            console.error('Cloudinary upload error:', error);
+            reject(new Error(`Failed to upload to Cloudinary: ${error.message}`));
+          } else if (result) {
+            // For raw files, ensure the URL includes the file extension
+            let secureUrl = result.secure_url;
+            let regularUrl = result.url;
+            
+            if (resourceType === 'raw' && fileExtension) {
+              // Cloudinary should preserve the extension, but ensure it's there
+              if (!secureUrl.endsWith(`.${fileExtension}`)) {
+                secureUrl = `${secureUrl}.${fileExtension}`;
+              }
+              if (!regularUrl.endsWith(`.${fileExtension}`)) {
+                regularUrl = `${regularUrl}.${fileExtension}`;
+              }
+            }
+            
+            resolve({
+              url: regularUrl,
+              public_id: result.public_id,
+              secure_url: secureUrl,
+            });
+          } else {
+            reject(new Error('Upload failed: No result returned'));
+          }
+        }
+      );
+
+      // Create readable stream from buffer and pipe to upload stream
+      const readable = new Readable();
+      readable.push(buffer);
+      readable.push(null); // Signal end of stream
+      readable.pipe(uploadStream);
+      
+      // Handle stream errors
+      readable.on('error', (err) => {
+        reject(new Error(`Stream error: ${err.message}`));
+      });
+      
+      uploadStream.on('error', (err) => {
+        reject(new Error(`Upload stream error: ${err.message}`));
+      });
+    } catch (err: any) {
+      reject(new Error(`Failed to prepare upload: ${err.message}`));
+    }
+  });
+}
+
+/**
+ * Delete a file from Cloudinary
+ */
+export async function deleteFileFromCloudinary(publicId: string): Promise<void> {
+  try {
+    await cloudinary.uploader.destroy(publicId);
+  } catch (error: any) {
+    console.error('Cloudinary delete error:', error);
+    throw new Error(`Failed to delete from Cloudinary: ${error.message}`);
+  }
+}
+
+/**
+ * Extract public_id from Cloudinary URL
+ */
+export function extractPublicIdFromUrl(url: string): string | null {
+  try {
+    const match = url.match(/\/v\d+\/(.+)\.\w+$/);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+

@@ -3,6 +3,7 @@ import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import path from 'path';
 import fs from 'fs/promises';
+import { uploadBufferToCloudinary } from '../utils/cloudinary';
 
 // ============================================
 // GET SUBTASK ATTACHMENTS
@@ -90,6 +91,7 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
                       req.user!.role === 'admin';
 
     if (!canUpload) {
+      await fs.unlink(file.path).catch(() => {});
       res.status(403).json({ error: 'You do not have permission to upload attachments to this subtask' });
       return;
     }
@@ -99,16 +101,23 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
       select: { id: true, name: true, email: true },
     });
 
-    const relativePath = path
-      .relative(path.join(__dirname, '../..'), file.path)
-      .replace(/\\/g, '/');
+    // Read file buffer and upload to Cloudinary
+    const fileBuffer = await fs.readFile(file.path);
+    const cloudinaryResult = await uploadBufferToCloudinary(
+      fileBuffer,
+      file.originalname,
+      file.mimetype
+    );
+
+    // Delete local file
+    await fs.unlink(file.path).catch(() => {});
 
     const attachment = await prisma.subtaskAttachment.create({
       data: {
         subtaskId,
         uploadedById: userId,
         fileName: file.originalname,
-        fileUrl: `/${relativePath}`,
+        fileUrl: cloudinaryResult.secure_url, // Store Cloudinary URL
         fileSize: file.size,
         mimeType: file.mimetype,
       },
@@ -133,6 +142,9 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
     res.status(201).json(attachment);
   } catch (error: any) {
     console.error('Error uploading subtask attachment:', error);
+    if ((req as any).file?.path) {
+      await fs.unlink((req as any).file.path).catch(() => {});
+    }
     res.status(500).json({ error: 'Failed to upload attachment', details: error.message });
   }
 };

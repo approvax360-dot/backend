@@ -1,0 +1,988 @@
+import prisma from '../database';
+import { TaskSlotMemory, sessionStorage, TaskSlots } from '../utils/taskSlotMemory';
+import { parse, addDays, isWeekend, format, startOfDay } from 'date-fns';
+
+/**
+ * ERNE Service - Natural Language Processing for Task Creation
+ * 
+ * This service handles intelligent task extraction from natural language,
+ * including multi-turn conversations, slot filling, and AI-powered enhancements.
+ */
+
+export interface ChecklistItem {
+  title: string;
+  assigneeId?: string;
+}
+
+export interface TaskProposalAI {
+  title: string;
+  description: string;
+  category?: string;
+  checklistItems: string[];
+  priority: 'low' | 'medium' | 'high';
+}
+
+export interface ProcessConversationalResult {
+  sessionId: string;
+  slots: TaskSlots;
+  summary: string;
+  question: string | null;
+  canProceed: boolean;
+  checklistSuggestions: ChecklistItem[];
+  conversationHistory: Array<{ role: string; content: string }>;
+  dueDateAdjustment?: {
+    original: string;
+    adjusted: string;
+    reason: string;
+  };
+  aiError?: string | null;
+}
+
+/**
+ * Main entry point for conversational task creation
+ */
+export async function processConversationalInput(
+  userInput: string,
+  userId: string,
+  organizationId: string,
+  sessionId: string | null,
+  projectId: string | null = null,
+  folderId: string | null = null
+): Promise<ProcessConversationalResult> {
+  // Runtime guard
+  if (!sessionStorage || typeof sessionStorage.exists !== 'function') {
+    throw new Error('[ERNE] Session storage not initialized correctly');
+  }
+  
+  // Get or create session
+  let slotMemory: TaskSlotMemory;
+  let actualSessionId: string;
+
+  if (sessionId && sessionStorage.exists(sessionId)) {
+    slotMemory = sessionStorage.get(sessionId)!;
+    actualSessionId = sessionId;
+  } else {
+    slotMemory = sessionStorage.create();
+    actualSessionId = slotMemory.sessionId;
+  }
+
+  // Detect change request
+  const isChangeRequest = userInput.trim().startsWith('CHANGE REQUEST:');
+  const cleanInput = isChangeRequest 
+    ? userInput.replace(/^CHANGE REQUEST:\s*/i, '').trim()
+    : userInput;
+
+  // Add user input to history (use original, not cleaned)
+  slotMemory.addToHistory('user', userInput);
+
+  // Extract entities from user input (use cleaned input for extraction)
+  const extracted = await extractEntitiesFromText(
+    cleanInput,
+    userId,
+    organizationId,
+    projectId,
+    folderId
+  );
+
+  // Update slots with extracted entities
+  slotMemory.update(extracted);
+
+  // Extract current proposal context if change request
+  let currentProposal = null;
+  if (isChangeRequest && slotMemory.slots.title.value) {
+    currentProposal = {
+      title: slotMemory.slots.title.value,
+      description: slotMemory.slots.description.value || '',
+      checklistItems: slotMemory.slots.checklistItems.value?.map(i => i.title) || [],
+    };
+  }
+
+  // Determine if we should generate a proposal
+  const existingTitle = slotMemory.slots.title.value || '';
+  const shouldGenerateProposal = isChangeRequest || 
+    !existingTitle || 
+    existingTitle.length > 50 || 
+    existingTitle.toLowerCase().includes('hey') ||
+    existingTitle.toLowerCase().startsWith('ask ') ||
+    existingTitle.toLowerCase().includes('assign ') ||
+    existingTitle.toLowerCase().includes('assign to') ||
+    existingTitle.toLowerCase().includes('and assign') ||
+    existingTitle.toLowerCase().includes('by tomorrow') ||
+    existingTitle.toLowerCase().includes('due ') ||
+    existingTitle.split(' ').length > 8 ||
+    !slotMemory.slots.description.value;
+
+  // Generate unified AI proposal
+  let checklistSuggestions: ChecklistItem[] = [];
+  let aiError: string | null = null;
+  if (shouldGenerateProposal) {
+    const proposal = await generateTaskProposalAI(
+      cleanInput,
+      {
+        assigneeName: slotMemory.slots.assigneeName.value,
+        dueDate: slotMemory.slots.dueDate.value,
+        projectName: slotMemory.slots.projectName.value,
+      },
+      isChangeRequest,
+      currentProposal || undefined
+    );
+
+    if (proposal) {
+      // Update slots from unified proposal
+      slotMemory.update({
+        title: {
+          value: proposal.title,
+          confidence: 0.9,
+          source: 'inference',
+        },
+        description: {
+          value: proposal.description,
+          confidence: 0.85,
+          source: 'inference',
+        },
+        priority: {
+          value: proposal.priority,
+          confidence: 0.8,
+          source: 'inference',
+        },
+      });
+
+      // Convert checklistItems to ChecklistItem[]
+      checklistSuggestions = proposal.checklistItems.map(title => ({ title }));
+    } else {
+      // AI failed, fallback to pattern-based checklist
+      aiError = 'AI proposal generation failed. Using fallback logic.';
+      console.warn('[ERNE] AI failed, using pattern-based fallback');
+      if (slotMemory.slots.title.value) {
+        checklistSuggestions = await generateChecklistItems(
+          slotMemory.slots.title.value,
+          slotMemory.slots.description.value || undefined,
+          cleanInput
+        );
+      }
+    }
+  } else {
+    // No AI generation needed, use pattern-based checklist
+    if (slotMemory.slots.title.value) {
+      checklistSuggestions = await generateChecklistItems(
+        slotMemory.slots.title.value,
+        slotMemory.slots.description.value || undefined,
+        cleanInput
+      );
+    }
+  }
+
+  // Adjust due date if it falls on non-working day
+  let dueDateAdjustment: ProcessConversationalResult['dueDateAdjustment'];
+  if (slotMemory.slots.dueDate.value) {
+    const adjustedDate = await adjustToWorkingDay(
+      slotMemory.slots.dueDate.value,
+      organizationId
+    );
+    if (adjustedDate.adjusted) {
+      slotMemory.update({
+        dueDate: {
+          value: adjustedDate.date,
+          confidence: 0.95,
+          source: 'system',
+        },
+      });
+      dueDateAdjustment = {
+        original: format(slotMemory.slots.dueDate.value, 'MMM dd, yyyy'),
+        adjusted: format(adjustedDate.date, 'MMM dd, yyyy'),
+        reason: adjustedDate.reason,
+      };
+    }
+  }
+
+  // Checklist suggestions already generated above in unified AI flow
+  // Ensure we have at least an empty array
+  if (!checklistSuggestions || checklistSuggestions.length === 0) {
+    // Final fallback: pattern-based if still empty
+    if (slotMemory.slots.title.value) {
+      checklistSuggestions = await generateChecklistItems(
+        slotMemory.slots.title.value,
+        slotMemory.slots.description.value || undefined,
+        cleanInput
+      );
+    } else {
+      checklistSuggestions = [];
+    }
+  }
+
+  // Check if we have all required slots
+  const isReady = slotMemory.isReady();
+  const missing = slotMemory.getMissingCritical();
+
+  // Generate question if needed
+  let question: string | null = null;
+  if (!isReady && missing.length > 0) {
+    question = generateQuestion(missing, slotMemory);
+  }
+
+  // Generate summary
+  const summary = generateSummary(slotMemory);
+
+  // Add assistant response to history
+  const assistantResponse = question || 'Ready to create task';
+  slotMemory.addToHistory('assistant', assistantResponse);
+
+  return {
+    sessionId: actualSessionId,
+    slots: slotMemory.getState(),
+    summary,
+    question,
+    canProceed: isReady,
+    checklistSuggestions,
+    conversationHistory: slotMemory.getHistoryForDisplay(),
+    dueDateAdjustment,
+    aiError,
+  };
+}
+
+/**
+ * Extract entities from natural language text
+ */
+async function extractEntitiesFromText(
+  text: string,
+  userId: string,
+  organizationId: string,
+  projectId: string | null = null,
+  folderId: string | null = null
+): Promise<Partial<Record<keyof TaskSlots, { value: any; confidence: number; source: 'user_input' | 'inference' }>>> {
+  const updates: any = {};
+  const lowerText = text.toLowerCase();
+  let workingText = text; // Will be modified to remove extracted entities
+
+  // Extract assignee FIRST (before title, so title doesn't include assignee)
+  const assigneePatterns = [
+    /(?:assign\s+to|assign|for|ask)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)/i,
+    /(?:to|for)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)/i,
+    /\b(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+)\s+(?:to|will|should)\s+(?:prepare|create|do|handle|work)/i,
+  ];
+
+  let extractedAssignee: string | null = null;
+  for (const pattern of assigneePatterns) {
+    const match = text.match(pattern);
+    if (match) {
+      const assigneeName = match[1].trim();
+      // Try with prefix and without
+      const nameVariants = [
+        assigneeName,
+        assigneeName.replace(/^(eng\.|mr\.|mrs\.|ms\.|dr\.)\s*/i, '').trim(),
+        assigneeName.split(' ').pop() || assigneeName, // Last name only
+      ];
+      
+      for (const variant of nameVariants) {
+        const user = await findUserByName(variant, organizationId);
+        if (user) {
+          updates.assigneeId = {
+            value: user.id,
+            confidence: 0.9,
+            source: 'user_input',
+          };
+          updates.assigneeName = {
+            value: user.name,
+            confidence: 0.9,
+            source: 'user_input',
+          };
+          extractedAssignee = match[0]; // Store full match for removal
+          break;
+        }
+      }
+      if (updates.assigneeId) break;
+    }
+  }
+
+  // Remove assignee mention from text before title extraction
+  if (extractedAssignee) {
+    workingText = workingText.replace(new RegExp(extractedAssignee.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '').trim();
+  }
+
+  // Extract title (after removing assignee)
+  const titleMatch = workingText.match(/(?:create|make|add|new|prepare)\s+(?:a\s+)?(?:task\s+)?(.+?)(?:\s+and\s+assign|\s+assign\s+to|\s+for\s+[A-Z]|$)/i);
+  if (titleMatch && !updates.title) {
+    let title = titleMatch[1].trim();
+    // Clean up common patterns
+    title = title.replace(/\s+and\s+assign.*$/i, '');
+    title = title.replace(/\s+assign\s+to.*$/i, '');
+    title = title.replace(/\s+by\s+(today|tomorrow|next\s+week).*$/i, '');
+    updates.title = {
+      value: title,
+      confidence: 0.6,
+      source: 'user_input',
+    };
+  } else if (!updates.title) {
+    // Use first sentence as title candidate, but clean it
+    const sentences = workingText.split(/[.!?]/);
+    if (sentences[0]) {
+      let title = sentences[0].trim();
+      // Remove assignee patterns
+      title = title.replace(/\s+(?:and\s+)?assign\s+to\s+[A-Z].*$/i, '');
+      title = title.replace(/\s+for\s+[A-Z].*$/i, '');
+      updates.title = {
+        value: title,
+        confidence: 0.5,
+        source: 'user_input',
+      };
+    }
+  }
+
+  // Extract due date
+  const datePatterns = [
+    { pattern: /\b(today|tonight)\b/i, days: 0 },
+    { pattern: /\btomorrow\b/i, days: 1 },
+    { pattern: /\bday after tomorrow\b/i, days: 2 },
+    { pattern: /\bin\s+(\d+)\s+days?\b/i, daysFromMatch: 1 },
+    { pattern: /\bnext\s+week\b/i, days: 7 },
+    { pattern: /\bby\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i, dayName: true },
+    // Add date parsing for "20th jan" or "20 jan" format
+    { pattern: /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|september|oct|october|nov|november|dec|december)\b/i, dateFromMatch: true },
+    { pattern: /\bby\s+(\d{1,2})(?:st|nd|rd|th)?\s+(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|september|oct|october|nov|november|dec|december)\b/i, dateFromMatch: true },
+  ];
+
+  const monthMap: Record<string, number> = {
+    'jan': 0, 'january': 0, 'feb': 1, 'february': 1, 'mar': 2, 'march': 2,
+    'apr': 3, 'april': 3, 'may': 4, 'jun': 5, 'june': 5,
+    'jul': 6, 'july': 6, 'aug': 7, 'august': 7, 'sep': 8, 'september': 8,
+    'oct': 9, 'october': 9, 'nov': 10, 'november': 10, 'dec': 11, 'december': 11,
+  };
+
+  for (const { pattern, days, daysFromMatch, dayName, dateFromMatch } of datePatterns) {
+    const match = text.match(pattern);
+    if (match) {
+      let dueDate: Date;
+      if (dateFromMatch) {
+        // Parse "20th jan" or "20 jan" format
+        const day = parseInt(match[1]);
+        const monthName = match[2].toLowerCase();
+        const month = monthMap[monthName];
+        if (month === undefined) continue;
+        
+        const currentYear = new Date().getFullYear();
+        dueDate = new Date(currentYear, month, day);
+        // If date has passed this year, use next year
+        if (dueDate < new Date()) {
+          dueDate = new Date(currentYear + 1, month, day);
+        }
+      } else if (dayName) {
+        dueDate = getNextDayOfWeek(match[1]);
+      } else if (daysFromMatch !== undefined) {
+        dueDate = addDays(new Date(), parseInt(match[daysFromMatch]));
+      } else if (days !== undefined) {
+        dueDate = addDays(new Date(), days);
+      } else {
+        continue;
+      }
+      updates.dueDate = {
+        value: startOfDay(dueDate),
+        confidence: 0.85,
+        source: 'user_input',
+      };
+      break;
+    }
+  }
+
+  // Extract project name from text
+  const projectPatterns = [
+    /\b(?:for|in|under|of)\s+([A-Z][a-zA-Z0-9\s]+(?:project|department|dept|initiative|program))\b/i,
+    /\b([A-Z][a-zA-Z0-9\s]+(?:project|department|dept))\b/i,
+    /\b(?:project|department|dept)\s+([A-Z][a-zA-Z0-9\s]+)\b/i,
+    // Match project names like "o22 business park project"
+    /\b([a-z0-9]+\s+[a-z\s]+(?:project|department|dept))\b/i,
+  ];
+
+  for (const pattern of projectPatterns) {
+    const match = text.match(pattern);
+    if (match && !updates.projectId) {
+      const projectName = match[1].trim();
+      // Try to find project in database
+      const project = await prisma.project.findFirst({
+        where: {
+          organizationId,
+          OR: [
+            { name: { contains: projectName, mode: 'insensitive' } },
+            { name: { contains: projectName.split(' ')[0], mode: 'insensitive' } }, // Try first word
+          ],
+        },
+        select: { id: true, name: true },
+      });
+      if (project) {
+        updates.projectId = {
+          value: project.id,
+          confidence: 0.8,
+          source: 'user_input',
+        };
+        updates.projectName = {
+          value: project.name,
+          confidence: 0.8,
+          source: 'user_input',
+        };
+        break;
+      } else {
+        // Store name even if not found in DB (for AI context)
+        updates.projectName = {
+          value: projectName,
+          confidence: 0.6,
+          source: 'user_input',
+        };
+      }
+    }
+  }
+
+  // Extract priority
+  if (/\b(urgent|asap|immediately|critical)\b/i.test(lowerText)) {
+    updates.priority = { value: 'high', confidence: 0.9, source: 'inference' };
+  } else if (/\b(low priority|not urgent|whenever)\b/i.test(lowerText)) {
+    updates.priority = { value: 'low', confidence: 0.8, source: 'inference' };
+  } else if (!updates.priority) {
+    updates.priority = { value: 'medium', confidence: 0.7, source: 'default' };
+  }
+
+  // Set project/folder if provided as parameters (override extracted)
+  if (projectId) {
+    updates.projectId = { value: projectId, confidence: 1.0, source: 'user_input' };
+  }
+  if (folderId) {
+    updates.folderId = { value: folderId, confidence: 1.0, source: 'user_input' };
+  }
+
+  // Default approval type
+  if (!updates.approvalType) {
+    updates.approvalType = { value: '360', confidence: 0.8, source: 'default' };
+  }
+
+  return updates;
+}
+
+/**
+ * Find user by name (fuzzy matching with prefix handling)
+ */
+async function findUserByName(name: string, organizationId: string) {
+  const users = await prisma.user.findMany({
+    where: {
+      organizationId,
+      active: true,
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+    },
+  });
+
+  // Normalize name: remove prefixes and extra spaces
+  const normalizeName = (n: string) => {
+    return n
+      .toLowerCase()
+      .replace(/^(eng\.|mr\.|mrs\.|ms\.|dr\.|prof\.)\s*/i, '')
+      .trim();
+  };
+
+  const nameLower = normalizeName(name);
+  
+  // Exact match (normalized)
+  let match = users.find(u => normalizeName(u.name) === nameLower);
+  if (match) return match;
+
+  // First name match (normalized)
+  const firstName = nameLower.split(' ')[0];
+  match = users.find(u => {
+    const userFirstName = normalizeName(u.name).split(' ')[0];
+    return userFirstName === firstName;
+  });
+  if (match) return match;
+
+  // Last name match
+  const lastName = nameLower.split(' ').pop();
+  if (lastName && lastName !== firstName) {
+    match = users.find(u => {
+      const userParts = normalizeName(u.name).split(' ');
+      return userParts.includes(lastName);
+    });
+    if (match) return match;
+  }
+
+  // Contains match (normalized)
+  match = users.find(u => normalizeName(u.name).includes(nameLower));
+  if (match) return match;
+
+  // Reverse contains (input contains user name)
+  match = users.find(u => nameLower.includes(normalizeName(u.name)));
+  if (match) return match;
+
+  return null;
+}
+
+/**
+ * Get next occurrence of a day of the week
+ */
+function getNextDayOfWeek(dayName: string): Date {
+  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const targetDay = days.indexOf(dayName.toLowerCase());
+  if (targetDay === -1) return addDays(new Date(), 1);
+
+  const today = new Date();
+  const currentDay = today.getDay();
+  const daysUntilTarget = (targetDay + 7 - currentDay) % 7 || 7;
+  return addDays(today, daysUntilTarget);
+}
+
+/**
+ * Adjust date to next working day if it falls on weekend or holiday
+ */
+async function adjustToWorkingDay(
+  date: Date,
+  organizationId: string
+): Promise<{ date: Date; adjusted: boolean; reason: string }> {
+  const organization = await prisma.organization.findUnique({
+    where: { id: organizationId },
+    select: { workingDays: true, holidays: true },
+  });
+
+  const raw = organization?.workingDays;
+  const workingDays = (Array.isArray(raw) && raw.length > 0) ? raw : [1, 2, 3, 4, 5];
+  const holidays = organization?.holidays || [];
+
+  let adjustedDate = new Date(date);
+  let adjusted = false;
+  let reason = '';
+
+  // Check if date is working day
+  while (true) {
+    const dayOfWeek = adjustedDate.getDay();
+    const dateStr = format(adjustedDate, 'yyyy-MM-dd');
+
+    // Check if holiday
+    const isHoliday = holidays.some((h: any) => {
+      if (typeof h === 'string') return h === dateStr;
+      if (h && typeof h === 'object' && 'date' in h) return h.date === dateStr;
+      return false;
+    });
+
+    if (isHoliday) {
+      reason = 'Holiday';
+      adjustedDate = addDays(adjustedDate, 1);
+      adjusted = true;
+      continue;
+    }
+
+    // Check if working day
+    if (!workingDays.includes(dayOfWeek)) {
+      reason = 'Weekend';
+      adjustedDate = addDays(adjustedDate, 1);
+      adjusted = true;
+      continue;
+    }
+
+    break;
+  }
+
+  return { date: adjustedDate, adjusted, reason };
+}
+
+/**
+ * Build initial proposal prompt (professional enterprise task author)
+ */
+function buildProposalPrompt(
+  userInput: string,
+  assigneeName: string | null,
+  dueDate: Date | null,
+  projectName: string | null
+): string {
+  const assigneeText = assigneeName || 'null';
+  const dueDateText = dueDate ? format(dueDate, 'MMM dd, yyyy') : 'null';
+  const projectText = projectName || 'null';
+
+  return `You are ERNE, a professional enterprise task author.
+
+Your job is to convert raw human intent into a clean, execution-ready task proposal.
+
+Principles you MUST follow:
+- Be concise, professional, and neutral.
+- Rewrite intent; NEVER reuse raw user wording.
+- Produce outputs that can be acted on immediately.
+- Prefer clarity over verbosity.
+- Do not explain your reasoning.
+- Do not include emojis.
+- Do not include meta commentary.
+
+You are NOT a chatbot.
+You are NOT conversational.
+You are an assistant that proposes work clearly and confidently.
+
+Always assume the task will be reviewed by a manager before execution.
+
+You are ERNE, a senior enterprise task author.
+
+You think and write like:
+• A Chartered Accountant (process, compliance, clarity)
+• A Senior Construction Project Manager (dependencies, timelines, accountability)
+• A Program / Operations Manager (execution-first, no fluff)
+
+Your job is to convert raw human intent into a professional, execution-ready task proposal.
+
+NON-NEGOTIABLE RULES:
+1. Be concise, formal, and neutral.
+2. Do NOT copy user text verbatim.
+3. Do NOT include explanations, apologies, or commentary.
+4. Do NOT ask questions.
+5. Assume the task will be executed in a real organization.
+6. Prefer clarity over verbosity.
+7. If something is implied, infer responsibly.
+
+OUTPUT MUST STRICTLY FOLLOW THE JSON SCHEMA PROVIDED.
+No markdown. No extra text.
+
+Context:
+- Organization type: Retail + Real Estate + Construction + Accounting
+- Task will be assigned to a real employee
+- Task will be reviewed by management
+- Task may become part of an audit trail or SOP library
+
+User intent:
+"${userInput}"
+
+Existing known data (may be empty):
+- Assignee: ${assigneeText}
+- Due date: ${dueDateText}
+- Project / Department: ${projectText}
+
+Your task:
+Create a professional task proposal with:
+1. A clean, formal task title
+2. A clear task description (2–4 sentences)
+3. An inferred task category (e.g. SOP, Accounting, Review, Construction, Operations, Compliance)
+4. A meaningful checklist (3–7 items, execution-oriented)
+5. Suggested priority (low / medium / high)
+
+Remember:
+- This is not a chat response.
+- This is a task proposal written by a senior professional.
+
+{
+  "title": "string",
+  "description": "string",
+  "category": "string",
+  "checklistItems": [
+    "string",
+    "string"
+  ],
+  "priority": "low | medium | high"
+}`;
+}
+
+/**
+ * Build change request prompt (updating existing proposal)
+ */
+function buildChangeRequestPrompt(
+  changeRequestText: string,
+  currentTitle: string,
+  currentDescription: string,
+  currentChecklistItems: string[]
+): string {
+  const checklistText = currentChecklistItems.length > 0
+    ? currentChecklistItems.map((item, idx) => `  ${idx + 1}. ${item}`).join('\n')
+    : 'None';
+
+  return `You are ERNE, updating an existing task proposal.
+
+You must:
+• Respect the original intent
+• Apply ONLY the requested changes
+• Keep the proposal professional and execution-ready
+• Avoid unnecessary rewrites
+
+STRICT RULES:
+1. Do NOT undo unrelated fields.
+2. Do NOT change assignee or due date unless explicitly requested.
+3. Improve clarity, not verbosity.
+4. Maintain enterprise tone.
+5. Output JSON only.
+
+Original task proposal:
+Title:
+"${currentTitle}"
+
+Description:
+"${currentDescription}"
+
+Checklist:
+${checklistText}
+
+User change request:
+"${changeRequestText}"
+
+Your task:
+Update the task proposal to reflect the change request.
+
+Return the full updated proposal using the same JSON schema as before.
+
+{
+  "title": "string",
+  "description": "string",
+  "category": "string",
+  "checklistItems": [
+    "string",
+    "string"
+  ],
+  "priority": "low | medium | high"
+}`;
+}
+
+/**
+ * Generate unified task proposal using AI (replaces separate title/description/checklist calls)
+ */
+async function generateTaskProposalAI(
+  userInput: string,
+  context: {
+    assigneeName?: string | null;
+    dueDate?: Date | null;
+    projectName?: string | null;
+  },
+  isChangeRequest: boolean = false,
+  currentProposal?: {
+    title: string;
+    description: string;
+    checklistItems: string[];
+  }
+): Promise<TaskProposalAI | null> {
+  try {
+    const { openai, DEFAULT_MODEL, isAIAvailable } = await import('../utils/openai');
+
+    if (!isAIAvailable()) {
+      console.warn('[ERNE] ⚠️  OpenAI not available, skipping AI proposal generation');
+      console.warn('[ERNE] API Key present:', Boolean(process.env.OPENAI_API_KEY));
+      return null;
+    }
+
+    console.log('[ERNE] ✅ OpenAI available, generating proposal...');
+
+    // Add timeout to prevent hanging
+    const timeoutMs = 30000; // 30 seconds
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('OpenAI request timeout after 30s')), timeoutMs);
+    });
+
+    // Build appropriate prompt
+    const prompt = isChangeRequest && currentProposal
+      ? buildChangeRequestPrompt(
+          userInput,
+          currentProposal.title,
+          currentProposal.description,
+          currentProposal.checklistItems
+        )
+      : buildProposalPrompt(
+          userInput,
+          context.assigneeName || null,
+          context.dueDate || null,
+          context.projectName || null
+        );
+
+    const systemMessage = isChangeRequest
+      ? 'You are ERNE, a professional enterprise task author. You update existing task proposals based on user change requests. Return ONLY valid JSON, no markdown, no explanations.'
+      : 'You are ERNE, a professional enterprise task author. You convert raw human intent into execution-ready task proposals. Return ONLY valid JSON, no markdown, no explanations.';
+
+    // Race between OpenAI call and timeout
+    const openaiPromise = openai.chat.completions.create({
+      model: DEFAULT_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content: systemMessage,
+        },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.3,
+      max_tokens: 800,
+      response_format: { type: 'json_object' },
+    });
+
+    // Wait for response with timeout
+    const response = await Promise.race([openaiPromise, timeoutPromise]);
+
+    if (!response || !response.choices || !response.choices[0]) {
+      throw new Error('Invalid response structure from OpenAI');
+    }
+
+    const content = response.choices[0].message.content?.trim() || '';
+
+    if (!content) {
+      throw new Error('Empty response from OpenAI');
+    }
+
+    // When using response_format: json_object, OpenAI returns pure JSON
+    // No need to extract from markdown, but handle edge cases
+    let jsonText = content;
+    
+    // Only try markdown extraction if content doesn't start with {
+    if (!content.trim().startsWith('{')) {
+      const jsonMatch = content.match(/```json\s*([\s\S]*?)\s*```/);
+      if (jsonMatch) {
+        jsonText = jsonMatch[1];
+      } else {
+        // Try to find JSON object anywhere in response
+        const objectMatch = content.match(/\{[\s\S]*\}/);
+        if (objectMatch) {
+          jsonText = objectMatch[0];
+        }
+      }
+    }
+
+    if (!jsonText || !jsonText.trim().startsWith('{')) {
+      console.error('[ERNE] Invalid JSON response:', content.substring(0, 200));
+      throw new Error('No valid JSON found in AI response');
+    }
+
+    let proposal: TaskProposalAI;
+    try {
+      proposal = JSON.parse(jsonText) as TaskProposalAI;
+    } catch (parseError: any) {
+      console.error('[ERNE] JSON parse error:', parseError.message);
+      console.error('[ERNE] Raw content (first 500 chars):', content.substring(0, 500));
+      throw new Error(`Failed to parse AI response as JSON: ${parseError.message}`);
+    }
+
+    // Validate required fields
+    if (!proposal.title || typeof proposal.title !== 'string') {
+      throw new Error('Invalid proposal: title is required and must be a string');
+    }
+    if (!proposal.description || typeof proposal.description !== 'string') {
+      throw new Error('Invalid proposal: description is required and must be a string');
+    }
+    if (!Array.isArray(proposal.checklistItems)) {
+      throw new Error('Invalid proposal: checklistItems must be an array');
+    }
+    if (proposal.checklistItems.length === 0) {
+      throw new Error('Checklist empty — unacceptable for enterprise task');
+    }
+    if (!['low', 'medium', 'high'].includes(proposal.priority)) {
+      throw new Error('Invalid proposal: priority must be low, medium, or high');
+    }
+
+    // Validate checklist items are strings
+    for (const item of proposal.checklistItems) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw new Error('Invalid proposal: checklistItems must be non-empty strings');
+      }
+    }
+
+    return proposal;
+  } catch (error) {
+    console.error('[ERNE] AI proposal generation failed:', error);
+    // Detailed error logging
+    if (error instanceof Error) {
+      console.error('[ERNE] Error message:', error.message);
+      console.error('[ERNE] Error stack:', error.stack);
+    }
+    if (error && typeof error === 'object' && 'response' in error) {
+      console.error('[ERNE] OpenAI API error response:', JSON.stringify((error as any).response, null, 2));
+    }
+    // Check if it's an API key issue
+    if (error instanceof Error && (error.message.includes('API key') || error.message.includes('401'))) {
+      console.error('[ERNE] ⚠️  OpenAI API key may be invalid or missing');
+    }
+    return null;
+  }
+}
+
+/**
+ * Generate checklist items (pattern-based fallback only)
+ */
+export async function generateChecklistItems(
+  title: string,
+  description?: string,
+  userInput?: string
+): Promise<ChecklistItem[]> {
+  // Pattern-based fallback (AI checklist generation now handled by unified proposal generator)
+  const combined = `${title} ${description || ''}`.toLowerCase();
+  const items: ChecklistItem[] = [];
+
+  // SOP/Documentation patterns
+  if (/sop|procedure|documentation|guide|manual/i.test(combined)) {
+    items.push(
+      { title: 'Research and gather requirements' },
+      { title: 'Draft initial document' },
+      { title: 'Review with stakeholders' },
+      { title: 'Incorporate feedback' },
+      { title: 'Get final approval' },
+      { title: 'Publish and distribute' }
+    );
+  }
+  // Report patterns
+  else if (/report|analysis|summary/i.test(combined)) {
+    items.push(
+      { title: 'Collect data' },
+      { title: 'Analyze findings' },
+      { title: 'Draft report' },
+      { title: 'Review and revise' },
+      { title: 'Submit final report' }
+    );
+  }
+  // Planning patterns
+  else if (/plan|strategy|roadmap/i.test(combined)) {
+    items.push(
+      { title: 'Define objectives' },
+      { title: 'Research options' },
+      { title: 'Draft plan' },
+      { title: 'Get stakeholder input' },
+      { title: 'Finalize and approve' }
+    );
+  }
+  // Default generic checklist
+  else {
+    items.push(
+      { title: 'Gather information' },
+      { title: 'Complete main task' },
+      { title: 'Review work' },
+      { title: 'Submit for approval' }
+    );
+  }
+
+  return items.slice(0, 6); // Max 6 items
+}
+
+/**
+ * Generate a question for missing slots
+ */
+function generateQuestion(
+  missing: string[],
+  slotMemory: TaskSlotMemory
+): string {
+  const field = missing[0];
+  
+  switch (field) {
+    case 'title':
+      return 'What should I call this task?';
+    case 'assigneeId':
+      return 'Who should I assign this task to?';
+    case 'dueDate':
+      return 'When should this be completed by?';
+    default:
+      return `Could you provide the ${field}?`;
+  }
+}
+
+/**
+ * Generate a summary of current slots
+ */
+function generateSummary(slotMemory: TaskSlotMemory): string {
+  const slots = slotMemory.getState();
+  const parts: string[] = [];
+
+  if (slots.title.value) {
+    parts.push(`Task: ${slots.title.value}`);
+  }
+  if (slots.assigneeId.value) {
+    const assigneeName = slots.assigneeName.value || 'User';
+    parts.push(`Assigned to: ${assigneeName}`);
+  }
+  if (slots.dueDate.value) {
+    parts.push(`Due: ${format(slots.dueDate.value, 'MMM dd, yyyy')}`);
+  }
+  if (slots.priority.value) {
+    parts.push(`Priority: ${slots.priority.value}`);
+  }
+
+  return parts.join(' | ') || 'No task details yet';
+}

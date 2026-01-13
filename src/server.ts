@@ -12,6 +12,7 @@ import path from 'path';
 import fs from 'fs';
 import { Server } from 'socket.io';
 import { createServer } from 'http';
+import { execSync } from 'child_process';
 
 import authRoutes from './routes/auth';
 import userRoutes from './routes/users';
@@ -43,6 +44,7 @@ import vendorRoutes from './routes/vendors';
 import uploadRoutes from './routes/upload';
 import broadcastRoutes from './routes/broadcasts';
 import infodeskRoutes from './routes/infodesk';
+import erneRoutes from './routes/erne';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -51,6 +53,48 @@ import { processReminders } from './services/reminderService';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+/**
+ * Kill any process using the specified port (Windows only)
+ * This prevents EADDRINUSE errors when restarting the dev server
+ */
+async function killProcessOnPort(port: number): Promise<void> {
+  if (process.platform !== 'win32') {
+    // Only works on Windows, skip on other platforms
+    return;
+  }
+
+  try {
+    // Find process using the port
+    const result = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf-8' });
+    const lines = result.trim().split('\n');
+    const pids = new Set<string>();
+
+    for (const line of lines) {
+      const match = line.match(/\s+(\d+)\s*$/);
+      if (match && match[1] !== '0') {
+        pids.add(match[1]);
+      }
+    }
+
+    // Kill each process
+    for (const pid of pids) {
+      try {
+        execSync(`taskkill /F /PID ${pid}`, { stdio: 'ignore' });
+        console.log(`⚠️  Killed existing process ${pid} on port ${port}`);
+      } catch (e) {
+        // Process might already be gone, ignore
+      }
+    }
+
+    // Wait a moment for port to be released
+    if (pids.size > 0) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+  } catch (e) {
+    // Port is free, continue
+  }
+}
 
 // Create HTTP server for Socket.IO
 const httpServer = createServer(app);
@@ -467,6 +511,7 @@ app.use('/api/vendors', vendorRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/broadcasts', broadcastRoutes);
 app.use('/api/infodesk', infodeskRoutes);
+app.use('/api/erne', erneRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -632,6 +677,9 @@ const startServer = async () => {
     console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
     console.log('  - Overdue tasks cron job: Daily at 3:00 AM UTC ⏰');
     console.log('');
+    
+    // Clean up any process using the port before starting
+    await killProcessOnPort(PORT);
     
     httpServer.listen(PORT, () => {
       console.log(`🚀 Nagrik TaskFlow Server running on port ${PORT}`);
