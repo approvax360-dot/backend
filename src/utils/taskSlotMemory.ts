@@ -38,6 +38,10 @@ export interface TaskSlots {
   checklistItems: SlotValue<Array<{ title: string; assigneeId?: string }>>;
 }
 
+const isSlotValue = (slot: any): slot is SlotValue<any> => {
+  return slot && typeof slot === 'object' && 'value' in slot && 'confidence' in slot && 'locked' in slot;
+};
+
 export interface ConversationMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -80,12 +84,12 @@ export class TaskSlotMemory {
     for (const [field, entity] of Object.entries(extractedEntities)) {
       const slotField = field as keyof TaskSlots;
       
-      // Skip if field doesn't exist or is locked
-      if (!this.slots[slotField] || this.slots[slotField].locked) {
+      const currentSlot = this.slots[slotField];
+
+      // Skip if field doesn't exist or is not a SlotValue or is locked
+      if (!isSlotValue(currentSlot) || currentSlot.locked) {
         continue;
       }
-      
-      const currentSlot = this.slots[slotField];
       
       // Update if: higher confidence OR current value is null/empty
       const shouldUpdate = 
@@ -116,8 +120,9 @@ export class TaskSlotMemory {
    * Lock field (prevents any further updates)
    */
   lockField(field: keyof TaskSlots): void {
-    if (this.slots[field]) {
-      this.slots[field].locked = true;
+    const slot = this.slots[field];
+    if (isSlotValue(slot)) {
+      slot.locked = true;
     }
   }
 

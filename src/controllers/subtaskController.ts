@@ -746,8 +746,25 @@ export const getMySubtasks = async (req: AuthRequest, res: Response) => {
             title: true,
             status: true,
             assignee: { select: { id: true, name: true } },
-            creator: { select: { id: true, name: true } }
+            creator: { select: { id: true, name: true } },
+            project: { select: { id: true, name: true, color: true } }
           }
+        },
+        assignee: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            departmentId: true,
+            department: { select: { id: true, name: true } },
+          },
+        },
+        createdBy: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+          },
         },
         blockedBy: {
           include: {

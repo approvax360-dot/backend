@@ -255,22 +255,36 @@ async function extractEntitiesFromText(
   let workingText = text; // Will be modified to remove extracted entities
 
   // Extract assignee FIRST (before title, so title doesn't include assignee)
+  // Improved patterns to handle various input formats
   const assigneePatterns = [
-    /(?:assign\s+to|assign|for|ask)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)/i,
-    /(?:to|for)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)/i,
-    /\b(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+)\s+(?:to|will|should)\s+(?:prepare|create|do|handle|work)/i,
+    // Pattern 1: "Ask [Name] to..." or "Ask [Name] ..." (improved - handles "to" after name)
+    /(?:ask|assign\s+to|assign|for)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)\s+(?:to|will|should|by|for|,|$)/i,
+    // Pattern 2: "To [Name]" or "For [Name]" (improved - handles case variations and standalone)
+    /(?:^|\s)(?:to|for)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)(?:\s|$|,)/i,
+    // Pattern 3: "[Name] to [action]" or "[Name] will [action]"
+    /\b(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+)\s+(?:to|will|should)\s+(?:prepare|create|do|handle|work|break|complete|finish|start)/i,
+    // Pattern 4: Standalone name after common verbs (new)
+    /(?:ask|assign|give|send)\s+(?:eng\.|mr\.|mrs\.|ms\.|dr\.)?\s*([A-Z][a-zA-Z]+)(?:\s|$|,)/i,
   ];
 
   let extractedAssignee: string | null = null;
   for (const pattern of assigneePatterns) {
     const match = text.match(pattern);
     if (match) {
-      const assigneeName = match[1].trim();
+      let assigneeName = match[1].trim();
+      
+      // Normalize case: capitalize first letter of each word (handles "ANiket" -> "Aniket")
+      assigneeName = assigneeName
+        .split(' ')
+        .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+        .join(' ');
+      
       // Try with prefix and without
       const nameVariants = [
         assigneeName,
         assigneeName.replace(/^(eng\.|mr\.|mrs\.|ms\.|dr\.)\s*/i, '').trim(),
         assigneeName.split(' ').pop() || assigneeName, // Last name only
+        assigneeName.split(' ')[0], // First name only
       ];
       
       for (const variant of nameVariants) {
@@ -287,11 +301,17 @@ async function extractEntitiesFromText(
             source: 'user_input',
           };
           extractedAssignee = match[0]; // Store full match for removal
+          console.log(`[ERNE] ✅ Assignee extracted: "${user.name}" (matched from input: "${assigneeName}")`);
           break;
         }
       }
       if (updates.assigneeId) break;
     }
+  }
+  
+  // Log if assignee extraction failed (for debugging)
+  if (!updates.assigneeId && text.length < 200) {
+    console.log(`[ERNE] ⚠️  Could not extract assignee from: "${text}"`);
   }
 
   // Remove assignee mention from text before title extraction
@@ -456,7 +476,7 @@ async function extractEntitiesFromText(
 }
 
 /**
- * Find user by name (fuzzy matching with prefix handling)
+ * Find user by name (fuzzy matching with prefix handling and case-insensitive matching)
  */
 async function findUserByName(name: string, organizationId: string) {
   const users = await prisma.user.findMany({
@@ -471,46 +491,75 @@ async function findUserByName(name: string, organizationId: string) {
     },
   });
 
-  // Normalize name: remove prefixes and extra spaces
+  // Normalize name: remove prefixes, extra spaces, and convert to lowercase
   const normalizeName = (n: string) => {
     return n
       .toLowerCase()
       .replace(/^(eng\.|mr\.|mrs\.|ms\.|dr\.|prof\.)\s*/i, '')
-      .trim();
+      .trim()
+      .replace(/\s+/g, ' '); // Normalize multiple spaces
   };
 
   const nameLower = normalizeName(name);
   
-  // Exact match (normalized)
+  // Exact match (normalized) - case insensitive
   let match = users.find(u => normalizeName(u.name) === nameLower);
-  if (match) return match;
+  if (match) {
+    console.log(`[ERNE] ✅ Exact name match: "${name}" -> "${match.name}"`);
+    return match;
+  }
 
-  // First name match (normalized)
+  // First name match (normalized) - case insensitive
   const firstName = nameLower.split(' ')[0];
   match = users.find(u => {
     const userFirstName = normalizeName(u.name).split(' ')[0];
     return userFirstName === firstName;
   });
-  if (match) return match;
+  if (match) {
+    console.log(`[ERNE] ✅ First name match: "${name}" -> "${match.name}"`);
+    return match;
+  }
 
-  // Last name match
+  // Last name match - case insensitive
   const lastName = nameLower.split(' ').pop();
   if (lastName && lastName !== firstName) {
     match = users.find(u => {
       const userParts = normalizeName(u.name).split(' ');
       return userParts.includes(lastName);
     });
-    if (match) return match;
+    if (match) {
+      console.log(`[ERNE] ✅ Last name match: "${name}" -> "${match.name}"`);
+      return match;
+    }
   }
 
-  // Contains match (normalized)
+  // Contains match (normalized) - case insensitive
   match = users.find(u => normalizeName(u.name).includes(nameLower));
-  if (match) return match;
+  if (match) {
+    console.log(`[ERNE] ✅ Contains match: "${name}" -> "${match.name}"`);
+    return match;
+  }
 
-  // Reverse contains (input contains user name)
+  // Reverse contains (input contains user name) - case insensitive
   match = users.find(u => nameLower.includes(normalizeName(u.name)));
-  if (match) return match;
+  if (match) {
+    console.log(`[ERNE] ✅ Reverse contains match: "${name}" -> "${match.name}"`);
+    return match;
+  }
 
+  // Fuzzy match: check if first letters match (handles "ANiket" vs "Aniket")
+  const firstLetters = nameLower.split(' ').map(n => n[0]).join('');
+  match = users.find(u => {
+    const userFirstLetters = normalizeName(u.name).split(' ').map(n => n[0]).join('');
+    return userFirstLetters === firstLetters && 
+           normalizeName(u.name).length >= nameLower.length * 0.7; // At least 70% length match
+  });
+  if (match) {
+    console.log(`[ERNE] ✅ Fuzzy match: "${name}" -> "${match.name}"`);
+    return match;
+  }
+
+  console.log(`[ERNE] ⚠️  No user match found for: "${name}"`);
   return null;
 }
 
@@ -753,10 +802,15 @@ async function generateTaskProposalAI(
     if (!isAIAvailable()) {
       console.warn('[ERNE] ⚠️  OpenAI not available, skipping AI proposal generation');
       console.warn('[ERNE] API Key present:', Boolean(process.env.OPENAI_API_KEY));
+      console.warn('[ERNE] API Key length:', process.env.OPENAI_API_KEY?.length || 0);
       return null;
     }
 
     console.log('[ERNE] ✅ OpenAI available, generating proposal...');
+    console.log('[ERNE] 📝 Input:', userInput.substring(0, 100) + (userInput.length > 100 ? '...' : ''));
+    console.log('[ERNE] 👤 Assignee context:', context.assigneeName || 'none');
+    console.log('[ERNE] 📅 Due date context:', context.dueDate ? format(context.dueDate, 'MMM dd, yyyy') : 'none');
+    console.log('[ERNE] 🏗️  Project context:', context.projectName || 'none');
 
     // Add timeout to prevent hanging
     const timeoutMs = 30000; // 30 seconds
@@ -867,20 +921,38 @@ async function generateTaskProposalAI(
       }
     }
 
+    console.log('[ERNE] ✅ AI proposal generated successfully');
+    console.log('[ERNE] 📋 Title:', proposal.title);
+    console.log('[ERNE] 📝 Description length:', proposal.description.length, 'chars');
+    console.log('[ERNE] ✅ Checklist items:', proposal.checklistItems.length);
+    console.log('[ERNE] 🎯 Priority:', proposal.priority);
+
     return proposal;
   } catch (error) {
-    console.error('[ERNE] AI proposal generation failed:', error);
+    console.error('[ERNE] ❌ AI proposal generation failed:', error);
     // Detailed error logging
     if (error instanceof Error) {
       console.error('[ERNE] Error message:', error.message);
       console.error('[ERNE] Error stack:', error.stack);
+      
+      // Check if it's an API key issue
+      if (error.message.includes('API key') || error.message.includes('401') || error.message.includes('Unauthorized')) {
+        console.error('[ERNE] ⚠️  OpenAI API key may be invalid or missing');
+        console.error('[ERNE] 💡 Check: OPENAI_API_KEY in .env file should start with "sk-"');
+      }
+      
+      // Check for timeout
+      if (error.message.includes('timeout')) {
+        console.error('[ERNE] ⚠️  OpenAI request timed out after 30 seconds');
+      }
     }
     if (error && typeof error === 'object' && 'response' in error) {
-      console.error('[ERNE] OpenAI API error response:', JSON.stringify((error as any).response, null, 2));
-    }
-    // Check if it's an API key issue
-    if (error instanceof Error && (error.message.includes('API key') || error.message.includes('401'))) {
-      console.error('[ERNE] ⚠️  OpenAI API key may be invalid or missing');
+      const apiError = (error as any).response;
+      console.error('[ERNE] OpenAI API error response:', {
+        status: apiError?.status,
+        statusText: apiError?.statusText,
+        data: apiError?.data ? JSON.stringify(apiError.data).substring(0, 200) : 'none',
+      });
     }
     return null;
   }
@@ -895,11 +967,22 @@ export async function generateChecklistItems(
   userInput?: string
 ): Promise<ChecklistItem[]> {
   // Pattern-based fallback (AI checklist generation now handled by unified proposal generator)
-  const combined = `${title} ${description || ''}`.toLowerCase();
+  const combined = `${title} ${description || ''} ${userInput || ''}`.toLowerCase();
   const items: ChecklistItem[] = [];
 
+  // Construction/Demolition patterns
+  if (/break|demolish|remove|wall|construction|demolition|build|construct/i.test(combined)) {
+    items.push(
+      { title: 'Obtain necessary approvals and permits' },
+      { title: 'Assess site safety and prepare work area' },
+      { title: 'Complete demolition/construction work' },
+      { title: 'Clean up debris and materials' },
+      { title: 'Verify work completion and quality' },
+      { title: 'Document completion with photos' }
+    );
+  }
   // SOP/Documentation patterns
-  if (/sop|procedure|documentation|guide|manual/i.test(combined)) {
+  else if (/sop|procedure|documentation|guide|manual/i.test(combined)) {
     items.push(
       { title: 'Research and gather requirements' },
       { title: 'Draft initial document' },

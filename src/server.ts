@@ -52,7 +52,7 @@ import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 /**
  * Kill any process using the specified port (Windows only)
@@ -577,6 +577,11 @@ app.use('*', (req, res) => {
     'PATCH /api/tasks/:id',
     'GET /api/dashboard',
     'GET /api/personal-tasks',
+    'POST /api/erne/parse',
+    'POST /api/erne/create',
+    'POST /api/erne/process-conversational',
+    'POST /api/erne/confirm-conversational',
+    'GET /api/erne/test',
   ];
   console.log(`[404] Available routes: ${availableRoutes.join(', ')}`);
   res.status(404).json({ 
@@ -674,6 +679,7 @@ const startServer = async () => {
     console.log('  - /api/projects');
     console.log('  - /api/task-folders');
     console.log('  - /api/personal-tasks ✅');
+    console.log('  - /api/erne ✅');
     console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
     console.log('  - Overdue tasks cron job: Daily at 3:00 AM UTC ⏰');
     console.log('');

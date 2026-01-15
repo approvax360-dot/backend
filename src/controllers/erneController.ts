@@ -95,12 +95,19 @@ export const createTaskFromSlots = async (req: AuthRequest, res: Response): Prom
  */
 export const processConversational = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    console.log(`[ERNE Process] Route hit - Method: ${req.method}, Path: ${req.path}, OriginalUrl: ${req.originalUrl}`);
     const { userInput, sessionId, projectId, folderId } = req.body;
     const userId = req.user?.userId || req.user?.id;
     const organizationId = req.user?.organizationId;
 
-    if (!userInput || typeof userInput !== 'string') return void res.status(400).json({ error: 'userInput is required' });
-    if (!userId || !organizationId) return void res.status(401).json({ error: 'Authentication required' });
+    if (!userInput || typeof userInput !== 'string') {
+      console.log('[ERNE Process] Validation failed: userInput missing or invalid');
+      return void res.status(400).json({ error: 'userInput is required' });
+    }
+    if (!userId || !organizationId) {
+      console.log('[ERNE Process] Validation failed: Authentication required');
+      return void res.status(401).json({ error: 'Authentication required' });
+    }
 
     console.log(`[ERNE Process] Request - sessionId: ${sessionId || 'NEW'}, userInput length: ${userInput.length}`);
     const result = await processConversationalInput(

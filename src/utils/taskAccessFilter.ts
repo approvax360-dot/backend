@@ -188,6 +188,15 @@ export const checkTaskAccess = async (
   if (isCreator || isAssignee || isApprover) {
     return { hasAccess: true };
   }
+
+  // Allow access if user is assigned any subtask under this parent task
+  const assignedSubtask = await prisma.subtask.findFirst({
+    where: { parentTaskId: taskId, assigneeId: userId },
+    select: { id: true },
+  });
+  if (assignedSubtask) {
+    return { hasAccess: true };
+  }
   
   return { hasAccess: false, reason: 'You can only access tasks you created, are assigned to, or need to approve' };
 };
