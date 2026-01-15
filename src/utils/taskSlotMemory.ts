@@ -88,6 +88,10 @@ export class TaskSlotMemory {
     for (const [field, entity] of Object.entries(extractedEntities)) {
       const slotField = field as keyof TaskSlots;
       
+      if (slotField === 'dueDateAdjustment') {
+        continue;
+      }
+
       const currentSlot = this.slots[slotField];
 
       // Skip if field doesn't exist or is not a SlotValue or is locked
