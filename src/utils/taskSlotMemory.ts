@@ -38,6 +38,10 @@ export interface TaskSlots {
   checklistItems: SlotValue<Array<{ title: string; assigneeId?: string }>>;
 }
 
+type SlotFieldKey = {
+  [K in keyof TaskSlots]: TaskSlots[K] extends SlotValue<any> ? K : never
+}[keyof TaskSlots];
+
 const isSlotValue = (slot: any): slot is SlotValue<any> => {
   return slot && typeof slot === 'object' && 'value' in slot && 'confidence' in slot && 'locked' in slot;
 };
@@ -90,6 +94,8 @@ export class TaskSlotMemory {
       if (!isSlotValue(currentSlot) || currentSlot.locked) {
         continue;
       }
+
+      const typedSlotField = slotField as SlotFieldKey;
       
       // Update if: higher confidence OR current value is null/empty
       const shouldUpdate = 
@@ -99,7 +105,7 @@ export class TaskSlotMemory {
         (Array.isArray(currentSlot.value) && currentSlot.value.length === 0);
       
       if (shouldUpdate) {
-        this.slots[slotField] = {
+        this.slots[typedSlotField] = {
           value: entity.value,
           confidence: entity.confidence,
           source: entity.source || 'user_input',
