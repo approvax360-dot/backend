@@ -99,7 +99,6 @@ export class TaskSlotMemory {
         continue;
       }
 
-      const typedSlotField = slotField as SlotFieldKey;
       
       // Update if: higher confidence OR current value is null/empty
       const shouldUpdate = 
@@ -109,7 +108,7 @@ export class TaskSlotMemory {
         (Array.isArray(currentSlot.value) && currentSlot.value.length === 0);
       
       if (shouldUpdate) {
-        this.slots[typedSlotField] = {
+        this.slots[slotField as SlotFieldKey] = {
           value: entity.value,
           confidence: entity.confidence,
           source: entity.source || 'user_input',
