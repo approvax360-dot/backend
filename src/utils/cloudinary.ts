@@ -1,3 +1,8 @@
+// Force load .env file (PM2 might not inject env vars at module load time)
+import dotenv from 'dotenv';
+import path from 'path';
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+
 import { v2 as cloudinary } from 'cloudinary';
 import { Readable } from 'stream';
 import fs from 'fs/promises';

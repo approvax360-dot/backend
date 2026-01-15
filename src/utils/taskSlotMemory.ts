@@ -88,11 +88,18 @@ export class TaskSlotMemory {
     for (const [field, entity] of Object.entries(extractedEntities)) {
       const slotField = field as keyof TaskSlots;
       
+      // Skip dueDateAdjustment (it's not a SlotValue)
       if (slotField === 'dueDateAdjustment') {
         continue;
       }
 
-      const currentSlot = this.slots[slotField];
+      // Type guard: ensure this is a valid SlotFieldKey
+      const typedField = slotField as SlotFieldKey;
+      if (!typedField) {
+        continue;
+      }
+
+      const currentSlot = this.slots[typedField];
 
       // Skip if field doesn't exist or is not a SlotValue or is locked
       if (!isSlotValue(currentSlot) || currentSlot.locked) {
@@ -108,7 +115,7 @@ export class TaskSlotMemory {
         (Array.isArray(currentSlot.value) && currentSlot.value.length === 0);
       
       if (shouldUpdate) {
-        this.slots[slotField as SlotFieldKey] = {
+        this.slots[typedField] = {
           value: entity.value,
           confidence: entity.confidence,
           source: entity.source || 'user_input',
