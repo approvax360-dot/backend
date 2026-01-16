@@ -9,12 +9,21 @@ const envPaths = [
   '/var/www/backend/.env',                // Absolute VPS path
 ];
 
+let envLoaded = false;
 for (const envPath of envPaths) {
   const result = dotenv.config({ path: envPath });
   if (!result.error) {
     console.log(`✅ Loaded .env from: ${envPath}`);
+    envLoaded = true;
     break;
   }
+}
+
+// Debug: Check if CLOUDINARY_URL is loaded
+if (process.env.CLOUDINARY_URL) {
+  console.log(`✅ CLOUDINARY_URL found: ${process.env.CLOUDINARY_URL.substring(0, 30)}...`);
+} else {
+  console.warn(`⚠️  CLOUDINARY_URL not found after loading .env. process.cwd(): ${process.cwd()}, __dirname: ${__dirname}`);
 }
 
 import { v2 as cloudinary } from 'cloudinary';
