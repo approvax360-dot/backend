@@ -11,11 +11,22 @@ const envPaths = [
 
 let envLoaded = false;
 for (const envPath of envPaths) {
-  const result = dotenv.config({ path: envPath });
-  if (!result.error) {
-    console.log(`✅ Loaded .env from: ${envPath}`);
-    envLoaded = true;
-    break;
+  try {
+    const fs = require('fs');
+    if (fs.existsSync(envPath)) {
+      const result = dotenv.config({ path: envPath, override: true });
+      if (!result.error) {
+        console.log(`✅ Loaded .env from: ${envPath}`);
+        envLoaded = true;
+        break;
+      } else {
+        console.warn(`⚠️  Failed to load .env from ${envPath}: ${result.error?.message || 'Unknown error'}`);
+      }
+    } else {
+      console.warn(`⚠️  .env file not found at: ${envPath}`);
+    }
+  } catch (err: any) {
+    console.warn(`⚠️  Error checking/loading .env from ${envPath}: ${err.message}`);
   }
 }
 
@@ -24,6 +35,7 @@ if (process.env.CLOUDINARY_URL) {
   console.log(`✅ CLOUDINARY_URL found: ${process.env.CLOUDINARY_URL.substring(0, 30)}...`);
 } else {
   console.warn(`⚠️  CLOUDINARY_URL not found after loading .env. process.cwd(): ${process.cwd()}, __dirname: ${__dirname}`);
+  console.warn(`⚠️  Tried paths: ${envPaths.join(', ')}`);
 }
 
 import { v2 as cloudinary } from 'cloudinary';
