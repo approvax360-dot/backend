@@ -1,7 +1,21 @@
 // Force load .env file (PM2 might not inject env vars at module load time)
 import dotenv from 'dotenv';
 import path from 'path';
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+
+// Try multiple possible .env locations
+const envPaths = [
+  path.resolve(__dirname, '../../.env'), // From dist/utils/
+  path.resolve(process.cwd(), '.env'),   // From project root
+  '/var/www/backend/.env',                // Absolute VPS path
+];
+
+for (const envPath of envPaths) {
+  const result = dotenv.config({ path: envPath });
+  if (!result.error) {
+    console.log(`✅ Loaded .env from: ${envPath}`);
+    break;
+  }
+}
 
 import { v2 as cloudinary } from 'cloudinary';
 import { Readable } from 'stream';

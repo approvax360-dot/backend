@@ -1,3 +1,8 @@
+// Force load .env before checking Cloudinary vars
+import dotenv from 'dotenv';
+import path from 'path';
+dotenv.config({ path: path.resolve(process.cwd(), '.env') });
+
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
