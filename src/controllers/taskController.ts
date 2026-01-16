@@ -1505,6 +1505,16 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
     const actualTaskId = taskId || id;
     const file = (req as any).file;
 
+    // Debug logging
+    if (file) {
+      console.log('[Upload] Received file:', {
+        originalname: file.originalname,
+        filename: file.filename,
+        mimetype: file.mimetype,
+        size: file.size
+      });
+    }
+
     if (!file) {
       res.status(400).json({ error: 'No file uploaded' });
       return;
