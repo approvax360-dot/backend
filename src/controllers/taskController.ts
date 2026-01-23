@@ -2203,11 +2203,12 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
     // Also find tasks where user is creator and task is assigned to someone
     // These are tasks assigned during creation (not forwarded)
     // Use two-step approach for MongoDB compatibility (nodes: { none: {} } doesn't work with MongoDB)
+    // Include pending_approval tasks so creators can oversee all their created tasks
     const allAssignedTasks = await prisma.task.findMany({
       where: {
         creatorId: userId,
         assigneeId: { not: null },
-        status: { notIn: ['completed', 'rejected', 'pending_approval'] }, // Exclude pending_approval
+        status: { notIn: ['completed', 'rejected'] }, // Allow pending_approval so creators can see their tasks
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -2234,8 +2235,85 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
       taskIdsWithNodes = new Set(tasksWithNodes.map(n => n.taskId));
     }
 
-    // Filter out tasks that have nodes (forwarded tasks)
-    const assignedTasks = allAssignedTasks.filter(task => !taskIdsWithNodes.has(task.id));
+    // Filter out tasks that have nodes (forwarded tasks) - BUT keep them if user is creator
+    // This allows creators to see tasks even if assignee forwarded them
+    const assignedTasks = allAssignedTasks.filter(task => {
+      // If task has nodes, only exclude if user is NOT the creator
+      // If user is creator, include it so they can see tasks forwarded by assignee
+      if (taskIdsWithNodes.has(task.id)) {
+        return task.creatorId === userId; // Keep if user is creator
+      }
+      return true; // Keep tasks without nodes
+    });
+
+    // Also find tasks created by user that have nodes (forwarded by someone else like assignee)
+    // This ensures creators see all their tasks, even if forwarded by assignee
+    // First, get all tasks created by user
+    const allTasksCreatedByUser = await prisma.task.findMany({
+      where: {
+        creatorId: userId,
+        status: { notIn: ['completed', 'rejected'] },
+      },
+      select: {
+        id: true,
+      },
+    });
+    
+    const allTaskIdsCreatedByUser = allTasksCreatedByUser.map(t => t.id);
+    
+    // Then find which of these tasks have nodes
+    const tasksWithNodesForCreatedTasks = await prisma.taskNode.findMany({
+      where: {
+        taskId: { in: allTaskIdsCreatedByUser },
+      },
+      select: {
+        taskId: true,
+      },
+      distinct: ['taskId'],
+    });
+    
+    const taskIdsCreatedByUserWithNodes = new Set(tasksWithNodesForCreatedTasks.map(n => n.taskId));
+    
+    const tasksCreatedByUserWithNodes = taskIdsCreatedByUserWithNodes.size > 0 ? await prisma.task.findMany({
+      where: {
+        creatorId: userId,
+        id: { in: Array.from(taskIdsCreatedByUserWithNodes) }, // All tasks created by user that have nodes
+        status: { notIn: ['completed', 'rejected'] },
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+        nodes: {
+          include: {
+            fromUser: { select: { id: true, name: true, email: true } },
+            toUser: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { forwardedAt: 'desc' },
+          take: 1, // Get the most recent forward
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    }) : [];
+
+    // Also find tasks where user is creator and status is pending_approval
+    // This ensures creators can see all their tasks in pending_approval, regardless of assignee or nodes
+    const pendingApprovalTasksCreatedByUser = await prisma.task.findMany({
+      where: {
+        creatorId: userId,
+        status: 'pending_approval',
+      },
+      include: {
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+        project: { select: { id: true, name: true, color: true } },
+        folder: { select: { id: true, name: true, color: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
 
     // NEW: Find tasks where user is a pending approver (predefined approval workflows)
     // This includes tasks with approvalType: 'predefined', 'specific', or '360'
@@ -2252,21 +2330,53 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
             department: { select: { id: true, name: true } },
             project: { select: { id: true, name: true, color: true } },
             folder: { select: { id: true, name: true, color: true } },
+            approvers: {
+              orderBy: { levelOrder: 'asc' },
+              select: {
+                levelOrder: true,
+                status: true,
+                approverUserId: true,
+              },
+            },
           },
         },
       },
       orderBy: { task: { createdAt: 'desc' } }, // Order by task creation date instead of TaskApprover.createdAt
     });
 
-    // Filter to only include tasks that are still active (not completed, rejected, or pending_approval)
+    // Build a set of task IDs that belong to the approval bucket for this user (pending_approval AND user is next approver)
+    const approvalBucketTaskIds = new Set<string>();
+    pendingApproverRecords.forEach((approverRecord) => {
+      const task = approverRecord.task;
+      if (!task || task.status !== 'pending_approval' || !task.approvers) return;
+      const isNext = isNextApprover(
+        { levelOrder: approverRecord.levelOrder, status: approverRecord.status },
+        task.approvers.map((a) => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      if (isNext) {
+        approvalBucketTaskIds.add(task.id);
+      }
+    });
+
+    // Filter to only include tasks that are still active (not completed or rejected)
     // IMPORTANT: Don't filter by current assignee - user should see tasks they forwarded
     // even if admin forwarded it to someone else, because ultimately X needs to review
-    // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
+    // Include pending_approval tasks if user is the creator (so creators can oversee their tasks)
     const waitingOnItemsFromForwarded = forwardedNodes
       .filter((node) => {
         const status = node.task.status;
-        // Exclude completed, rejected, AND pending_approval (those go to approval bucket only)
-        return status !== 'completed' && status !== 'rejected' && status !== 'pending_approval';
+        // Exclude only completed and rejected
+        // Include pending_approval if user is the creator (for oversight)
+        if (status === 'completed' || status === 'rejected') {
+          return false;
+        }
+        // If pending_approval, only include if user is the creator
+        // Use creator.id from the included relation
+        if (status === 'pending_approval') {
+          const isCreator = node.task.creator?.id === userId;
+          return isCreator;
+        }
+        return true;
       })
       .map((node) => ({
         id: node.id,
@@ -2305,15 +2415,74 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
       toUser: task.assignee, // The assignee is the person we're waiting on
     }));
 
+    // Map tasks created by user that were forwarded by someone else (like assignee)
+    const waitingOnItemsFromForwardedByOthers = tasksCreatedByUserWithNodes.map((task) => {
+      const latestNode = task.nodes?.[0]; // Most recent forward
+      return {
+        id: `forwarded-by-other-${task.id}`,
+        task: {
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          creator: task.creator,
+          assignee: task.assignee,
+          department: task.department,
+          project: task.project,
+          folder: task.folder,
+          dueDate: task.dueDate,
+          createdAt: task.createdAt,
+        },
+        forwardedAt: latestNode?.forwardedAt || task.updatedAt || task.createdAt,
+        toUser: latestNode?.toUser || task.assignee, // Show who it was forwarded to
+        forwardedBy: latestNode?.fromUser, // Show who forwarded it
+      };
+    });
+
+    // Map pending_approval tasks created by user to waiting-on format
+    const waitingOnItemsFromPendingApproval = pendingApprovalTasksCreatedByUser.map((task) => ({
+      id: `pending-approval-${task.id}`, // Use a unique ID format for pending approval tasks
+      task: {
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        creator: task.creator,
+        assignee: task.assignee,
+        department: task.department,
+        project: task.project,
+        folder: task.folder,
+        dueDate: task.dueDate,
+        createdAt: task.createdAt,
+      },
+      forwardedAt: task.updatedAt || task.createdAt, // Use updatedAt when task went to approval
+      toUser: task.assignee || task.creator, // Show assignee or creator
+    }));
+
     // NEW: Map pending approver tasks to waiting-on format
-    // Filter to only include tasks that are 'open' or 'in_progress' where user is approver
-    // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
+    // Show:
+    // - open/in_progress tasks where user is an approver
+    // - pending_approval tasks where user is NOT the next approver (so they wait)
+    // Exclude tasks that are in approval bucket (pending_approval AND user is next)
     const waitingOnItemsFromApprovers = pendingApproverRecords
       .filter((approverRecord) => {
         const status = approverRecord.task.status;
-        // Only show tasks that are 'open' or 'in_progress' where user is approver
-        // Once task is 'pending_approval', it should only be in approval bucket, not waiting-on
-        return status === 'open' || status === 'in_progress';
+        const taskId = approverRecord.task.id;
+
+        // Exclude tasks that are already in approval bucket for this user
+        if (approvalBucketTaskIds.has(taskId)) {
+          return false;
+        }
+
+        // Show approver items while task is still open/in_progress
+        if (status === 'open' || status === 'in_progress') {
+          return true;
+        }
+
+        // If task is pending_approval but not this user's turn, keep it in waiting-on
+        if (status === 'pending_approval') {
+          return true;
+        }
+
+        return false;
       })
       .map((approverRecord) => ({
         id: `approver-${approverRecord.id}`, // Use a unique ID format for approver tasks
@@ -2334,19 +2503,33 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
         approvalLevel: approverRecord.levelOrder, // Include approval level for context
       }));
 
-    // Combine all three lists and remove duplicates based on task ID
+    // Combine all five lists and remove duplicates based on task ID
     const allWaitingOnItemsMap = new Map<string, any>();
     
-    // Add forwarded items
+    // Add forwarded items (where user forwarded)
     waitingOnItemsFromForwarded.forEach(item => {
-      if (!allWaitingOnItemsMap.has(item.task.id)) {
+      if (!allWaitingOnItemsMap.has(item.task.id) && !approvalBucketTaskIds.has(item.task.id)) {
         allWaitingOnItemsMap.set(item.task.id, item);
       }
     });
     
     // Add assigned items (only if not already added)
     waitingOnItemsFromAssigned.forEach(item => {
-      if (!allWaitingOnItemsMap.has(item.task.id)) {
+      if (!allWaitingOnItemsMap.has(item.task.id) && !approvalBucketTaskIds.has(item.task.id)) {
+        allWaitingOnItemsMap.set(item.task.id, item);
+      }
+    });
+    
+    // Add tasks forwarded by others (like assignee) - NEW
+    waitingOnItemsFromForwardedByOthers.forEach(item => {
+      if (!allWaitingOnItemsMap.has(item.task.id) && !approvalBucketTaskIds.has(item.task.id)) {
+        allWaitingOnItemsMap.set(item.task.id, item);
+      }
+    });
+    
+    // Add pending_approval items created by user (only if not already added)
+    waitingOnItemsFromPendingApproval.forEach(item => {
+      if (!allWaitingOnItemsMap.has(item.task.id) && !approvalBucketTaskIds.has(item.task.id)) {
         allWaitingOnItemsMap.set(item.task.id, item);
       }
     });
@@ -3543,9 +3726,9 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
     const approvalBucketCount = taskApprovalCount + documentApprovalCount;
 
     // Waiting on count - must match getWaitingOnTasks logic:
-    // 1. Tasks forwarded by user (excluding pending_approval)
+    // 1. Tasks forwarded by user (excluding pending_approval that are in approval bucket)
     // 2. Tasks created by user and assigned (excluding pending_approval and those with nodes)
-    // 3. Tasks where user is pending approver with status 'open' or 'in_progress'
+    // 3. Tasks where user is approver but NOT yet next approver (open/in_progress or pending_approval not their turn)
     
     // Count 1: Forwarded tasks (count unique task IDs, not all nodes)
     // This matches getWaitingOnTasks which deduplicates by task ID
@@ -3588,34 +3771,72 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
     // Count 2: Tasks created by user and assigned (excluding those with forwarding nodes)
     // Filtered list is used in deduplication below
 
-    // Count 3: Tasks where user is pending approver with status 'open' or 'in_progress'
-    // Fetch approver tasks to get task IDs for deduplication
+    // Count 3: Tasks where user is an approver but it is NOT yet their turn
+    // Include open/in_progress, and pending_approval where user is not next approver
     const approverTasks = await prisma.taskApprover.findMany({
       where: {
         approverUserId: userId,
         status: 'pending',
         task: {
-          status: { in: ['open', 'in_progress'] },
+          status: { in: ['open', 'in_progress', 'pending_approval'] },
         },
       },
-      select: { taskId: true },
+      select: {
+        taskId: true,
+        levelOrder: true,
+        status: true,
+        task: {
+          select: {
+            status: true,
+            approvers: {
+              orderBy: { levelOrder: 'asc' },
+              select: { levelOrder: true, status: true },
+            },
+          },
+        },
+      },
+    });
+
+    // Determine which approver tasks belong to approval bucket (pending_approval AND next approver)
+    const approvalBucketTaskIds = new Set<string>();
+    approverTasks.forEach((approver) => {
+      if (!approver.task || approver.task.status !== 'pending_approval' || !approver.task.approvers) return;
+      const isNext = isNextApprover(
+        { levelOrder: approver.levelOrder, status: approver.status },
+        approver.task.approvers.map((a) => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      if (isNext) {
+        approvalBucketTaskIds.add(approver.taskId);
+      }
     });
 
     // Combine counts and deduplicate by task ID (matching getWaitingOnTasks logic)
-    // There might be overlaps between forwarded/assigned and approver tasks
-    // So we need to count unique task IDs across all three categories
+    // Exclude tasks that are in approval bucket
     const allWaitingOnTaskIds = new Set<string>();
     
     // Add unique forwarded task IDs
-    uniqueForwardedTaskIds.forEach(taskId => allWaitingOnTaskIds.add(taskId));
+    uniqueForwardedTaskIds.forEach(taskId => {
+      if (!approvalBucketTaskIds.has(taskId)) allWaitingOnTaskIds.add(taskId);
+    });
     
     // Add assigned task IDs (already filtered to exclude those with nodes)
     allAssignedTasksForCount
       .filter(task => !taskIdsWithNodesForCount.has(task.id))
-      .forEach(task => allWaitingOnTaskIds.add(task.id));
+      .forEach(task => {
+        if (!approvalBucketTaskIds.has(task.id)) allWaitingOnTaskIds.add(task.id);
+      });
     
-    // Add approver task IDs
-    approverTasks.forEach(approver => allWaitingOnTaskIds.add(approver.taskId));
+    // Add approver task IDs where user is NOT next approver or task not pending_approval
+    approverTasks.forEach((approver) => {
+      const taskStatus = approver.task?.status;
+      const taskId = approver.taskId;
+      if (approvalBucketTaskIds.has(taskId)) return; // skip approval bucket
+      if (taskStatus === 'open' || taskStatus === 'in_progress') {
+        allWaitingOnTaskIds.add(taskId);
+      } else if (taskStatus === 'pending_approval') {
+        allWaitingOnTaskIds.add(taskId); // not next approver
+      }
+    });
     
     const waitingOnCount = allWaitingOnTaskIds.size;
 
@@ -3686,8 +3907,17 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
       documentWhereClause.status = 'pending';
     }
 
-    // Fetch both task and document approvals in parallel
-    const [taskApprovals, documentApprovals] = await Promise.all([
+    // Build where clause for due date change requests
+    // Only show pending requests where the logged-in user is the task creator (they can approve)
+    const dueDateChangeWhereClause: any = {
+      status: 'pending',
+      task: {
+        creatorId: userId, // Only tasks where user is creator
+      },
+    };
+
+    // Fetch task approvals, document approvals, and due date change requests in parallel
+    const [taskApprovals, documentApprovals, dueDateChangeRequests] = await Promise.all([
       // Task approvals - include all approvers to check if user is next in line
       prisma.taskApprover.findMany({
         where: taskWhereClause,
@@ -3740,6 +3970,21 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
           approver: { select: { id: true, name: true, email: true } },
         },
         orderBy: { document: { createdAt: 'desc' } },
+      }),
+      // Due date change requests - NEW
+      prisma.dueDateChangeRequest.findMany({
+        where: dueDateChangeWhereClause,
+        include: {
+          task: {
+            include: {
+              creator: { select: { id: true, name: true, email: true } },
+              assignee: { select: { id: true, name: true, email: true } },
+              department: true,
+            },
+          },
+          requestedBy: { select: { id: true, name: true, email: true } },
+        },
+        orderBy: { createdAt: 'desc' },
       }),
     ]);
 
@@ -3801,14 +4046,47 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
         approver: approval.approver,
       }));
 
-    // Combine and sort by creation date (most recent first)
-    const allApprovals = [...taskItems, ...documentItems].sort((a, b) => {
+    // Transform due date change requests - NEW
+    const dueDateChangeItems = dueDateChangeRequests
+      .filter((request) => {
+        // Ensure task exists and has required fields
+        if (!request.task || !request.task.id) {
+          console.warn('[ApprovalBucket] Due date change request missing task:', request.id);
+          return false;
+        }
+        return true;
+      })
+      .map((request) => ({
+        id: request.id,
+        type: 'due_date_change' as const,
+        status: request.status,
+        levelOrder: null, // No level order for due date change requests
+        actionAt: request.reviewedAt,
+        task: request.task, // Task should always be present due to filter above
+        dueDateChangeRequest: {
+          id: request.id,
+          newDueDate: request.newDueDate,
+          reason: request.reason,
+          requestedBy: request.requestedBy,
+          requestedDate: request.requestedDate,
+          status: request.status,
+        },
+      }));
+
+    // Combine all approvals and sort by creation date (most recent first)
+    const allApprovals = [...taskItems, ...documentItems, ...dueDateChangeItems].sort((a, b) => {
       const aDate = a.type === 'task' 
         ? new Date(a.task?.createdAt || 0).getTime()
-        : new Date(a.document?.createdAt || 0).getTime();
+        : a.type === 'document'
+        ? new Date(a.document?.createdAt || 0).getTime()
+        : new Date(a.dueDateChangeRequest?.requestedDate || 0).getTime();
+        
       const bDate = b.type === 'task'
         ? new Date(b.task?.createdAt || 0).getTime()
-        : new Date(b.document?.createdAt || 0).getTime();
+        : b.type === 'document'
+        ? new Date(b.document?.createdAt || 0).getTime()
+        : new Date(b.dueDateChangeRequest?.requestedDate || 0).getTime();
+        
       return bDate - aDate; // Descending order
     });
 

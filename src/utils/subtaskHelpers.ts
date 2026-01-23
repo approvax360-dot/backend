@@ -396,6 +396,23 @@ async function updateParentTaskStatusInTransaction(
   
   if (subtasks.length === 0) return;
   
+  // Fetch parent task to check approval requirements
+  const parentTask = await tx.task.findUnique({
+    where: { id: parentTaskId },
+    select: { 
+      status: true,
+      approvalType: true
+    }
+  });
+  
+  if (!parentTask) return;
+  
+  // If task is already pending approval, don't change status
+  // Wait for approvals to complete
+  if (parentTask.status === 'pending_approval') {
+    return;
+  }
+  
   const now = new Date();
   const total = subtasks.length;
   const completed = subtasks.filter((s: { status: string; dueDate: Date | null }) => s.status === 'completed').length;
@@ -409,7 +426,16 @@ async function updateParentTaskStatusInTransaction(
   if (overdue > 0) {
     newStatus = 'at_risk';
   } else if (completed === total) {
-    newStatus = 'completed';
+    // Check if task requires approval
+    if (parentTask.approvalType && parentTask.approvalType !== 'none') {
+      // Task has approval workflow - set to pending_approval
+      // Note: The actual approval process (generating approvers) should be triggered
+      // when the task is manually completed by the assignee
+      newStatus = 'pending_approval';
+    } else {
+      // No approval required - can mark as completed
+      newStatus = 'completed';
+    }
   } else if (inProgress > 0 || completed > 0) {
     newStatus = 'in_progress';
   } else {
@@ -760,6 +786,23 @@ export async function updateParentTaskStatus(parentTaskId: string): Promise<void
   
   if (subtasks.length === 0) return;
   
+  // Fetch parent task to check approval requirements
+  const parentTask = await prisma.task.findUnique({
+    where: { id: parentTaskId },
+    select: { 
+      status: true,
+      approvalType: true
+    }
+  });
+  
+  if (!parentTask) return;
+  
+  // If task is already pending approval, don't change status
+  // Wait for approvals to complete
+  if (parentTask.status === 'pending_approval') {
+    return;
+  }
+  
   const now = new Date();
   const total = subtasks.length;
   const completed = subtasks.filter(s => s.status === 'completed').length;
@@ -773,7 +816,16 @@ export async function updateParentTaskStatus(parentTaskId: string): Promise<void
   if (overdue > 0) {
     newStatus = 'at_risk';
   } else if (completed === total) {
-    newStatus = 'completed';
+    // Check if task requires approval
+    if (parentTask.approvalType && parentTask.approvalType !== 'none') {
+      // Task has approval workflow - set to pending_approval
+      // Note: The actual approval process (generating approvers) should be triggered
+      // when the task is manually completed by the assignee
+      newStatus = 'pending_approval';
+    } else {
+      // No approval required - can mark as completed
+      newStatus = 'completed';
+    }
   } else if (inProgress > 0 || completed > 0) {
     newStatus = 'in_progress';
   } else {
