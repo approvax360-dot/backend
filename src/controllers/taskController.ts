@@ -536,7 +536,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, departmentId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
@@ -581,6 +581,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     if (creatorId) where.creatorId = creatorId;
     if (projectId) where.projectId = projectId;
     if (folderId) where.folderId = folderId;
+    if (departmentId) where.departmentId = departmentId;
 
     // Initialize AND array for complex filters
     const additionalFilters: any[] = [];
