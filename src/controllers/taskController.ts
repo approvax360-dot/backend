@@ -1890,6 +1890,17 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
+    // ✅ Check if task was started before allowing completion
+    if (task.status === 'open') {
+      res.status(400).json({
+        error: 'Cannot complete task. Task must be started first.',
+        message: 'Please start the task (change status to "In Progress") before completing it.',
+        currentStatus: task.status,
+        requiredStatus: 'in_progress'
+      });
+      return;
+    }
+
     // ✅ Enhanced validation: Check for blocked and incomplete subtasks
     if (task.subtasks && task.subtasks.length > 0) {
       // Import helper functions
