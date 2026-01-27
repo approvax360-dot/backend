@@ -1,6 +1,7 @@
 import prisma from '../database';
 import { TaskSlotMemory, sessionStorage, TaskSlots } from '../utils/taskSlotMemory';
 import { parse, addDays, isWeekend, format, startOfDay } from 'date-fns';
+import { erneCache } from '../utils/erneCache';
 
 /**
  * ERNE Service - Natural Language Processing for Task Creation
@@ -416,23 +417,48 @@ async function extractEntitiesFromText(
     'oct': 9, 'october': 9, 'nov': 10, 'november': 10, 'dec': 11, 'december': 11,
   };
 
-  for (const { pattern, days, daysFromMatch, dayName, dateFromMatch } of datePatterns) {
+  for (const patternObj of datePatterns) {
+    const { pattern, days, daysFromMatch, dayName, dateFromMatch, hasYear, isoDate, isoDateReverse, weeksFromMatch, monthsFromMatch } = patternObj as any;
     const match = text.match(pattern);
     if (match) {
       let dueDate: Date;
       if (dateFromMatch) {
-        // Parse "20th jan" or "20 jan" format
+        // Parse "20th jan" or "20 jan" format (with optional year)
         const day = parseInt(match[1]);
         const monthName = match[2].toLowerCase();
         const month = monthMap[monthName];
         if (month === undefined) continue;
         
-        const currentYear = new Date().getFullYear();
-        dueDate = new Date(currentYear, month, day);
-        // If date has passed this year, use next year
-        if (dueDate < new Date()) {
-          dueDate = new Date(currentYear + 1, month, day);
+        let year = new Date().getFullYear();
+        if (hasYear && match[3]) {
+          year = parseInt(match[3]);
+        } else {
+          // If date has passed this year, use next year
+          const testDate = new Date(year, month, day);
+          if (testDate < new Date()) {
+            year = year + 1;
+          }
         }
+        dueDate = new Date(year, month, day);
+      } else if (isoDate) {
+        // Parse YYYY-MM-DD format
+        const year = parseInt(match[1]);
+        const month = parseInt(match[2]) - 1; // JS months are 0-indexed
+        const day = parseInt(match[3]);
+        dueDate = new Date(year, month, day);
+      } else if (isoDateReverse) {
+        // Parse DD-MM-YYYY format
+        const day = parseInt(match[1]);
+        const month = parseInt(match[2]) - 1; // JS months are 0-indexed
+        const year = parseInt(match[3]);
+        dueDate = new Date(year, month, day);
+      } else if (weeksFromMatch !== undefined) {
+        const weeks = parseInt(match[weeksFromMatch]);
+        dueDate = addDays(new Date(), weeks * 7);
+      } else if (monthsFromMatch !== undefined) {
+        const months = parseInt(match[monthsFromMatch]);
+        const today = new Date();
+        dueDate = new Date(today.getFullYear(), today.getMonth() + months, today.getDate());
       } else if (dayName) {
         dueDate = getNextDayOfWeek(match[1]);
       } else if (daysFromMatch !== undefined) {
@@ -442,8 +468,17 @@ async function extractEntitiesFromText(
       } else {
         continue;
       }
+      
+      // Validate date is not too far in the past
+      const today = startOfDay(new Date());
+      const parsedDate = startOfDay(dueDate);
+      if (parsedDate < today) {
+        // If date is in the past, skip it (let AI or user clarify)
+        continue;
+      }
+      
       updates.dueDate = {
-        value: startOfDay(dueDate),
+        value: parsedDate,
         confidence: 0.85,
         source: 'user_input',
       };
@@ -464,6 +499,24 @@ async function extractEntitiesFromText(
     const match = text.match(pattern);
     if (match && !updates.projectId) {
       const projectName = match[1].trim();
+      
+      // Check cache first
+      const cached = erneCache.getCachedProject(organizationId, projectName);
+      if (cached) {
+        console.log(`[ERNE] ✅ Project cache hit: "${projectName}" -> "${cached.name}"`);
+        updates.projectId = {
+          value: cached.id,
+          confidence: 0.8,
+          source: 'user_input',
+        };
+        updates.projectName = {
+          value: cached.name,
+          confidence: 0.8,
+          source: 'user_input',
+        };
+        break;
+      }
+      
       // Try to find project in database
       const project = await prisma.project.findFirst({
         where: {
@@ -476,6 +529,9 @@ async function extractEntitiesFromText(
         select: { id: true, name: true },
       });
       if (project) {
+        // Cache the result
+        erneCache.cacheProject(organizationId, projectName, project.id, project.name);
+        
         updates.projectId = {
           value: project.id,
           confidence: 0.8,
@@ -498,10 +554,49 @@ async function extractEntitiesFromText(
     }
   }
 
-  // Extract priority
-  if (/\b(urgent|asap|immediately|critical)\b/i.test(lowerText)) {
+  // Extract amount/currency (e.g., "₹50000", "$1000", "50000 rupees")
+  const amountPatterns = [
+    /\b(?:rs\.?|rupees?|inr)\s*[:\s]*(\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\b/i, // "Rs. 50000" or "rupees 50000"
+    /\b(\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\s*(?:rs\.?|rupees?|inr)\b/i, // "50000 rupees"
+    /\b[₹$€£](\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\b/i, // "₹50000" or "$1000"
+    /\b(\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\s*(?:lakh|lacs|crore|thousand|k)\b/i, // "5 lakh" or "10 thousand"
+  ];
+
+  for (const pattern of amountPatterns) {
+    const match = text.match(pattern);
+    if (match && !updates.amount) {
+      let amountStr = match[1].replace(/[,\s]/g, ''); // Remove commas and spaces
+      
+      // Handle lakh/crore/thousand multipliers
+      const multiplierMatch = text.match(/\b(\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\s*(lakh|lacs|crore|thousand|k)\b/i);
+      if (multiplierMatch) {
+        const baseAmount = parseFloat(multiplierMatch[1].replace(/[,\s]/g, ''));
+        const unit = multiplierMatch[2].toLowerCase();
+        if (unit === 'lakh' || unit === 'lacs') {
+          amountStr = (baseAmount * 100000).toString();
+        } else if (unit === 'crore') {
+          amountStr = (baseAmount * 10000000).toString();
+        } else if (unit === 'thousand' || unit === 'k') {
+          amountStr = (baseAmount * 1000).toString();
+        }
+      }
+      
+      const amount = parseFloat(amountStr);
+      if (!isNaN(amount) && amount > 0) {
+        updates.amount = {
+          value: amount,
+          confidence: 0.85,
+          source: 'user_input',
+        };
+        break;
+      }
+    }
+  }
+
+  // Extract priority - Enhanced patterns
+  if (/\b(urgent|asap|immediately|critical|high\s+priority|very\s+urgent)\b/i.test(lowerText)) {
     updates.priority = { value: 'high', confidence: 0.9, source: 'inference' };
-  } else if (/\b(low priority|not urgent|whenever)\b/i.test(lowerText)) {
+  } else if (/\b(low priority|not urgent|whenever|can wait|no rush)\b/i.test(lowerText)) {
     updates.priority = { value: 'low', confidence: 0.8, source: 'inference' };
   } else if (!updates.priority) {
     updates.priority = { value: 'medium', confidence: 0.7, source: 'default' };
@@ -525,8 +620,16 @@ async function extractEntitiesFromText(
 
 /**
  * Find user by name (fuzzy matching with prefix handling and case-insensitive matching)
+ * Uses caching to reduce database queries
  */
 async function findUserByName(name: string, organizationId: string) {
+  // Check cache first
+  const cached = erneCache.getCachedUser(organizationId, name);
+  if (cached) {
+    console.log(`[ERNE] ✅ User cache hit: "${name}" -> "${cached.name}"`);
+    return cached;
+  }
+
   const users = await prisma.user.findMany({
     where: {
       organizationId,
@@ -554,6 +657,7 @@ async function findUserByName(name: string, organizationId: string) {
   let match = users.find(u => normalizeName(u.name) === nameLower);
   if (match) {
     console.log(`[ERNE] ✅ Exact name match: "${name}" -> "${match.name}"`);
+    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -565,6 +669,7 @@ async function findUserByName(name: string, organizationId: string) {
   });
   if (match) {
     console.log(`[ERNE] ✅ First name match: "${name}" -> "${match.name}"`);
+    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -577,6 +682,7 @@ async function findUserByName(name: string, organizationId: string) {
     });
     if (match) {
       console.log(`[ERNE] ✅ Last name match: "${name}" -> "${match.name}"`);
+      erneCache.cacheUser(organizationId, name, match.id, match.name);
       return match;
     }
   }
@@ -585,6 +691,7 @@ async function findUserByName(name: string, organizationId: string) {
   match = users.find(u => normalizeName(u.name).includes(nameLower));
   if (match) {
     console.log(`[ERNE] ✅ Contains match: "${name}" -> "${match.name}"`);
+    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -592,6 +699,7 @@ async function findUserByName(name: string, organizationId: string) {
   match = users.find(u => nameLower.includes(normalizeName(u.name)));
   if (match) {
     console.log(`[ERNE] ✅ Reverse contains match: "${name}" -> "${match.name}"`);
+    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -604,6 +712,7 @@ async function findUserByName(name: string, organizationId: string) {
   });
   if (match) {
     console.log(`[ERNE] ✅ Fuzzy match: "${name}" -> "${match.name}"`);
+    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -974,6 +1083,12 @@ async function generateTaskProposalAI(
     console.log('[ERNE] 📝 Description length:', proposal.description.length, 'chars');
     console.log('[ERNE] ✅ Checklist items:', proposal.checklistItems.length);
     console.log('[ERNE] 🎯 Priority:', proposal.priority);
+
+    // Cache the result (only for non-change requests)
+    if (!isChangeRequest) {
+      const inputHash = erneCache.hashInput(userInput);
+      erneCache.cacheAIProposal(inputHash, proposal);
+    }
 
     return proposal;
   } catch (error) {
