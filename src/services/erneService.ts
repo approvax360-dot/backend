@@ -36,6 +36,17 @@ export interface ProcessConversationalResult {
     reason: string;
   };
   aiError?: string | null;
+  errors?: Array<{
+    code: string;
+    message: string;
+    field?: string;
+    recoverable: boolean;
+  }>;
+  warnings?: Array<{
+    code: string;
+    message: string;
+    field?: string;
+  }>;
 }
 
 /**
@@ -113,45 +124,57 @@ export async function processConversationalInput(
     !slotMemory.slots.description.value;
 
   // Generate unified AI proposal
-  let checklistSuggestions: ChecklistItem[] = [];
-  let aiError: string | null = null;
-  if (shouldGenerateProposal) {
-    const proposal = await generateTaskProposalAI(
-      cleanInput,
-      {
-        assigneeName: slotMemory.slots.assigneeName.value,
-        dueDate: slotMemory.slots.dueDate.value,
-        projectName: slotMemory.slots.projectName.value,
-      },
-      isChangeRequest,
-      currentProposal || undefined
-    );
+    let checklistSuggestions: ChecklistItem[] = [];
+    let aiError: string | null = null;
+    const errors: Array<{ code: string; message: string; field?: string; recoverable: boolean }> = [];
+    const warnings: Array<{ code: string; message: string; field?: string }> = [];
+    
+    if (shouldGenerateProposal) {
+      const proposal = await generateTaskProposalAI(
+        cleanInput,
+        {
+          assigneeName: slotMemory.slots.assigneeName.value,
+          dueDate: slotMemory.slots.dueDate.value,
+          projectName: slotMemory.slots.projectName.value,
+        },
+        isChangeRequest,
+        currentProposal || undefined
+      );
 
-    if (proposal) {
-      // Update slots from unified proposal
-      slotMemory.update({
-        title: {
-          value: proposal.title,
-          confidence: 0.9,
-          source: 'inference',
-        },
-        description: {
-          value: proposal.description,
-          confidence: 0.85,
-          source: 'inference',
-        },
-        priority: {
-          value: proposal.priority,
-          confidence: 0.8,
-          source: 'inference',
-        },
-      });
+      if (proposal) {
+        // Update slots from unified proposal
+        slotMemory.update({
+          title: {
+            value: proposal.title,
+            confidence: 0.9,
+            source: 'inference',
+          },
+          description: {
+            value: proposal.description,
+            confidence: 0.85,
+            source: 'inference',
+          },
+          priority: {
+            value: proposal.priority,
+            confidence: 0.8,
+            source: 'inference',
+          },
+        });
 
-      // Convert checklistItems to ChecklistItem[]
+        // Convert checklistItems to ChecklistItem[]
       checklistSuggestions = proposal.checklistItems.map(title => ({ title }));
     } else {
       // AI failed, fallback to pattern-based checklist
       aiError = 'AI proposal generation failed. Using fallback logic.';
+      errors.push({
+        code: 'AI_UNAVAILABLE',
+        message: 'AI analysis is temporarily unavailable. Task will be created using extracted information.',
+        recoverable: true,
+      });
+      warnings.push({
+        code: 'FALLBACK_TO_RULES',
+        message: 'Using rule-based extraction instead of AI analysis',
+      });
       console.warn('[ERNE] AI failed, using pattern-based fallback');
       if (slotMemory.slots.title.value) {
         checklistSuggestions = await generateChecklistItems(
@@ -227,6 +250,29 @@ export async function processConversationalInput(
   const assistantResponse = question || 'Ready to create task';
   slotMemory.addToHistory('assistant', assistantResponse);
 
+  // Add validation warnings
+  if (!slotMemory.slots.assigneeId.value) {
+    warnings.push({
+      code: 'NO_ASSIGNEE',
+      message: 'No assignee specified. Please assign the task to someone.',
+      field: 'assigneeId',
+    });
+  }
+  if (!slotMemory.slots.dueDate.value) {
+    warnings.push({
+      code: 'NO_DUE_DATE',
+      message: 'No due date specified. Please set a due date.',
+      field: 'dueDate',
+    });
+  }
+  if (!slotMemory.slots.description.value || slotMemory.slots.description.value.trim().length < 20) {
+    warnings.push({
+      code: 'SHORT_DESCRIPTION',
+      message: 'Description is short. Consider adding more details.',
+      field: 'description',
+    });
+  }
+
   return {
     sessionId: actualSessionId,
     slots: slotMemory.getState(),
@@ -237,6 +283,8 @@ export async function processConversationalInput(
     conversationHistory: slotMemory.getHistoryForDisplay(),
     dueDateAdjustment,
     aiError,
+    errors: errors.length > 0 ? errors : undefined,
+    warnings: warnings.length > 0 ? warnings : undefined,
   };
 }
 

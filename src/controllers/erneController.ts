@@ -130,6 +130,8 @@ export const processConversational = async (req: AuthRequest, res: Response): Pr
       conversationHistory: result.conversationHistory || [],
       dueDateAdjustment: result.dueDateAdjustment,
       aiError: result.aiError || null,
+      errors: result.errors || [],
+      warnings: result.warnings || [],
     });
   } catch (error: any) {
     console.error('[ERNE Conversational] Processing error:', error);

@@ -8,6 +8,7 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { buildTaskAccessFilter, checkTaskAccess } from '../utils/taskAccessFilter';
+import { differenceInDays, addDays } from 'date-fns';
 import {
   processTaskCompletion,
   processApproval,
@@ -21,6 +22,10 @@ import {
 import {
   initializeReminder,
 } from '../services/reminderService';
+import {
+  recordMomentumSignal,
+  MomentumSignalTypes,
+} from '../services/momentumService';
 import {
   notifyTaskAssigned,
   notifyTaskForwarded,
@@ -471,6 +476,25 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         folder: { select: { id: true, name: true, color: true } },
       },
     });
+
+    await recordMomentumSignal({
+      userId: req.user!.userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.TASK_CREATED,
+      sourceType: 'task',
+      sourceId: task.id,
+      metadata: { approvalType },
+    });
+
+    if (typeof description === 'string' && description.trim().length >= 40) {
+      await recordMomentumSignal({
+        userId: req.user!.userId,
+        organizationId: req.user?.organizationId ?? null,
+        signalType: MomentumSignalTypes.CLEAR_CREATION,
+        sourceType: 'task',
+        sourceId: task.id,
+      });
+    }
 
     // If specific approval type, create manual approvers
     if (approvalType === 'specific' && manualApprovers && Array.isArray(manualApprovers)) {
@@ -1784,6 +1808,14 @@ export const forwardTask = async (req: AuthRequest, res: Response): Promise<void
       },
     });
 
+    await recordMomentumSignal({
+      userId: req.user!.userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.TASK_FORWARDED,
+      sourceType: 'task',
+      sourceId: id,
+    });
+
     // Create comment with instruction if provided
     if (instruction && instruction.trim()) {
       try {
@@ -2680,6 +2712,14 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
         },
       });
 
+      await recordMomentumSignal({
+        userId,
+        organizationId: req.user?.organizationId ?? null,
+        signalType: MomentumSignalTypes.TASK_RESUBMITTED,
+        sourceType: 'task',
+        sourceId: id,
+      });
+
       const updatedTask = await prisma.task.findUnique({
         where: { id },
         include: {
@@ -2755,6 +2795,14 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
         newValue: newStatus,
         description: `Task RESUBMITTED by ${assignee?.name || 'Unknown'} (${assignee?.email || 'N/A'}) for approval by ${rejectedByName}. Status set to ${statusLabel}${dueDateInfo}. ${task.rejectionReason ? `Original feedback: "${task.rejectionReason}"` : ''}`,
       },
+    });
+
+    await recordMomentumSignal({
+      userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.TASK_RESUBMITTED,
+      sourceType: 'task',
+      sourceId: id,
     });
 
     const updatedTask = await prisma.task.findUnique({
@@ -3631,6 +3679,20 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
       });
       }
 
+      if (status === 'in_progress') {
+        const createdAt = new Date(task.createdAt);
+        const hoursSinceCreation = (Date.now() - createdAt.getTime()) / (1000 * 60 * 60);
+        if (!Number.isNaN(hoursSinceCreation) && hoursSinceCreation <= 24) {
+          await recordMomentumSignal({
+            userId: req.user!.userId,
+            organizationId: req.user?.organizationId ?? null,
+            signalType: MomentumSignalTypes.FAST_ACK,
+            sourceType: 'task',
+            sourceId: id,
+          });
+        }
+      }
+
       res.json(updatedTask);
     } else {
       // Status unchanged, return current task
@@ -4138,6 +4200,15 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
       include: {
         user: { select: { id: true, name: true, email: true } },
       },
+    });
+
+    await recordMomentumSignal({
+      userId: req.user!.userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.COMMENT_ADDED,
+      sourceType: 'task',
+      sourceId: id,
+      metadata: { length: content.length },
     });
 
     // Send notifications to task creator and assignee (if not the commenter)
@@ -5635,6 +5706,14 @@ export const requestDueDateChange = async (req: AuthRequest, res: Response): Pro
       },
     });
 
+    await recordMomentumSignal({
+      userId: req.user!.userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.DUE_DATE_REQUESTED,
+      sourceType: 'task',
+      sourceId: id,
+    });
+
     // Notify creator
     const io = req.app.get('io');
     const requester = await prisma.user.findUnique({
@@ -5824,6 +5903,14 @@ export const approveDueDateChangeRequest = async (req: AuthRequest, res: Respons
       },
     });
 
+    await recordMomentumSignal({
+      userId: req.user!.userId,
+      organizationId: req.user?.organizationId ?? null,
+      signalType: MomentumSignalTypes.DUE_DATE_APPROVED,
+      sourceType: 'task',
+      sourceId: id,
+    });
+
     // Notify requester
     const io = req.app.get('io');
     await createNotification({
@@ -5983,8 +6070,6 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
     });
 
     // Filter in JavaScript (same logic as processReminders)
-    console.log(`[Diagnostics] Found ${tasksWithPastReminders.length} tasks with past reminders, now=${now.toISOString()}`);
-    
     const filterStats = {
       total: tasksWithPastReminders.length,
       completed: 0,
@@ -6011,7 +6096,6 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
       const nowDateOnly = new Date(now.getFullYear(), now.getMonth(), now.getDate());
       if (startDateOnly > nowDateOnly) {
         filterStats.startDateFuture++;
-        console.log(`[Diagnostics] Task ${task.id} excluded: startDate ${startDate.toISOString()} > now ${now.toISOString()}`);
         return false;
       }
       
@@ -6021,15 +6105,12 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
         const endDateOnly = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
         if (endDateOnly < nowDateOnly) {
           filterStats.endDatePast++;
-          console.log(`[Diagnostics] Task ${task.id} excluded: endDate ${endDate.toISOString()} < now ${now.toISOString()}`);
           return false;
         }
       }
       filterStats.passed++;
       return true;
     });
-    
-    console.log(`[Diagnostics] Filter stats:`, filterStats);
     
     const tasksNeedingRemindersMapped = tasksNeedingReminders.map(t => ({
       id: t.id,
@@ -6039,8 +6120,6 @@ export const getReminderDiagnostics = async (req: AuthRequest, res: Response): P
       assigneeId: t.assigneeId,
       status: t.status
     }));
-    
-    console.log(`[Diagnostics] Final count: ${tasksNeedingRemindersMapped.length} tasks needing reminders`);
 
     // Group by reminder type
     const byType = allTasksWithReminders.reduce((acc, task) => {
@@ -6476,5 +6555,336 @@ export const getInactiveUsersWithCounts = async (req: AuthRequest, res: Response
   } catch (error: any) {
     console.error('Get inactive users error:', error);
     res.status(500).json({ error: 'Failed to fetch inactive users', details: error.message });
+  }
+};
+
+/**
+ * POST /api/tasks/:id/duplicate
+ * Duplicate a task (and optionally its subtasks) to the same or different project
+ */
+export const duplicateTask = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const {
+      projectId,        // Target project ID (optional, defaults to same project)
+      folderId,         // Target folder ID (optional)
+      includeSubtasks = true,  // Whether to copy subtasks
+      resetDates = false,      // Whether to clear start/due dates
+      resetStatus = true,      // Whether to reset status to 'open'
+    } = req.body;
+
+    const userId = req.user!.userId;
+    const organizationId = req.user!.organizationId;
+
+    // Fetch the original task with all related data
+    const originalTask = await prisma.task.findUnique({
+      where: { id },
+      include: {
+        approvers: {
+          orderBy: { levelOrder: 'asc' },
+        },
+        checklistItems: {
+          orderBy: { createdAt: 'asc' },
+        },
+        subtasks: includeSubtasks ? {
+          include: {
+            checklistItems: {
+              orderBy: { orderIndex: 'asc' },
+            },
+          },
+          orderBy: { orderIndex: 'asc' },
+        } : false,
+        project: {
+          select: { id: true, name: true },
+        },
+        folder: {
+          select: { id: true, name: true },
+        },
+      },
+    });
+
+    if (!originalTask) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check access to original task
+    const accessCheck = await checkTaskAccess(req, id);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ 
+        error: accessCheck.reason || 'Access denied' 
+      });
+      return;
+    }
+
+    // Validate target project if provided
+    let targetProjectId = originalTask.projectId;
+    let targetFolderId = originalTask.folderId;
+
+    if (projectId) {
+      const targetProject = await prisma.project.findUnique({
+        where: { id: projectId },
+        select: { id: true, organizationId: true },
+      });
+
+      if (!targetProject) {
+        res.status(404).json({ error: 'Target project not found' });
+        return;
+      }
+
+      if (targetProject.organizationId !== organizationId) {
+        res.status(403).json({ error: 'Target project belongs to a different organization' });
+        return;
+      }
+
+      targetProjectId = projectId;
+
+      // Validate folder if provided
+      if (folderId) {
+        const targetFolder = await prisma.taskFolder.findUnique({
+          where: { id: folderId },
+          select: { id: true, projectId: true },
+        });
+
+        if (!targetFolder) {
+          res.status(404).json({ error: 'Target folder not found' });
+          return;
+        }
+
+        if (targetFolder.projectId !== targetProjectId) {
+          res.status(400).json({ error: 'Target folder does not belong to the target project' });
+          return;
+        }
+
+        targetFolderId = folderId;
+      } else {
+        // If project changed but no folder specified, clear folder
+        targetFolderId = null;
+      }
+    }
+
+    // Calculate smart relative due date if resetDates is false
+    const calculateNewDueDate = (): Date | null => {
+      if (resetDates || !originalTask.dueDate || !originalTask.createdAt) {
+        return null;
+      }
+
+      const daysOffset = differenceInDays(originalTask.dueDate, originalTask.createdAt);
+      const today = new Date();
+      const newDueDate = addDays(today, daysOffset);
+
+      // If calculated date is in the past, clear it
+      if (newDueDate < today) {
+        return null;
+      }
+
+      // Cap at 180 days (6 months) if offset is too large
+      if (daysOffset > 180) {
+        return addDays(today, 180);
+      }
+
+      return newDueDate;
+    };
+
+    // Calculate smart relative start date if resetDates is false
+    const calculateNewStartDate = (): Date | null => {
+      if (resetDates || !originalTask.startDate || !originalTask.createdAt) {
+        return null;
+      }
+
+      const daysOffset = differenceInDays(originalTask.startDate, originalTask.createdAt);
+      const today = new Date();
+      const newStartDate = addDays(today, daysOffset);
+
+      // If calculated date is in the past, clear it
+      if (newStartDate < today) {
+        return null;
+      }
+
+      // Cap at 180 days if offset is too large
+      if (daysOffset > 180) {
+        return addDays(today, 180);
+      }
+
+      return newStartDate;
+    };
+
+    // Use transaction to ensure all-or-nothing duplication
+    const duplicatedTask = await prisma.$transaction(async (tx) => {
+      // Create the duplicated task
+      // Build task data object, omitting undefined/null optional fields to avoid Prisma validation issues
+      const taskData: any = {
+        title: `${originalTask.title} (Copy)`,
+        description: originalTask.description,
+        creatorId: userId,
+        approvalType: originalTask.approvalType,
+        status: resetStatus ? 'open' : originalTask.status,
+        recurrenceActive: false,
+        reminderCount: 0,
+        // duplicatedFromTaskId: id,  // TODO: Re-enable after Prisma client recognizes this field
+      };
+
+      // Add optional fields only if they have values
+      if (originalTask.assigneeType) taskData.assigneeType = originalTask.assigneeType;
+      if (originalTask.assigneeId) taskData.assigneeId = originalTask.assigneeId;
+      if (originalTask.departmentId) taskData.departmentId = originalTask.departmentId;
+      if (targetProjectId) taskData.projectId = targetProjectId;
+      if (targetFolderId) taskData.folderId = targetFolderId;
+      if (originalTask.amount) taskData.amount = originalTask.amount;
+      if (originalTask.approvalTemplateId) taskData.approvalTemplateId = originalTask.approvalTemplateId;
+      if (!resetStatus && originalTask.statusId) taskData.statusId = originalTask.statusId;
+      if (originalTask.priority) taskData.priority = originalTask.priority;
+      if (originalTask.flagId) taskData.flagId = originalTask.flagId;
+      
+      const newStartDate = calculateNewStartDate();
+      if (newStartDate) taskData.startDate = newStartDate;
+      
+      const newDueDate = calculateNewDueDate();
+      if (newDueDate) taskData.dueDate = newDueDate;
+
+      const newTask = await tx.task.create({
+        data: taskData,
+      });
+
+      // Copy approvers (reset their status to pending)
+      if (originalTask.approvers.length > 0) {
+        await tx.taskApprover.createMany({
+          data: originalTask.approvers.map((approver) => ({
+            taskId: newTask.id,
+            levelOrder: approver.levelOrder,
+            approverUserId: approver.approverUserId,
+            status: 'pending',
+            actionAt: null,
+          })),
+        });
+      }
+
+      // Copy checklist items
+      if (originalTask.checklistItems.length > 0) {
+        await tx.checklistItem.createMany({
+          data: originalTask.checklistItems.map((item) => ({
+            taskId: newTask.id,
+            userId: userId, // Current user becomes the creator
+            assigneeId: item.assigneeId,
+            title: item.title,
+            description: item.description,
+            completed: false, // Reset completion status
+            completedAt: null,
+            completedBy: null,
+            // Note: ChecklistItem doesn't have orderIndex field
+          })),
+        });
+      }
+
+      // Copy subtasks if requested
+      if (includeSubtasks && originalTask.subtasks.length > 0) {
+        for (const originalSubtask of originalTask.subtasks) {
+          // Calculate subtask dates
+          let subtaskStartDate: Date | null = null;
+          let subtaskDueDate: Date | null = null;
+
+          if (!resetDates && originalSubtask.startDate && originalSubtask.createdAt) {
+            const daysOffset = differenceInDays(originalSubtask.startDate, originalSubtask.createdAt);
+            const today = new Date();
+            const newStartDate = addDays(today, daysOffset);
+            if (newStartDate >= today && daysOffset <= 180) {
+              subtaskStartDate = newStartDate;
+            }
+          }
+
+          if (!resetDates && originalSubtask.dueDate && originalSubtask.createdAt) {
+            const daysOffset = differenceInDays(originalSubtask.dueDate, originalSubtask.createdAt);
+            const today = new Date();
+            const newDueDate = addDays(today, daysOffset);
+            if (newDueDate >= today && daysOffset <= 180) {
+              subtaskDueDate = newDueDate;
+            }
+          }
+
+          const newSubtask = await tx.subtask.create({
+            data: {
+              parentTaskId: newTask.id,
+              title: originalSubtask.title,
+              description: originalSubtask.description,
+              status: 'pending', // Reset to pending
+              priority: originalSubtask.priority,
+              assigneeId: originalSubtask.assigneeId,
+              createdById: userId,
+              organizationId: organizationId || undefined,
+              startDate: subtaskStartDate,
+              dueDate: subtaskDueDate,
+              estimatedHours: originalSubtask.estimatedHours,
+              actualHours: null, // Reset actual hours
+              orderIndex: originalSubtask.orderIndex,
+              completedAt: null, // Reset completion
+            },
+          });
+
+          // Copy subtask checklist items
+          if (originalSubtask.checklistItems && originalSubtask.checklistItems.length > 0) {
+            await tx.subtaskChecklistItem.createMany({
+              data: originalSubtask.checklistItems.map((item) => ({
+                subtaskId: newSubtask.id,
+                createdById: userId,
+                assigneeId: item.assigneeId,
+                title: item.title,
+                description: item.description,
+                completed: false, // Reset completion
+                completedAt: null,
+                completedBy: null,
+                orderIndex: item.orderIndex,
+              })),
+            });
+          }
+        }
+      }
+
+      // Fetch the created task with relations for response
+      return await tx.task.findUnique({
+        where: { id: newTask.id },
+        include: {
+          creator: { select: { id: true, name: true, email: true } },
+          assignee: { select: { id: true, name: true, email: true } },
+          department: { select: { id: true, name: true } },
+          project: { select: { id: true, name: true } },
+          folder: { select: { id: true, name: true } },
+          // duplicatedFromTask: {
+          //   select: { id: true, title: true },
+          // },  // TODO: Re-enable after Prisma client recognizes duplicatedFromTaskId
+          approvers: {
+            include: {
+              approver: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { levelOrder: 'asc' },
+          },
+          checklistItems: {
+            include: {
+              assignee: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { createdAt: 'asc' },
+          },
+          subtasks: includeSubtasks ? {
+            include: {
+              assignee: { select: { id: true, name: true, email: true } },
+              checklistItems: {
+                orderBy: { orderIndex: 'asc' },
+              },
+            },
+            orderBy: { orderIndex: 'asc' },
+          } : false,
+        },
+      });
+    });
+
+    res.status(201).json({
+      message: 'Task duplicated successfully',
+      task: duplicatedTask,
+    });
+  } catch (error: any) {
+    console.error('Error duplicating task:', error);
+    res.status(500).json({ 
+      error: 'Failed to duplicate task',
+      details: process.env.NODE_ENV === 'development' ? error.message : undefined,
+    });
   }
 };

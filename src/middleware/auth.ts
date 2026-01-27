@@ -23,7 +23,12 @@ export const authenticate = async (
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'No token provided' });
+      res.status(401).json({ 
+        error: 'No token provided',
+        message: 'This endpoint requires authentication. Please include a Bearer token in the Authorization header.',
+        hint: 'Format: Authorization: Bearer <your-token>',
+        help: 'Get your token by logging in at POST /api/auth/login'
+      });
       return;
     }
 

@@ -45,6 +45,7 @@ import {
   getInactiveUsersWithCounts,
   addOrOverrideApprovers,
   adminOverrideApproval,
+  duplicateTask,
 } from '../controllers/taskController';
 import {
   getChecklistItems,
@@ -165,6 +166,7 @@ router.post('/:id/complete', completeTask);
 router.post('/:id/approve', approveTask);
 router.post('/:id/reject', rejectTask);
 router.post('/:id/resubmit', resubmitTask);
+router.post('/:id/duplicate', duplicateTask);
 router.post('/:id/comments', addComment);
 router.post('/:id/comments/mentions', notifyMentions);
 router.post('/:id/acknowledge-reminder', acknowledgeReminder);

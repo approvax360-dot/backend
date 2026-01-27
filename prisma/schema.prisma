@@ -95,6 +95,10 @@ model User {
   dueDateChangeRequestsRequested DueDateChangeRequest[] @relation("DueDateChangeRequestRequester")
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
+  // Momentum OS Relations
+  momentumSignals MomentumSignal[]
+  momentumBadges  MomentumBadge[]
+
   // Subtask Relations
   assignedSubtasks     Subtask[]                @relation("SubtaskAssignee")
   createdSubtasks      Subtask[]                @relation("SubtaskCreator")
@@ -1205,6 +1209,43 @@ model Notification {
 }
 
 // ============================================
+// Momentum OS Models
+// ============================================
+
+model MomentumSignal {
+  id             String        @id @default(uuid()) @map("_id")
+  userId         String
+  user           User          @relation(fields: [userId], references: [id])
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  signalType     String
+  weight         Float         @default(1)
+  sourceType     String?
+  sourceId       String?
+  metadata       String?
+  createdAt      DateTime      @default(now())
+
+  @@index([userId, createdAt])
+  @@index([organizationId, createdAt])
+  @@map("momentum_signals")
+}
+
+model MomentumBadge {
+  id          String   @id @default(uuid()) @map("_id")
+  userId      String
+  user        User     @relation(fields: [userId], references: [id])
+  badgeKey    String
+  badgeName   String
+  earnedAt    DateTime @default(now())
+  lastShownAt DateTime?
+  metadata    String?
+
+  @@unique([userId, badgeKey])
+  @@index([userId, earnedAt])
+  @@map("momentum_badges")
+}
+
+// ============================================
 // Permission System
 // ============================================
 
@@ -1282,6 +1323,7 @@ model Organization {
   broadcastMessages    BroadcastMessage[]
   infoDeskItems        InfoDeskItem[]
   subtasks             Subtask[]
+  momentumSignals      MomentumSignal[]
   
   @@index([status])
   @@index([plan])

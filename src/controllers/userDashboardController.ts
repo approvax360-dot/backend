@@ -12,13 +12,23 @@ const buildUserTaskFilter = (userId: string) => ({
 });
 
 /**
+ * Helper function to check if a user is the next approver in line
+ * (i.e., all previous approvers with lower levelOrder have status 'approved')
+ */
+const isNextApprover = (userApproval: { levelOrder: number; status: string }, allApprovers: Array<{ levelOrder: number; status: string }>): boolean => {
+  const previousApprovers = allApprovers.filter(
+    (a) => a.levelOrder < userApproval.levelOrder
+  );
+  return previousApprovers.every((a) => a.status === 'approved');
+};
+
+/**
  * GET /api/user-dashboard/sla-summary
  * Get SLA summary for current user's tasks
  */
 export const getUserSlaSummary = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching SLA summary for userId:', userId);
     const today = startOfDay(new Date());
     const todayEnd = endOfDay(new Date());
     
@@ -81,8 +91,6 @@ export const getUserSlaSummary = async (req: AuthRequest, res: Response): Promis
         },
       }),
     ]);
-
-    console.log('[UserDashboard] Counts:', { createdToday, approvedToday, completedToday, totalTasks });
 
     // Calculate average approval turnaround for user's tasks (as approver)
     // Note: TaskApprover doesn't have createdAt/updatedAt, only actionAt
@@ -153,7 +161,6 @@ export const getUserSlaSummary = async (req: AuthRequest, res: Response): Promis
 export const getUserOpenBeyondSla = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching open beyond SLA for userId:', userId);
     const slaThreshold = subDays(new Date(), 2); // Default 2 days
 
     const tasks = await prisma.task.findMany({
@@ -166,7 +173,7 @@ export const getUserOpenBeyondSla = async (req: AuthRequest, res: Response): Pro
             ],
           },
           {
-            status: 'open',
+            status: { in: ['open', 'in_progress'] },
             createdAt: { lt: slaThreshold },
           },
         ],
@@ -178,8 +185,6 @@ export const getUserOpenBeyondSla = async (req: AuthRequest, res: Response): Pro
       },
       orderBy: { createdAt: 'asc' },
     });
-
-    console.log('[UserDashboard] Open beyond SLA tasks found:', tasks.length);
 
     res.json({
       count: tasks.length,
@@ -206,9 +211,8 @@ export const getUserOpenBeyondSla = async (req: AuthRequest, res: Response): Pro
 export const getUserOverdue = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching overdue tasks for userId:', userId);
     const now = new Date();
-    const slaThreshold = startOfDay(subDays(now, 3));
+    const threeDaysAgo = startOfDay(subDays(now, 3));
 
     const tasks = await prisma.task.findMany({
       where: {
@@ -221,19 +225,10 @@ export const getUserOverdue = async (req: AuthRequest, res: Response): Promise<v
           },
           {
             OR: [
-              {
-                status: 'overdue',
-                OR: [
-                  { dueDate: { not: null, lt: slaThreshold } },
-                  { dueDate: null, createdAt: { lt: slaThreshold } },
-                ],
-              },
+              { status: 'overdue' },
               {
                 status: { in: ['open', 'in_progress', 'pending_approval'] },
-                OR: [
-                  { dueDate: { not: null, lt: slaThreshold } },
-                  { dueDate: null, createdAt: { lt: slaThreshold } },
-                ],
+                dueDate: { not: null, lt: threeDaysAgo },
               },
             ],
           },
@@ -247,20 +242,18 @@ export const getUserOverdue = async (req: AuthRequest, res: Response): Promise<v
       orderBy: { dueDate: 'asc' },
     });
 
+    // Filter: overdue by more than 3 days (only tasks with dueDate)
     const filteredTasks = tasks.filter((task) => {
-      const dueDate = task.dueDate || task.createdAt;
-      const overdueBy = differenceInDays(now, dueDate);
+      if (!task.dueDate) return false; // Skip tasks without due date
+      const overdueBy = differenceInDays(now, task.dueDate);
       return overdueBy > 3;
     });
-
-    console.log('[UserDashboard] Overdue tasks found:', filteredTasks.length);
 
     res.json({
       count: filteredTasks.length,
       slaDays: 3,
       tasks: filteredTasks.map((task) => {
-        const dueDate = task.dueDate || task.createdAt;
-        const overdueBy = differenceInDays(now, dueDate);
+        const overdueBy = differenceInDays(now, task.dueDate!);
         return {
           id: task.id,
           title: task.title,
@@ -286,7 +279,6 @@ export const getUserOverdue = async (req: AuthRequest, res: Response): Promise<v
 export const getUserPendingApprovals = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching pending approvals for userId:', userId);
     const now = new Date();
     
     const approvals = await prisma.taskApprover.findMany({
@@ -308,13 +300,36 @@ export const getUserPendingApprovals = async (req: AuthRequest, res: Response): 
           include: {
             creator: { select: { id: true, name: true, email: true } },
             assignee: { select: { id: true, name: true, email: true } },
+            approvers: {
+              orderBy: { levelOrder: 'asc' },
+              select: {
+                id: true,
+                levelOrder: true,
+                status: true,
+                approverUserId: true,
+              },
+            },
           },
         },
       },
     });
 
+    // Filter: only show if user is next in line
+    const filteredApprovals = approvals.filter((approval) => {
+      if (!approval.task || !approval.task.approvers) {
+        return false;
+      }
+      
+      const isNext = isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.task.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      
+      return isNext;
+    });
+
     // Sort by task creation date (oldest first) in memory
-    approvals.sort((a, b) => {
+    filteredApprovals.sort((a, b) => {
       if (!a.task || !b.task) return 0;
       return a.task.createdAt.getTime() - b.task.createdAt.getTime();
     });
@@ -325,22 +340,30 @@ export const getUserPendingApprovals = async (req: AuthRequest, res: Response): 
       moreThan3Days: 0,
     };
 
-    approvals.forEach((approval) => {
+    // Helper function to get the date when approval was actually requested
+    const getPendingSince = (task: any): Date => {
+      // Use task.updatedAt when status is pending_approval (when it entered approval queue)
+      // This is more accurate than using task.createdAt which could be weeks/months old
+      if (task.status === 'pending_approval') {
+        return task.updatedAt;
+      }
+      // Fall back to createdAt for completed tasks that are still in approval
+      return task.createdAt;
+    };
+
+    filteredApprovals.forEach((approval) => {
       if (!approval.task) return;
-      // Use task creation date as the pending since date
-      const pendingSince = approval.task.createdAt;
+      const pendingSince = getPendingSince(approval.task);
       const daysPending = differenceInDays(now, pendingSince);
       if (daysPending < 1) breakdown.lessThan1Day++;
       else if (daysPending <= 3) breakdown.oneToThreeDays++;
       else breakdown.moreThan3Days++;
     });
 
-    console.log('[UserDashboard] Pending approvals found:', approvals.length);
-
     // Filter out any approvals with missing tasks
-    const validApprovals = approvals.filter(a => a.task);
+    const validApprovals = filteredApprovals.filter(a => a.task);
 
-    res.json({
+    const response = {
       total: validApprovals.length,
       breakdown,
       pendingWithWhom: [{
@@ -349,16 +372,21 @@ export const getUserPendingApprovals = async (req: AuthRequest, res: Response): 
         approverRole: req.user!.role || 'User',
         pendingCount: validApprovals.length,
         longestPending: validApprovals.length > 0
-          ? differenceInDays(now, validApprovals[0].task.createdAt)
+          ? differenceInDays(now, getPendingSince(validApprovals[0].task))
           : 0,
       }],
-      items: validApprovals.map((a) => ({
-        id: a.task.id,
-        title: a.task.title,
-        createdAt: a.task.createdAt.toISOString(),
-        daysPending: differenceInDays(now, a.task.createdAt),
-      })),
-    });
+      items: validApprovals.map((a) => {
+        const pendingSince = getPendingSince(a.task);
+        return {
+          id: a.task.id,
+          title: a.task.title,
+          createdAt: a.task.createdAt.toISOString(),
+          daysPending: differenceInDays(now, pendingSince),
+        };
+      }),
+    };
+
+    res.json(response);
   } catch (error: any) {
     console.error('Error fetching user pending approvals:', error);
     console.error('Error stack:', error.stack);
@@ -374,7 +402,6 @@ export const getUserPendingApprovals = async (req: AuthRequest, res: Response): 
 export const getUserPendingDocs = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching pending documents for userId:', userId);
     const now = new Date();
     
     const docApprovals = await prisma.documentApprover.findMany({
@@ -395,32 +422,69 @@ export const getUserPendingDocs = async (req: AuthRequest, res: Response): Promi
         document: {
           include: {
             createdBy: { select: { id: true, name: true, email: true } },
+            approvers: {
+              orderBy: { levelOrder: 'asc' },
+              select: {
+                id: true,
+                levelOrder: true,
+                status: true,
+                approverUserId: true,
+              },
+            },
           },
         },
       },
     });
 
+    // Filter: only show if user is next in line
+    const filteredDocApprovals = docApprovals.filter((approval) => {
+      if (!approval.document || !approval.document.approvers) return false;
+      
+      const isNext = isNextApprover(
+        { levelOrder: approval.levelOrder, status: approval.status },
+        approval.document.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
+      );
+      
+      return isNext;
+    });
+
     // Sort by document creation date (oldest first) in memory
-    docApprovals.sort((a, b) => {
+    filteredDocApprovals.sort((a, b) => {
       if (!a.document || !b.document) return 0;
       return a.document.createdAt.getTime() - b.document.createdAt.getTime();
     });
 
-    // Filter out any approvals with missing documents or missing createdAt
-    const validDocApprovals = docApprovals.filter(a => a.document && a.document.createdAt);
+    // Filter out any approvals with missing documents
+    const validDocApprovals = filteredDocApprovals.filter(a => a.document);
 
-    console.log('[UserDashboard] Pending documents found:', validDocApprovals.length);
+    // Helper function to get the date when document approval was actually requested
+    const getDocumentPendingSince = (document: any): Date => {
+      // Use submittedAt if available (when document was submitted for approval)
+      if (document.submittedAt) {
+        return document.submittedAt;
+      }
+      // Fall back to updatedAt when status is submitted (when it entered approval queue)
+      if (document.status === 'submitted') {
+        return document.updatedAt;
+      }
+      // Last resort: use createdAt
+      return document.createdAt;
+    };
+
 
     res.json({
       count: validDocApprovals.length,
-      documents: validDocApprovals.map((approval) => ({
-        id: approval.document.id,
-        documentName: approval.document.title,
-        pendingWith: req.user!.name || 'You',
-        pendingWithRole: req.user!.role || 'User',
-        daysPending: differenceInDays(now, approval.document.createdAt),
-        createdAt: approval.document.createdAt.toISOString(),
-      })),
+      documents: validDocApprovals.map((approval) => {
+        const pendingSince = getDocumentPendingSince(approval.document);
+        return {
+          id: approval.document.id,
+          documentName: approval.document.title,
+          pendingWith: req.user!.name || 'You',
+          pendingWithRole: req.user!.role || 'User',
+          daysPending: differenceInDays(now, pendingSince),
+          createdAt: approval.document.createdAt.toISOString(),
+        };
+      }),
     });
   } catch (error: any) {
     console.error('Error fetching user pending documents:', error);
@@ -437,7 +501,6 @@ export const getUserPendingDocs = async (req: AuthRequest, res: Response): Promi
 export const getUserResubmissionTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching resubmission tasks for userId:', userId);
 
     const tasks = await prisma.task.findMany({
       where: {
@@ -459,10 +522,8 @@ export const getUserResubmissionTasks = async (req: AuthRequest, res: Response):
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
       },
-      orderBy: { updatedAt: 'desc' },
+      orderBy: { updatedAt: 'desc'       },
     });
-
-    console.log('[UserDashboard] Resubmission tasks found:', tasks.length);
 
     res.json({
       items: tasks.map((task) => ({
@@ -486,7 +547,6 @@ export const getUserResubmissionTasks = async (req: AuthRequest, res: Response):
 export const getUserUnacknowledgedReminders = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching unacknowledged reminders for userId:', userId);
     const now = new Date();
 
     const tasks = await prisma.task.findMany({
@@ -527,7 +587,6 @@ export const getUserUnacknowledgedReminders = async (req: AuthRequest, res: Resp
       };
     }).filter(Boolean);
 
-    console.log('[UserDashboard] Unacknowledged reminders found:', items.length);
 
     res.json({
       items,
@@ -546,7 +605,6 @@ export const getUserUnacknowledgedReminders = async (req: AuthRequest, res: Resp
 export const getUserTasksNotTouched = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    console.log('[UserDashboard] Fetching tasks not touched for userId:', userId);
     const oneWeekAgo = subDays(new Date(), 7);
     
     const allTasks = await prisma.task.findMany({
@@ -645,7 +703,6 @@ export const getUserTasksNotTouched = async (req: AuthRequest, res: Response): P
 
     tasksNotTouched.sort((a, b) => b.daysSinceTouch - a.daysSinceTouch);
 
-    console.log('[UserDashboard] Tasks not touched found:', tasksNotTouched.length, 'out of', allTasks.length, 'total tasks');
 
     res.json({
       count: tasksNotTouched.length,

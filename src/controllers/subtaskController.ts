@@ -338,13 +338,15 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // If trying to start or mark in-progress, check dependencies
+    // If trying to start or complete, check dependencies
     if (status && (status === 'in_progress' || status === 'completed')) {
       const { canStart, blockedBy, reason } = await canSubtaskStart(id);
-      
-      if (!canStart && status === 'in_progress') {
-        res.status(400).json({ 
-          error: 'Cannot start subtask. It is blocked.',
+
+      if (!canStart) {
+        res.status(400).json({
+          error: status === 'completed'
+            ? 'Cannot complete subtask. It is blocked.'
+            : 'Cannot start subtask. It is blocked.',
           blockedBy,
           reason
         });

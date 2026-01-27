@@ -4,6 +4,7 @@ import {
   notifyApprovalRequired,
   notifyTaskCompleted,
 } from './notificationService';
+import { recordMomentumSignal, MomentumSignalTypes } from './momentumService';
 
 /**
  * Match an approval template based on conditionJson
@@ -405,6 +406,13 @@ export const processApproval = async (
     await prisma.task.update({
       where: { id: taskId },
       data: { status: 'completed' },
+    });
+
+    await recordMomentumSignal({
+      userId: approverUserId,
+      signalType: MomentumSignalTypes.TASK_COMPLETED,
+      sourceType: 'task',
+      sourceId: taskId,
     });
 
     // Send notification to creator

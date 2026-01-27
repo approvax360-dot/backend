@@ -45,6 +45,7 @@ import uploadRoutes from './routes/upload';
 import broadcastRoutes from './routes/broadcasts';
 import infodeskRoutes from './routes/infodesk';
 import erneRoutes from './routes/erne';
+import momentumRoutes from './routes/momentum';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -359,6 +360,32 @@ app.get('/health', (req, res) => {
   res.json({ status: 'OK', timestamp: new Date().toISOString() });
 });
 
+// API root endpoint
+app.get('/api', (req, res) => {
+  res.json({
+    message: 'ApprovaX360 API',
+    version: '1.0.0',
+    status: 'running',
+    timestamp: new Date().toISOString(),
+    endpoints: {
+      health: 'GET /api/health',
+      routes: 'GET /api/routes',
+      auth: {
+        login: 'POST /api/auth/login',
+        signup: 'POST /api/auth/signup',
+      },
+      tasks: 'GET /api/tasks',
+      dashboard: 'GET /api/dashboard',
+      momentum: 'GET /api/momentum/health (public), GET /api/momentum/me, GET /api/momentum/diagnostic',
+    },
+  });
+});
+
+// API health check endpoint
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'OK', timestamp: new Date().toISOString() });
+});
+
 // CORS test endpoint - simple GET to verify CORS works
 app.get('/api/test-cors', (req, res) => {
   const origin = req.headers.origin;
@@ -512,6 +539,7 @@ app.use('/api/upload', uploadRoutes);
 app.use('/api/broadcasts', broadcastRoutes);
 app.use('/api/infodesk', infodeskRoutes);
 app.use('/api/erne', erneRoutes);
+app.use('/api/momentum', momentumRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -562,7 +590,6 @@ app.use('*', (req, res) => {
     return res.status(204).end();
   }
   
-  console.log(`[404] Route not found: ${req.method} ${req.originalUrl}`);
   const availableRoutes = [
     'GET /',
     'GET /health',
