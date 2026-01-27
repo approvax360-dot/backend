@@ -6821,10 +6821,14 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
           });
 
           // Copy subtask checklist items
-          // Type guard: check if checklistItems exists (it will when includeSubtasks is true)
-          if ('checklistItems' in originalSubtask && originalSubtask.checklistItems && originalSubtask.checklistItems.length > 0) {
+          // Type guard: check if checklistItems exists and is an array (it will when includeSubtasks is true)
+          const subtaskChecklistItems = 'checklistItems' in originalSubtask 
+            ? (originalSubtask as any).checklistItems 
+            : null;
+          
+          if (subtaskChecklistItems && Array.isArray(subtaskChecklistItems) && subtaskChecklistItems.length > 0) {
             await tx.subtaskChecklistItem.createMany({
-              data: originalSubtask.checklistItems.map((item: {
+              data: subtaskChecklistItems.map((item: {
                 id: string;
                 assigneeId: string | null;
                 title: string;
