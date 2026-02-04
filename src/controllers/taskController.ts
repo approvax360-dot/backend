@@ -536,7 +536,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, departmentId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search } = req.query;
+    const { status, assigneeId, creatorId, projectId, folderId, departmentId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search, meMode } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
@@ -585,6 +585,44 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
 
     // Initialize AND array for complex filters
     const additionalFilters: any[] = [];
+
+    // Handle Me Mode - filter tasks assigned to or created by current user
+    // This must be done before pagination to get correct counts
+    if (isQueryParamTrue(meMode) && req.user?.userId) {
+      // If meMode is true, filter to show only tasks where user is assignee OR creator
+      // Don't override existing assigneeId/creatorId filters if they're set to different users
+      if (!assigneeId && !creatorId) {
+        // No existing filters - add OR condition for meMode
+        additionalFilters.push({
+          OR: [
+            { assigneeId: req.user.userId },
+            { creatorId: req.user.userId }
+          ]
+        });
+      } else if (assigneeId && assigneeId === req.user.userId) {
+        // Already filtering by assigneeId = current user, but need to also include creator
+        // Replace assigneeId filter with OR condition
+        delete where.assigneeId;
+        additionalFilters.push({
+          OR: [
+            { assigneeId: req.user.userId },
+            { creatorId: req.user.userId }
+          ]
+        });
+      } else if (creatorId && creatorId === req.user.userId) {
+        // Already filtering by creatorId = current user, but need to also include assignee
+        // Replace creatorId filter with OR condition
+        delete where.creatorId;
+        additionalFilters.push({
+          OR: [
+            { assigneeId: req.user.userId },
+            { creatorId: req.user.userId }
+          ]
+        });
+      }
+      // If assigneeId or creatorId is set to a different user, meMode is ignored
+      // (user explicitly filtered to another user's tasks)
+    }
 
     // Handle search query - search in title, description, and assignee name
     if (search && typeof search === 'string' && search.trim().length > 0) {
@@ -1985,6 +2023,21 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
         });
         return;
       }
+      
+      // 6. Check if all subtasks are completed and task requires approval
+      // If so, require subtask review before submission
+      const allSubtasksCompleted = updatedSubtasks.every(s => s.status === 'completed');
+      if (allSubtasksCompleted && task.approvalType && task.approvalType !== 'none') {
+        if (!task.subtasksReviewed) {
+          res.status(400).json({
+            error: 'Cannot submit for approval: Subtasks must be reviewed first',
+            message: 'Please review all completed subtasks before submitting for approval. Use the "Review Subtasks" action to mark them as reviewed.',
+            requiresReview: true,
+            allSubtasksCompleted: true
+          });
+          return;
+        }
+      }
     }
 
     // Get old status before completion
@@ -2027,6 +2080,108 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
   } catch (error: any) {
     console.error('Complete task error:', error);
     res.status(500).json({ error: 'Failed to complete task' });
+  }
+};
+
+/**
+ * Review subtasks - allows task owner to mark subtasks as reviewed before submission
+ */
+export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const userId = req.user!.userId;
+
+    const task = await prisma.task.findUnique({
+      where: { id },
+      include: { 
+        subtasks: {
+          select: {
+            id: true,
+            title: true,
+            status: true
+          }
+        }
+      }
+    });
+
+    if (!task) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    // Check if user is the task assignee (owner)
+    if (task.assigneeId !== userId) {
+      res.status(403).json({ error: 'Only task assignee can review subtasks' });
+      return;
+    }
+
+    // Check if task has subtasks
+    if (!task.subtasks || task.subtasks.length === 0) {
+      res.status(400).json({ 
+        error: 'Task has no subtasks to review' 
+      });
+      return;
+    }
+
+    // Check if all subtasks are completed
+    const allCompleted = task.subtasks.every(s => s.status === 'completed');
+    if (!allCompleted) {
+      const incompleteCount = task.subtasks.filter(s => s.status !== 'completed').length;
+      res.status(400).json({ 
+        error: 'Cannot review: All subtasks must be completed first',
+        incompleteCount,
+        message: `${incompleteCount} subtask(s) are not yet completed. Please wait for all subtasks to be completed before reviewing.`
+      });
+      return;
+    }
+
+    // Mark subtasks as reviewed
+    const updatedTask = await prisma.task.update({
+      where: { id },
+      data: {
+        subtasksReviewed: true,
+        subtasksReviewedAt: new Date(),
+        subtasksReviewedBy: userId
+      },
+      include: {
+        subtasks: {
+          select: {
+            id: true,
+            title: true,
+            status: true
+          }
+        },
+        subtasksReviewedByUser: {
+          select: {
+            id: true,
+            name: true,
+            email: true
+          }
+        }
+      }
+    });
+
+    // Create activity log entry
+    await prisma.taskActivity.create({
+      data: {
+        taskId: id,
+        userId: userId,
+        action: 'subtasks_reviewed',
+        fieldName: 'subtasksReviewed',
+        oldValue: 'false',
+        newValue: 'true',
+        description: `All ${task.subtasks.length} subtask(s) reviewed by task owner`,
+      },
+    });
+
+    res.json({ 
+      success: true, 
+      message: 'Subtasks reviewed successfully',
+      task: updatedTask 
+    });
+  } catch (error: any) {
+    console.error('Review subtasks error:', error);
+    res.status(500).json({ error: 'Failed to review subtasks' });
   }
 };
 
@@ -6908,6 +7063,140 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
     res.status(500).json({ 
       error: 'Failed to duplicate task',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined,
+    });
+  }
+};
+
+/**
+ * Cleanup duplicate recurring task instances created today
+ * Admin-only operation
+ * Removes duplicate instances that were created due to server restarts
+ */
+export const cleanupDuplicateInstances = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    // Only admin can cleanup duplicates
+    if (req.user?.role !== 'admin') {
+      res.status(403).json({ error: 'Access denied: Admin only' });
+      return;
+    }
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+
+    // Find all recurring task instances created today
+    // Instances have parentTaskId set (they're children of recurring tasks)
+    const instancesCreatedToday = await prisma.task.findMany({
+      where: {
+        parentTaskId: { not: null }, // Only child instances
+        createdAt: {
+          gte: today,
+          lt: tomorrow,
+        },
+      },
+      select: {
+        id: true,
+        parentTaskId: true,
+        startDate: true,
+        createdAt: true,
+        title: true,
+      },
+      orderBy: {
+        createdAt: 'asc', // Oldest first
+      },
+    });
+
+    if (instancesCreatedToday.length === 0) {
+      res.json({
+        success: true,
+        message: 'No duplicate instances found created today',
+        deleted: 0,
+        kept: 0,
+        details: [],
+      });
+      return;
+    }
+
+    // Group by parentTaskId + startDate (normalized to date only)
+    const groups = new Map<string, typeof instancesCreatedToday>();
+    
+    for (const instance of instancesCreatedToday) {
+      if (!instance.parentTaskId || !instance.startDate) continue;
+      
+      // Normalize startDate to date only (ignore time)
+      const startDate = new Date(instance.startDate);
+      startDate.setHours(0, 0, 0, 0);
+      const key = `${instance.parentTaskId}_${startDate.toISOString().split('T')[0]}`;
+      
+      if (!groups.has(key)) {
+        groups.set(key, []);
+      }
+      groups.get(key)!.push(instance);
+    }
+
+    let deletedCount = 0;
+    let keptCount = 0;
+    const details: Array<{
+      parentTaskId: string;
+      startDate: string;
+      kept: string;
+      deleted: string[];
+    }> = [];
+
+    // Process each group
+    for (const [key, instances] of groups.entries()) {
+      if (instances.length <= 1) {
+        // No duplicates in this group
+        keptCount += instances.length;
+        continue;
+      }
+
+      // Keep the first one (oldest createdAt), delete the rest
+      const [keepInstance, ...duplicates] = instances;
+      keptCount++;
+      deletedCount += duplicates.length;
+
+      // Delete duplicate instances and their related records
+      for (const duplicate of duplicates) {
+        await prisma.$transaction(async (tx) => {
+          // Delete related records
+          await tx.taskNode.deleteMany({ where: { taskId: duplicate.id } });
+          await tx.taskApprover.deleteMany({ where: { taskId: duplicate.id } });
+          await tx.comment.deleteMany({ where: { taskId: duplicate.id } });
+          await tx.attachment.deleteMany({ where: { taskId: duplicate.id } });
+          await tx.checklistItem.deleteMany({ where: { taskId: duplicate.id } });
+          await tx.taskActivity.deleteMany({ where: { taskId: duplicate.id } });
+          
+          // Delete the task instance
+          await tx.task.delete({
+            where: { id: duplicate.id },
+          });
+        });
+      }
+
+      details.push({
+        parentTaskId: keepInstance.parentTaskId!,
+        startDate: keepInstance.startDate!.toISOString().split('T')[0],
+        kept: keepInstance.id,
+        deleted: duplicates.map(d => d.id),
+      });
+    }
+
+    res.json({
+      success: true,
+      message: `Cleanup complete. Deleted ${deletedCount} duplicate instance(s), kept ${keptCount} instance(s).`,
+      deleted: deletedCount,
+      kept: keptCount,
+      totalFound: instancesCreatedToday.length,
+      groupsProcessed: groups.size,
+      details,
+    });
+  } catch (error: any) {
+    console.error('Cleanup duplicate instances error:', error);
+    res.status(500).json({ 
+      error: 'Failed to cleanup duplicate instances',
+      message: error.message 
     });
   }
 };

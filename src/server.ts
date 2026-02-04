@@ -666,29 +666,33 @@ cron.schedule('0 2 * * *', async () => {
   timezone: 'UTC'
 });
 
-// Also run on server start (for testing and immediate processing)
-if (process.env.NODE_ENV === 'development') {
-  console.log('[Dev] Running initial recurring tasks check...');
-  processRecurringTasks().then(count => {
-    console.log(`[Dev] Initial check complete. Created ${count} instances.`);
-  }).catch(err => {
-    console.error('[Dev] Error in initial recurring tasks check:', err);
-  });
-
-  console.log('[Dev] Running initial overdue tasks check...');
-  updateOverdueTasks(io).then(count => {
-    console.log(`[Dev] Initial overdue check complete. Updated ${count} tasks.`);
-  }).catch(err => {
-    console.error('[Dev] Error in initial overdue tasks check:', err);
-  });
-
-  console.log('[Dev] Running initial reminder check...');
-  processReminders(io).then(result => {
-    console.log(`[Dev] Initial reminder check complete. Sent ${result.sent} reminders.`);
-  }).catch(err => {
-    console.error('[Dev] Error in initial reminder check:', err);
-  });
-}
+// ❌ DISABLED: Dev mode initialization removed to prevent duplicate task instances on server restart
+// Recurring tasks should only be created by the cron job (runs daily at 2:00 AM UTC)
+// If you need to test recurring tasks in development, use the manual trigger endpoint:
+// POST /api/tasks/dev/trigger-recurring-tasks
+// 
+// if (process.env.NODE_ENV === 'development') {
+//   console.log('[Dev] Running initial recurring tasks check...');
+//   processRecurringTasks().then(count => {
+//     console.log(`[Dev] Initial check complete. Created ${count} instances.`);
+//   }).catch(err => {
+//     console.error('[Dev] Error in initial recurring tasks check:', err);
+//   });
+//
+//   console.log('[Dev] Running initial overdue tasks check...');
+//   updateOverdueTasks(io).then(count => {
+//     console.log(`[Dev] Initial overdue check complete. Updated ${count} tasks.`);
+//   }).catch(err => {
+//     console.error('[Dev] Error in initial overdue tasks check:', err);
+//   });
+//
+//   console.log('[Dev] Running initial reminder check...');
+//   processReminders(io).then(result => {
+//     console.log(`[Dev] Initial reminder check complete. Sent ${result.sent} reminders.`);
+//   }).catch(err => {
+//     console.error('[Dev] Error in initial reminder check:', err);
+//   });
+// }
 
 // Start server
 const startServer = async () => {

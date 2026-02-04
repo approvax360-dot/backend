@@ -426,16 +426,10 @@ async function updateParentTaskStatusInTransaction(
   if (overdue > 0) {
     newStatus = 'at_risk';
   } else if (completed === total) {
-    // Check if task requires approval
-    if (parentTask.approvalType && parentTask.approvalType !== 'none') {
-      // Task has approval workflow - set to pending_approval
-      // Note: The actual approval process (generating approvers) should be triggered
-      // when the task is manually completed by the assignee
-      newStatus = 'pending_approval';
-    } else {
-      // No approval required - can mark as completed
-      newStatus = 'completed';
-    }
+    // All subtasks completed - keep task in_progress for owner review
+    // Task owner must manually review subtasks and submit for approval
+    // This prevents automatic submission when subordinates complete their work
+    newStatus = 'in_progress';
   } else if (inProgress > 0 || completed > 0) {
     newStatus = 'in_progress';
   } else {
@@ -816,16 +810,10 @@ export async function updateParentTaskStatus(parentTaskId: string): Promise<void
   if (overdue > 0) {
     newStatus = 'at_risk';
   } else if (completed === total) {
-    // Check if task requires approval
-    if (parentTask.approvalType && parentTask.approvalType !== 'none') {
-      // Task has approval workflow - set to pending_approval
-      // Note: The actual approval process (generating approvers) should be triggered
-      // when the task is manually completed by the assignee
-      newStatus = 'pending_approval';
-    } else {
-      // No approval required - can mark as completed
-      newStatus = 'completed';
-    }
+    // All subtasks completed - keep task in_progress for owner review
+    // Task owner must manually review subtasks and submit for approval
+    // This prevents automatic submission when subordinates complete their work
+    newStatus = 'in_progress';
   } else if (inProgress > 0 || completed > 0) {
     newStatus = 'in_progress';
   } else {

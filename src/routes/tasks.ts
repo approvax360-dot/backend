@@ -46,6 +46,8 @@ import {
   addOrOverrideApprovers,
   adminOverrideApproval,
   duplicateTask,
+  reviewSubtasks,
+  cleanupDuplicateInstances,
 } from '../controllers/taskController';
 import {
   getChecklistItems,
@@ -134,6 +136,7 @@ router.get('/waiting-on', getWaitingOnTasks);
 router.get('/export', exportTasks);
 router.get('/import/template', downloadTaskTemplate);
 router.post('/test-recurring', testRecurringTasks);
+router.post('/cleanup-duplicate-instances', cleanupDuplicateInstances); // Admin-only: Cleanup duplicate instances created today
 router.post('/recover-deleted-parents', recoverDeletedRecurringParents); // Admin-only recovery endpoint
 router.post('/recurring/reset-all', resetAllRecurringTasks); // Admin-only: Soft delete all recurring tasks
 router.post('/recurring/force-stop-all', forceStopAllRecurringTasks); // Admin-only: HARD STOP all recurring tasks (destructive)
@@ -163,6 +166,7 @@ router.patch('/:id/status', updateTaskStatus); // Status-specific update
 router.patch('/:id', updateTask); // General task update (dates, assignee, etc.) - must be last
 router.post('/:id/forward', forwardTask);
 router.post('/:id/complete', completeTask);
+router.post('/:id/review-subtasks', reviewSubtasks);
 router.post('/:id/approve', approveTask);
 router.post('/:id/reject', rejectTask);
 router.post('/:id/resubmit', resubmitTask);

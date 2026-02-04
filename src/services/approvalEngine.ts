@@ -59,11 +59,15 @@ export const buildBackwardQueue = async (
   taskId: string,
   excludeUserId: string
 ): Promise<string[]> => {
-  // Get task to include creator
+  // Get task to include creator and current assignee
   const task = await prisma.task.findUnique({
     where: { id: taskId },
-    select: { creatorId: true },
+    select: { creatorId: true, assigneeId: true },
   });
+
+  if (!task) {
+    return [];
+  }
 
   const nodes = await prisma.taskNode.findMany({
     where: { taskId },
@@ -79,27 +83,32 @@ export const buildBackwardQueue = async (
   const seen = new Set<string>();
   
   // Add creator first if task exists (creator is the starting point)
-  if (task && task.creatorId && !seen.has(task.creatorId)) {
+  if (task.creatorId && !seen.has(task.creatorId)) {
     forwardPath.push(task.creatorId);
     seen.add(task.creatorId);
   }
 
   // Extract user IDs from forward path nodes in order
+  // Only add toUser (the person task was forwarded TO)
+  // The fromUser is already represented in the previous step
   for (const node of nodes) {
-    // Add fromUser if not seen and not excluded
-    if (node.fromUserId !== excludeUserId && !seen.has(node.fromUserId)) {
-      forwardPath.push(node.fromUserId);
-      seen.add(node.fromUserId);
-    }
-    // Add toUser if not seen and not excluded
+    // Only add toUser (the person the task was forwarded to)
+    // fromUser is already in the chain from the previous node
     if (node.toUserId !== excludeUserId && !seen.has(node.toUserId)) {
       forwardPath.push(node.toUserId);
       seen.add(node.toUserId);
     }
   }
 
+  // Add current assignee as the last person in forward path (if not already included)
+  // The assignee is the person who completed the task and is submitting for approval
+  if (task.assigneeId && task.assigneeId !== excludeUserId && !seen.has(task.assigneeId)) {
+    forwardPath.push(task.assigneeId);
+    seen.add(task.assigneeId);
+  }
+
   // If no nodes exist but we have a creator, ensure creator is included
-  if (nodes.length === 0 && task && task.creatorId && task.creatorId !== excludeUserId) {
+  if (nodes.length === 0 && task.creatorId && task.creatorId !== excludeUserId) {
     if (!seen.has(task.creatorId)) {
       forwardPath.push(task.creatorId);
     }
@@ -112,7 +121,7 @@ export const buildBackwardQueue = async (
 
   // IMPORTANT: Ensure creator is always LAST in approval chain
   // If creator is not at the end, move it there
-  if (task && task.creatorId && task.creatorId !== excludeUserId) {
+  if (task.creatorId && task.creatorId !== excludeUserId) {
     const creatorIndex = backwardPath.indexOf(task.creatorId);
     if (creatorIndex !== -1 && creatorIndex !== backwardPath.length - 1) {
       // Remove creator from current position
@@ -208,25 +217,46 @@ export const generateTaskApprovers360 = async (
   taskId: string,
   excludeUserId: string
 ): Promise<TaskApprover[]> => {
-  // Check if approvers already exist to prevent duplicates
+  // Build the expected backward queue
+  const expectedUserIds = await buildBackwardQueue(taskId, excludeUserId);
+  
+  // Check if approvers already exist
   const existingApprovers = await prisma.taskApprover.findMany({
     where: { taskId },
     orderBy: { levelOrder: 'asc' },
   });
   
+  // Check if existing approvers match the expected queue
+  // If forward path has changed (e.g., task was forwarded again), regenerate approvers
   if (existingApprovers.length > 0) {
-    return existingApprovers; // Return existing instead of creating duplicates
+    const existingUserIds = existingApprovers.map(a => a.approverUserId);
+    const expectedUserIdsSet = new Set(expectedUserIds);
+    const existingUserIdsSet = new Set(existingUserIds);
+    
+    // Check if sets match (same users in same order)
+    const setsMatch = expectedUserIds.length === existingUserIds.length &&
+      expectedUserIds.every((id, index) => id === existingUserIds[index]);
+    
+    if (setsMatch) {
+      // Approvers match expected queue, return existing
+      return existingApprovers;
+    } else {
+      // Forward path has changed, delete old approvers and regenerate
+      await prisma.taskApprover.deleteMany({
+        where: { taskId },
+      });
+    }
   }
   
-  const userIds = await buildBackwardQueue(taskId, excludeUserId);
+  // Generate new approvers from backward queue
   const approvers: TaskApprover[] = [];
 
-  for (let i = 0; i < userIds.length; i++) {
+  for (let i = 0; i < expectedUserIds.length; i++) {
     const approver = await prisma.taskApprover.create({
       data: {
         taskId,
         levelOrder: i + 1,
-        approverUserId: userIds[i],
+        approverUserId: expectedUserIds[i],
         status: 'pending',
       },
     });
@@ -398,8 +428,11 @@ export const processApproval = async (
   });
 
   // Check if this was the last approver
-  const remainingApprovers = task.approvers.filter((a) => a.status === 'pending');
-  const isComplete = remainingApprovers.length === 1; // This was the last one
+  // After marking current as approved, check if there are any remaining pending approvers
+  const remainingApprovers = task.approvers.filter(
+    (a) => a.status === 'pending' && a.id !== currentApprover.id
+  );
+  const isComplete = remainingApprovers.length === 0; // No more pending approvers
 
   if (isComplete) {
     // Mark task as completed (was "approved")
