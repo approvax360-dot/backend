@@ -2026,9 +2026,11 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
       
       // 6. Check if all subtasks are completed and task requires approval
       // If so, require subtask review before submission
+      // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
       const allSubtasksCompleted = updatedSubtasks.every(s => s.status === 'completed');
       if (allSubtasksCompleted && task.approvalType && task.approvalType !== 'none') {
-        if (!task.subtasksReviewed) {
+        const taskWithReview = task as typeof task & { subtasksReviewed?: boolean | null };
+        if (!taskWithReview.subtasksReviewed) {
           res.status(400).json({
             error: 'Cannot submit for approval: Subtasks must be reviewed first',
             message: 'Please review all completed subtasks before submitting for approval. Use the "Review Subtasks" action to mark them as reviewed.',
@@ -2136,13 +2138,14 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
     }
 
     // Mark subtasks as reviewed
+    // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
     const updatedTask = await prisma.task.update({
       where: { id },
       data: {
         subtasksReviewed: true,
         subtasksReviewedAt: new Date(),
         subtasksReviewedBy: userId
-      },
+      } as any,
       include: {
         subtasks: {
           select: {
@@ -2158,7 +2161,7 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
             email: true
           }
         }
-      }
+      } as any
     });
 
     // Create activity log entry
