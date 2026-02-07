@@ -1014,11 +1014,14 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
+    const taskWithIncludes = task as any;
+
     // Verify organization access - check if task belongs to user's organization
-    const taskOrgId = task.creator?.organizationId || 
-                      task.assignee?.organizationId || 
-                      task.department?.organizationId || 
-                      task.project?.organizationId;
+    const taskOrgId = taskWithIncludes.creator?.organizationId || 
+                      taskWithIncludes.assignee?.organizationId || 
+                      taskWithIncludes.department?.organizationId || 
+                      taskWithIncludes.project?.organizationId;
     
     const hasAccess = await verifyOrganizationAccess(req, taskOrgId || null);
     if (!hasAccess) {
@@ -1026,35 +1029,56 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // Resolve subtasksReviewedByUser via raw MongoDB (workaround for Prisma 6.19.2 bug)
+    let subtasksReviewedByUser = null;
+    if (taskWithIncludes.subtasksReviewedBy) {
+      try {
+        const reviewerResult: any = await prisma.$runCommandRaw({
+          find: 'users',
+          filter: { _id: taskWithIncludes.subtasksReviewedBy },
+          projection: { _id: 1, name: 1, email: 1 }
+        });
+        const reviewer = reviewerResult.cursor?.firstBatch?.[0];
+        if (reviewer) {
+          subtasksReviewedByUser = { id: reviewer._id, name: reviewer.name, email: reviewer.email };
+        }
+      } catch (userErr) {
+        console.error('Failed to resolve subtasksReviewedByUser:', userErr);
+      }
+    }
+
     // Ensure dates are properly serialized
     const serializedTask = {
-      ...task,
-      createdAt: task.createdAt ? new Date(task.createdAt).toISOString() : null,
-      updatedAt: task.updatedAt ? new Date(task.updatedAt).toISOString() : null,
+      ...taskWithIncludes,
+      subtasksReviewedByUser,
+      createdAt: taskWithIncludes.createdAt ? new Date(taskWithIncludes.createdAt).toISOString() : null,
+      updatedAt: taskWithIncludes.updatedAt ? new Date(taskWithIncludes.updatedAt).toISOString() : null,
       // Serialize nested dates
-      nodes: task.nodes?.map((node: any) => ({
+      nodes: taskWithIncludes.nodes?.map((node: any) => ({
         ...node,
         forwardedAt: node.forwardedAt ? new Date(node.forwardedAt).toISOString() : null,
       })),
-      approvers: task.approvers?.map((approver: any) => ({
+      approvers: taskWithIncludes.approvers?.map((approver: any) => ({
         ...approver,
         actionAt: approver.actionAt ? new Date(approver.actionAt).toISOString() : null,
       })),
-      comments: task.comments?.map((comment: any) => ({
+      comments: taskWithIncludes.comments?.map((comment: any) => ({
         ...comment,
         createdAt: comment.createdAt ? new Date(comment.createdAt).toISOString() : null,
       })),
-      attachments: task.attachments?.map((attachment: any) => ({
+      attachments: taskWithIncludes.attachments?.map((attachment: any) => ({
         ...attachment,
         createdAt: attachment.createdAt ? new Date(attachment.createdAt).toISOString() : null,
       })),
       // Serialize checklistItems dates
-      checklistItems: task.checklistItems?.map((item: any) => ({
+      checklistItems: taskWithIncludes.checklistItems?.map((item: any) => ({
         ...item,
         createdAt: item.createdAt ? new Date(item.createdAt).toISOString() : null,
         updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : null,
         completedAt: item.completedAt ? new Date(item.completedAt).toISOString() : null,
       })),
+      // Serialize subtask review dates
+      subtasksReviewedAt: taskWithIncludes.subtasksReviewedAt ? new Date(taskWithIncludes.subtasksReviewedAt).toISOString() : null,
     };
 
     res.json(serializedTask);
@@ -2024,18 +2048,39 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
         return;
       }
       
-      // 6. Check if all subtasks are completed and task requires approval
-      // If so, require subtask review before submission
-      // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
+      // 6. Check if all subtasks are individually approved using raw MongoDB
       const allSubtasksCompleted = updatedSubtasks.every(s => s.status === 'completed');
       if (allSubtasksCompleted && task.approvalType && task.approvalType !== 'none') {
-        const taskWithReview = task as typeof task & { subtasksReviewed?: boolean | null };
-        if (!taskWithReview.subtasksReviewed) {
+        // Use raw MongoDB to get review status (workaround for Prisma bug)
+        const result: any = await prisma.$runCommandRaw({
+          find: 'subtasks',
+          filter: { parentTaskId: id, status: 'completed' },
+          projection: { _id: 1, title: 1, reviewStatus: 1, reviewedAt: 1, reviewComments: 1 }
+        });
+        
+        const subtasksWithReview = result.cursor.firstBatch || [];
+        
+        // Check if all completed subtasks are approved
+        const unapprovedSubtasks = subtasksWithReview.filter((s: any) => s.reviewStatus !== 'approved');
+        const pendingReviewSubtasks = subtasksWithReview.filter((s: any) => s.reviewStatus === 'pending_review');
+        const revisionNeededSubtasks = subtasksWithReview.filter((s: any) => s.reviewStatus === 'revision_needed');
+        
+        if (unapprovedSubtasks.length > 0) {
           res.status(400).json({
-            error: 'Cannot submit for approval: Subtasks must be reviewed first',
-            message: 'Please review all completed subtasks before submitting for approval. Use the "Review Subtasks" action to mark them as reviewed.',
-            requiresReview: true,
-            allSubtasksCompleted: true
+            error: 'Cannot submit for approval: All subtasks must be individually approved',
+            message: pendingReviewSubtasks.length > 0 
+              ? `${pendingReviewSubtasks.length} subtask(s) are pending your review. Please approve or request changes on each subtask.`
+              : revisionNeededSubtasks.length > 0
+              ? `${revisionNeededSubtasks.length} subtask(s) need revision. Wait for assignees to resubmit.`
+              : `${unapprovedSubtasks.length} subtask(s) must be reviewed and approved first.`,
+            unapprovedSubtasks: unapprovedSubtasks.map((s: any) => ({
+              id: s._id,
+              title: s.title,
+              reviewStatus: s.reviewStatus || 'not_submitted'
+            })),
+            pendingReviewCount: pendingReviewSubtasks.length,
+            revisionNeededCount: revisionNeededSubtasks.length,
+            requiresIndividualReview: true
           });
           return;
         }
@@ -2086,13 +2131,15 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
 };
 
 /**
- * Review subtasks - allows task owner to mark subtasks as reviewed before submission
+ * Review subtasks summary - DEPRECATED: Use individual subtask review endpoints instead
+ * This endpoint now just returns the review status
  */
 export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
     const userId = req.user!.userId;
 
+    // Fetch task with basic subtask info (no review fields via Prisma due to 6.19.2 bug)
     const task = await prisma.task.findUnique({
       where: { id },
       include: { 
@@ -2100,7 +2147,7 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
           select: {
             id: true,
             title: true,
-            status: true
+            status: true,
           }
         }
       }
@@ -2125,10 +2172,10 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    // Check if all subtasks are completed
-    const allCompleted = task.subtasks.every(s => s.status === 'completed');
+    // Check subtask review status
+    const allCompleted = task.subtasks.every((s: any) => s.status === 'completed');
     if (!allCompleted) {
-      const incompleteCount = task.subtasks.filter(s => s.status !== 'completed').length;
+      const incompleteCount = task.subtasks.filter((s: any) => s.status !== 'completed').length;
       res.status(400).json({ 
         error: 'Cannot review: All subtasks must be completed first',
         incompleteCount,
@@ -2137,34 +2184,59 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    // Mark subtasks as reviewed
-    // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
-    const updatedTask = await prisma.task.update({
-      where: { id },
-      data: {
-        subtasksReviewed: true,
-        subtasksReviewedAt: new Date(),
-        subtasksReviewedBy: userId
-      } as any,
-      include: {
-        subtasks: {
-          select: {
-            id: true,
-            title: true,
-            status: true
-          }
-        },
-        subtasksReviewedByUser: {
-          select: {
-            id: true,
-            name: true,
-            email: true
-          }
-        }
-      } as any
+    // Fetch review fields for all subtasks via raw MongoDB (workaround for Prisma 6.19.2 bug)
+    const reviewData: any = await prisma.$runCommandRaw({
+      find: 'subtasks',
+      filter: { parentTaskId: id },
+      projection: { _id: 1, reviewStatus: 1, reviewedBy: 1, reviewedAt: 1 }
     });
 
-    // Create activity log entry
+    const reviewMap = new Map<string, any>();
+    (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
+      reviewMap.set(r._id, r);
+    });
+
+    // Merge review data with subtasks
+    const subtasksWithReview = task.subtasks.map((s: any) => {
+      const review = reviewMap.get(s.id) || {};
+      return {
+        ...s,
+        reviewStatus: review.reviewStatus || 'not_submitted',
+        reviewedAt: review.reviewedAt || null,
+        reviewedBy: review.reviewedBy || null,
+      };
+    });
+
+    // Check individual review status of each subtask
+    const approvedCount = subtasksWithReview.filter((s: any) => s.reviewStatus === 'approved').length;
+    const pendingCount = subtasksWithReview.filter((s: any) => s.reviewStatus === 'pending_review').length;
+    const revisionNeededCount = subtasksWithReview.filter((s: any) => s.reviewStatus === 'revision_needed').length;
+    const notSubmittedCount = subtasksWithReview.filter((s: any) => s.reviewStatus === 'not_submitted').length;
+
+    const allApproved = approvedCount === task.subtasks.length;
+
+    // Return review summary
+    res.json({
+      message: allApproved 
+        ? 'All subtasks are approved. You can now submit the task for approval.'
+        : 'Some subtasks still need review. Please review each subtask individually.',
+      subtaskCount: task.subtasks.length,
+      approvedCount,
+      pendingCount,
+      revisionNeededCount,
+      notSubmittedCount,
+      allApproved,
+      subtasks: subtasksWithReview.map((s: any) => ({
+        id: s.id,
+        title: s.title,
+        status: s.status,
+        reviewStatus: s.reviewStatus,
+        reviewedAt: s.reviewedAt,
+        reviewedBy: s.reviewedBy,
+      }))
+    });
+
+    // Keep activity log for compatibility
     await prisma.taskActivity.create({
       data: {
         taskId: id,
@@ -2173,14 +2245,8 @@ export const reviewSubtasks = async (req: AuthRequest, res: Response): Promise<v
         fieldName: 'subtasksReviewed',
         oldValue: 'false',
         newValue: 'true',
-        description: `All ${task.subtasks.length} subtask(s) reviewed by task owner`,
+        description: `Subtask review summary checked: ${approvedCount}/${task.subtasks.length} approved`,
       },
-    });
-
-    res.json({ 
-      success: true, 
-      message: 'Subtasks reviewed successfully',
-      task: updatedTask 
     });
   } catch (error: any) {
     console.error('Review subtasks error:', error);
@@ -4857,11 +4923,14 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
+    const taskWithIncludes = task as any;
+
     // Verify organization access - check if task belongs to user's organization
-    const taskOrgId = task.creator?.organizationId || 
-                      task.assignee?.organizationId || 
-                      task.department?.organizationId || 
-                      task.project?.organizationId;
+    const taskOrgId = taskWithIncludes.creator?.organizationId || 
+                      taskWithIncludes.assignee?.organizationId || 
+                      taskWithIncludes.department?.organizationId || 
+                      taskWithIncludes.project?.organizationId;
     
     const hasAccess = await verifyOrganizationAccess(req, taskOrgId || null);
     if (!hasAccess) {

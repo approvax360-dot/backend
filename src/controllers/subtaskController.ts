@@ -179,7 +179,32 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
       orderBy: { orderIndex: 'asc' }
     });
     
-    res.json(subtasks);
+    // Fetch review fields for all subtasks via raw MongoDB (workaround for Prisma 6.19.2 bug)
+    const reviewData: any = await prisma.$runCommandRaw({
+      find: 'subtasks',
+      filter: { parentTaskId: parentTaskId },
+      projection: { _id: 1, reviewStatus: 1, reviewedBy: 1, reviewedAt: 1, reviewComments: 1, revisionCount: 1 }
+    });
+
+    const reviewMap = new Map<string, any>();
+    (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
+      reviewMap.set(r._id, r);
+    });
+
+    // Merge review data with subtasks
+    const subtasksWithReview = subtasks.map((s: any) => {
+      const review = reviewMap.get(s.id) || {};
+      return {
+        ...s,
+        reviewStatus: review.reviewStatus || 'not_submitted',
+        reviewedBy: review.reviewedBy || null,
+        reviewedAt: review.reviewedAt || null,
+        reviewComments: review.reviewComments || null,
+        revisionCount: review.revisionCount || 0,
+      };
+    });
+    
+    res.json(subtasksWithReview);
   } catch (error) {
     console.error('Error fetching subtasks:', error);
     res.status(500).json({ error: 'Failed to fetch subtasks' });
@@ -211,7 +236,8 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
             department: { select: { id: true, name: true } },
             project: { select: { id: true, name: true, color: true } },
             folder: { select: { id: true, name: true, color: true } },
-            amount: true
+            amount: true,
+            approvalType: true
           }
         },
         assignee: { select: { id: true, name: true, email: true } },
@@ -271,14 +297,54 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
+    // Fetch review fields using raw MongoDB (workaround for Prisma bug)
+    const reviewData: any = await prisma.$runCommandRaw({
+      find: 'subtasks',
+      filter: { _id: id },
+      projection: { 
+        reviewStatus: 1, 
+        reviewedBy: 1, 
+        reviewedAt: 1, 
+        reviewComments: 1,
+        revisionCount: 1,
+        submittedForReviewAt: 1,
+        reviewHistory: 1
+      }
+    });
+    
+    const reviewFields = reviewData.cursor?.firstBatch?.[0] || {};
+    
+    // Resolve reviewedByUser from raw MongoDB (workaround for Prisma 6.19.2 bug)
+    let reviewedByUser = null;
+    if (reviewFields.reviewedBy) {
+      const userResult: any = await prisma.$runCommandRaw({
+        find: 'users',
+        filter: { _id: reviewFields.reviewedBy },
+        projection: { _id: 1, name: 1, email: 1 }
+      });
+      const userData = userResult.cursor?.firstBatch?.[0];
+      if (userData) {
+        reviewedByUser = { id: userData._id, name: userData.name, email: userData.email };
+      }
+    }
+    
     // Determine access level
     const hasFullAccess = subtask.assigneeId === userId || 
                           subtask.parentTask.creatorId === userId || 
                           subtask.parentTask.assigneeId === userId || 
                           req.user!.role === 'admin';
     
+    // Merge regular fields with review fields
     res.json({
       ...subtask,
+      reviewStatus: reviewFields.reviewStatus || 'not_submitted',
+      reviewedBy: reviewFields.reviewedBy,
+      reviewedByUser,
+      reviewedAt: reviewFields.reviewedAt,
+      reviewComments: reviewFields.reviewComments,
+      revisionCount: reviewFields.revisionCount || 0,
+      submittedForReviewAt: reviewFields.submittedForReviewAt,
+      reviewHistory: reviewFields.reviewHistory || [],
       accessLevel: hasFullAccess ? 'full' : 'view-only'
     });
   } catch (error) {
@@ -373,6 +439,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       // Auto-set completedAt when marking completed
       if (status === 'completed') {
         updateData.completedAt = new Date();
+        // Review fields will be set separately using raw MongoDB
       }
     }
     
@@ -380,6 +447,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       updateData.startDate = startDate ? new Date(startDate) : null;
     }
     
+    // Update subtask using Prisma (regular fields only)
     const updated = await prisma.subtask.update({
       where: { id },
       data: updateData,
@@ -387,6 +455,65 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
         assignee: { select: { id: true, name: true, email: true } }
       }
     });
+    
+    // Handle review fields separately using raw MongoDB (workaround for Prisma 6.19.2 bug)
+    if (status === 'completed' && existing.status !== 'completed') {
+      const parentTask = await prisma.task.findUnique({
+        where: { id: existing.parentTaskId },
+        select: { approvalType: true },
+      });
+      
+      if (parentTask && parentTask.approvalType && parentTask.approvalType !== 'none') {
+        // Auto-submit for review using raw MongoDB
+        // Note: MongoDB auto-converts string to ObjectId for _id field
+        try {
+          const result = await prisma.$runCommandRaw({
+            update: 'subtasks',
+            updates: [
+              {
+                q: { _id: id },
+                u: {
+                  $set: {
+                    reviewStatus: 'pending_review',
+                    submittedForReviewAt: new Date(),
+                  },
+                  $push: {
+                    reviewHistory: {
+                      action: 'auto_submitted',
+                      userId,
+                      userName: req.user!.name,
+                      timestamp: new Date().toISOString(),
+                    }
+                  }
+                }
+              }
+            ]
+          });
+          console.log(`[updateSubtask] Auto-submitted subtask ${id} for review. Result:`, result);
+        } catch (autoSubmitError: any) {
+          console.error(`[updateSubtask] Failed to auto-submit subtask ${id} for review:`, autoSubmitError);
+          // Don't fail the update - just log the error
+        }
+      }
+    }
+    
+    // If reverting from completed to in_progress, reset review status
+    if (status === 'in_progress' && existing.status === 'completed') {
+      await prisma.$runCommandRaw({
+        update: 'subtasks',
+        updates: [
+          {
+            q: { _id: id },
+            u: {
+              $set: {
+                reviewStatus: 'not_submitted',
+                submittedForReviewAt: null,
+              }
+            }
+          }
+        ]
+      });
+    }
     
     // Use transaction-based status update for atomicity
     if (status && status !== existing.status) {

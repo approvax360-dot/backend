@@ -26,6 +26,12 @@ import {
   uploadSubtaskAttachment,
   deleteSubtaskAttachment
 } from '../controllers/subtaskAttachmentController';
+import {
+  submitSubtaskForReview,
+  approveSubtask,
+  requestSubtaskChanges,
+  getPendingReviewSubtasks
+} from '../controllers/subtaskReviewController';
 import { authenticateToken } from '../middleware/auth';
 import { upload } from '../controllers/uploadController';
 
@@ -36,6 +42,7 @@ router.use(authenticateToken);
 
 // My subtasks
 router.get('/my-subtasks', getMySubtasks);
+router.get('/pending-review', getPendingReviewSubtasks);
 
 // Parent task subtasks
 router.post('/tasks/:parentTaskId/subtasks', createSubtask);
@@ -48,6 +55,11 @@ router.get('/tasks/:parentTaskId/deadlocks', checkDeadlocks);
 router.get('/:id', getSubtask);
 router.put('/:id', updateSubtask);
 router.delete('/:id', deleteSubtask);
+
+// Review endpoints
+router.post('/:id/submit-for-review', submitSubtaskForReview);
+router.post('/:id/approve', approveSubtask);
+router.post('/:id/request-changes', requestSubtaskChanges);
 
 // Dependencies
 router.post('/:id/dependencies', addDependency);
