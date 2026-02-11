@@ -773,12 +773,54 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       where: whereWithValidCreator,
     });
 
-    // Fetch tasks with pagination
+    // Fetch tasks with pagination - use select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const tasks = await prisma.task.findMany({
       where: whereWithValidCreator,
       skip,
       take: pageSizeNum,
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        creatorId: true,
+        assigneeId: true,
+        assigneeType: true,
+        departmentId: true,
+        projectId: true,
+        folderId: true,
+        amount: true,
+        approvalType: true,
+        approvalTemplateId: true,
+        status: true,
+        statusId: true,
+        priority: true,
+        flagId: true,
+        requiresResubmission: true,
+        rejectionReason: true,
+        subtasksReviewed: true,
+        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
+        subtasksReviewedBy: true,
+        startDate: true,
+        dueDate: true,
+        recurrenceType: true,
+        recurrenceRule: true,
+        nextRecurrenceDate: true,
+        parentTaskId: true,
+        recurrenceActive: true,
+        reminderType: true,
+        reminderFrequency: true,
+        reminderRule: true,
+        reminderStartDate: true,
+        reminderEndDate: true,
+        nextReminderDate: true,
+        lastReminderSentAt: true,
+        reminderAcknowledgedAt: true,
+        reminderCount: true,
+        sourceDocumentId: true,
+        sourceAgendaItemId: true,
+        duplicatedFromTaskId: true,
+        createdAt: true,
+        updatedAt: true,
         creator: { select: { id: true, name: true, email: true } },
         assignee: { 
           select: { 
@@ -854,7 +896,50 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       orderBy: { createdAt: 'desc' },
     });
 
-    const filteredTasks = tasks;
+    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
+    const allTaskIds = tasks.map(t => t.id);
+    let subtasksReviewedAtMap = new Map<string, string | null>();
+    if (allTaskIds.length > 0) {
+      try {
+        const reviewData: any = await prisma.$runCommandRaw({
+          find: 'tasks',
+          filter: { _id: { $in: allTaskIds } },
+          projection: { _id: 1, subtasksReviewedAt: 1 }
+        });
+        (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
+          let parsed: string | null = null;
+          if (r.subtasksReviewedAt) {
+            try {
+              const val = r.subtasksReviewedAt;
+              if (typeof val === 'string') {
+                parsed = new Date(val).toISOString();
+              } else if (val.$date) {
+                parsed = typeof val.$date === 'string'
+                  ? new Date(val.$date).toISOString()
+                  : new Date(parseInt(val.$date.$numberLong)).toISOString();
+              } else if (val instanceof Date) {
+                parsed = val.toISOString();
+              }
+            } catch (e) {
+              console.warn(`[getTasks] Failed to parse subtasksReviewedAt for task ${r._id}:`, e);
+            }
+          }
+          subtasksReviewedAtMap.set(r._id, parsed);
+        });
+      } catch (mongoError: any) {
+        console.error(`[getTasks] MongoDB subtasksReviewedAt query failed:`, mongoError);
+        // Continue without subtasksReviewedAt if query fails
+      }
+    }
+
+    // Merge subtasksReviewedAt into tasks
+    const filteredTasks = tasks.map((task: any) => {
+      const subtasksReviewedAt = subtasksReviewedAtMap.get(task.id) || null;
+      return {
+        ...task,
+        subtasksReviewedAt: subtasksReviewedAt,
+      };
+    });
 
     // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
     const taskIds = filteredTasks.map(t => t.id);
@@ -957,9 +1042,52 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
   try {
     const { id } = req.params;
 
+    // Fetch task with select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const task = await prisma.task.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        creatorId: true,
+        assigneeId: true,
+        assigneeType: true,
+        departmentId: true,
+        projectId: true,
+        folderId: true,
+        amount: true,
+        approvalType: true,
+        approvalTemplateId: true,
+        status: true,
+        statusId: true,
+        priority: true,
+        flagId: true,
+        requiresResubmission: true,
+        rejectionReason: true,
+        subtasksReviewed: true,
+        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
+        subtasksReviewedBy: true,
+        startDate: true,
+        dueDate: true,
+        recurrenceType: true,
+        recurrenceRule: true,
+        nextRecurrenceDate: true,
+        parentTaskId: true,
+        recurrenceActive: true,
+        reminderType: true,
+        reminderFrequency: true,
+        reminderRule: true,
+        reminderStartDate: true,
+        reminderEndDate: true,
+        nextReminderDate: true,
+        lastReminderSentAt: true,
+        reminderAcknowledgedAt: true,
+        reminderCount: true,
+        sourceDocumentId: true,
+        sourceAgendaItemId: true,
+        duplicatedFromTaskId: true,
+        createdAt: true,
+        updatedAt: true,
         creator: { select: { id: true, name: true, email: true, organizationId: true } },
         assignee: { select: { id: true, name: true, email: true, organizationId: true } },
         department: { select: { id: true, name: true, organizationId: true } },
@@ -1029,6 +1157,37 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
+    let subtasksReviewedAt: string | null = null;
+    try {
+      const reviewData: any = await prisma.$runCommandRaw({
+        find: 'tasks',
+        filter: { _id: id },
+        projection: { _id: 1, subtasksReviewedAt: 1 }
+      });
+      const reviewResult = reviewData.cursor?.firstBatch?.[0];
+      if (reviewResult?.subtasksReviewedAt) {
+        try {
+          const val = reviewResult.subtasksReviewedAt;
+          if (typeof val === 'string') {
+            subtasksReviewedAt = new Date(val).toISOString();
+          } else if (val.$date) {
+            // MongoDB Extended JSON: { $date: "..." } or { $date: { $numberLong: "..." } }
+            subtasksReviewedAt = typeof val.$date === 'string'
+              ? new Date(val.$date).toISOString()
+              : new Date(parseInt(val.$date.$numberLong)).toISOString();
+          } else if (val instanceof Date) {
+            subtasksReviewedAt = val.toISOString();
+          }
+        } catch (e) {
+          console.warn(`[getTaskById] Failed to parse subtasksReviewedAt for task ${id}:`, e);
+        }
+      }
+    } catch (mongoError: any) {
+      console.error(`[getTaskById] MongoDB subtasksReviewedAt query failed:`, mongoError);
+      // Continue without subtasksReviewedAt if query fails
+    }
+
     // Resolve subtasksReviewedByUser via raw MongoDB (workaround for Prisma 6.19.2 bug)
     let subtasksReviewedByUser = null;
     if (taskWithIncludes.subtasksReviewedBy) {
@@ -1077,8 +1236,8 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
         updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : null,
         completedAt: item.completedAt ? new Date(item.completedAt).toISOString() : null,
       })),
-      // Serialize subtask review dates
-      subtasksReviewedAt: taskWithIncludes.subtasksReviewedAt ? new Date(taskWithIncludes.subtasksReviewedAt).toISOString() : null,
+      // Serialize subtask review dates (fetched via raw MongoDB)
+      subtasksReviewedAt: subtasksReviewedAt || null,
     };
 
     res.json(serializedTask);
@@ -1093,9 +1252,17 @@ export const getTaskTimeline = async (req: AuthRequest, res: Response): Promise<
   try {
     const { id } = req.params;
 
+    // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const task = await prisma.task.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        creatorId: true,
+        assigneeId: true,
+        status: true,
+        createdAt: true,
+        updatedAt: true,
+        // Exclude subtasksReviewedAt - not needed for timeline
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         nodes: {
@@ -1364,9 +1531,15 @@ export const addOrOverrideApprovers = async (req: AuthRequest, res: Response): P
       return;
     }
 
+    // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const task = await prisma.task.findUnique({
       where: { id },
-      include: { approvers: true },
+      select: {
+        id: true,
+        status: true,
+        // Exclude subtasksReviewedAt - not needed for setting approvers
+        approvers: true,
+      },
     });
 
     if (!task) {
@@ -1929,9 +2102,15 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
   try {
     const { id } = req.params;
 
+    // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const task = await prisma.task.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        assigneeId: true,
+        status: true,
+        approvalType: true,
+        // Exclude subtasksReviewedAt - not needed for completion check
         subtasks: {
           select: { 
             id: true, 
@@ -2098,9 +2277,52 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
+    // Fetch updated task with select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const updatedTask = await prisma.task.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        creatorId: true,
+        assigneeId: true,
+        assigneeType: true,
+        departmentId: true,
+        projectId: true,
+        folderId: true,
+        amount: true,
+        approvalType: true,
+        approvalTemplateId: true,
+        status: true,
+        statusId: true,
+        priority: true,
+        flagId: true,
+        requiresResubmission: true,
+        rejectionReason: true,
+        subtasksReviewed: true,
+        // subtasksReviewedAt: excluded - will fetch via raw MongoDB if needed
+        subtasksReviewedBy: true,
+        startDate: true,
+        dueDate: true,
+        recurrenceType: true,
+        recurrenceRule: true,
+        nextRecurrenceDate: true,
+        parentTaskId: true,
+        recurrenceActive: true,
+        reminderType: true,
+        reminderFrequency: true,
+        reminderRule: true,
+        reminderStartDate: true,
+        reminderEndDate: true,
+        nextReminderDate: true,
+        lastReminderSentAt: true,
+        reminderAcknowledgedAt: true,
+        reminderCount: true,
+        sourceDocumentId: true,
+        sourceAgendaItemId: true,
+        duplicatedFromTaskId: true,
+        createdAt: true,
+        updatedAt: true,
         approvers: {
           include: {
             approver: { select: { id: true, name: true, email: true } },

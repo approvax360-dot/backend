@@ -34,10 +34,28 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
         }
       : taskFilterBase;
 
-    // My Tasks
+    // My Tasks - use select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const myTasks = await prisma.task.findMany({
       where: taskWhere,
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        startDate: true,
+        dueDate: true,
+        createdAt: true,
+        updatedAt: true,
+        creatorId: true,
+        assigneeId: true,
+        departmentId: true,
+        projectId: true,
+        folderId: true,
+        amount: true,
+        approvalType: true,
+        flagId: true,
+        // Exclude subtasksReviewedAt - not needed for dashboard
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: true,

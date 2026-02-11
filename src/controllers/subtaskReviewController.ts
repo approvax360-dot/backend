@@ -12,10 +12,14 @@ export const submitSubtaskForReview = async (req: AuthRequest, res: Response) =>
     const userId = req.user!.userId;
 
     // Fetch subtask with parent task
-    // NOTE: Type assertion needed due to Prisma 6.19.2 bug
+    // Exclude submittedForReviewAt (stored as string, causes Prisma error)
     const subtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        assigneeId: true,
+        status: true,
+        title: true,
         parentTask: {
           select: {
             id: true,
@@ -76,7 +80,7 @@ export const submitSubtaskForReview = async (req: AuthRequest, res: Response) =>
           u: {
             $set: {
               reviewStatus: 'pending_review',
-              submittedForReviewAt: new Date(),
+              submittedForReviewAt: { $date: new Date().toISOString() },
             },
             $push: {
               reviewHistory: {
@@ -91,10 +95,14 @@ export const submitSubtaskForReview = async (req: AuthRequest, res: Response) =>
       ]
     });
     
-    // Fetch updated subtask
+    // Fetch updated subtask (exclude submittedForReviewAt)
     const updatedSubtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         assignee: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true, email: true } },
         parentTask: {
@@ -142,15 +150,20 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
 
     console.log(`[ApproveSubtask] START - subtaskId: ${subtaskId}, userId: ${userId}`);
 
-    // Fetch subtask via Prisma (for relations)
+    // Fetch subtask via Prisma (exclude submittedForReviewAt)
     const subtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         parentTask: {
           select: {
             id: true,
             title: true,
             assigneeId: true,
+            creatorId: true,
             approvalType: true,
           },
         },
@@ -164,7 +177,7 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    console.log(`[ApproveSubtask] Subtask found, parentTask.assigneeId: ${subtask.parentTask.assigneeId}`);
+    console.log(`[ApproveSubtask] Subtask found, parentTask.assigneeId: ${subtask.parentTask.assigneeId}, creatorId: ${subtask.parentTask.creatorId}`);
 
     // Fetch reviewStatus via raw MongoDB (Prisma 6.19.2 bug workaround)
     let reviewFields: any = {};
@@ -192,10 +205,14 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    // Check if user is the parent task owner
-    if (subtask.parentTask.assigneeId !== userId) {
-      console.log(`[ApproveSubtask] Permission denied - user ${userId} is not task owner ${subtask.parentTask.assigneeId}`);
-      res.status(403).json({ error: 'Only the task owner can approve subtasks' });
+    // Check if user is the parent task owner, creator, or admin
+    const isTaskAssignee = subtask.parentTask.assigneeId === userId;
+    const isTaskCreator = subtask.parentTask.creatorId === userId;
+    const isAdmin = req.user!.role === 'admin';
+    
+    if (!isTaskAssignee && !isTaskCreator && !isAdmin) {
+      console.log(`[ApproveSubtask] Permission denied - user ${userId} is not task assignee (${subtask.parentTask.assigneeId}), creator (${subtask.parentTask.creatorId}), or admin`);
+      res.status(403).json({ error: 'Only the task owner, creator, or admin can approve subtasks' });
       return;
     }
 
@@ -212,7 +229,7 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
             u: {
               $set: {
                 reviewStatus: 'pending_review',
-                submittedForReviewAt: new Date(),
+                submittedForReviewAt: { $date: new Date().toISOString() },
               },
               $push: {
                 reviewHistory: {
@@ -264,7 +281,7 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
             $set: {
               reviewStatus: 'approved',
               reviewedBy: userId,
-              reviewedAt: new Date(),
+              reviewedAt: { $date: new Date().toISOString() },
               reviewComments: comments || null,
             },
             $push: {
@@ -281,10 +298,14 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
       ]
     });
     
-    // Fetch updated subtask
+    // Fetch updated subtask (exclude reviewedAt and submittedForReviewAt - stored as strings)
     const updatedSubtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         assignee: { select: { id: true, name: true, email: true } },
         parentTask: {
           select: {
@@ -320,7 +341,7 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
             u: {
               $set: {
                 subtasksReviewed: true,
-                subtasksReviewedAt: new Date(),
+                subtasksReviewedAt: { $date: new Date().toISOString() },
                 subtasksReviewedBy: userId,
               }
             }
@@ -364,15 +385,20 @@ export const requestSubtaskChanges = async (req: AuthRequest, res: Response) => 
       return;
     }
 
-    // Fetch subtask via Prisma (for relations)
+    // Fetch subtask via Prisma (exclude submittedForReviewAt)
     const subtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         parentTask: {
           select: {
             id: true,
             title: true,
             assigneeId: true,
+            creatorId: true,
             approvalType: true,
           },
         },
@@ -394,9 +420,13 @@ export const requestSubtaskChanges = async (req: AuthRequest, res: Response) => 
     const reviewFields = reviewRaw.cursor?.firstBatch?.[0] || {};
     const currentReviewStatus = reviewFields.reviewStatus || 'not_submitted';
 
-    // Check if user is the parent task owner
-    if (subtask.parentTask.assigneeId !== userId) {
-      res.status(403).json({ error: 'Only the task owner can request changes on subtasks' });
+    // Check if user is the parent task owner, creator, or admin
+    const isTaskAssignee = subtask.parentTask.assigneeId === userId;
+    const isTaskCreator = subtask.parentTask.creatorId === userId;
+    const isAdmin = req.user!.role === 'admin';
+    
+    if (!isTaskAssignee && !isTaskCreator && !isAdmin) {
+      res.status(403).json({ error: 'Only the task owner, creator, or admin can request changes on subtasks' });
       return;
     }
 
@@ -411,7 +441,7 @@ export const requestSubtaskChanges = async (req: AuthRequest, res: Response) => 
             u: {
               $set: {
                 reviewStatus: 'pending_review',
-                submittedForReviewAt: new Date(),
+                submittedForReviewAt: { $date: new Date().toISOString() },
               },
               $push: {
                 reviewHistory: {
@@ -452,7 +482,7 @@ export const requestSubtaskChanges = async (req: AuthRequest, res: Response) => 
             $set: {
               reviewStatus: 'revision_needed',
               reviewedBy: userId,
-              reviewedAt: new Date(),
+              reviewedAt: { $date: new Date().toISOString() },
               reviewComments: comments.trim(),
               revisionCount: newRevisionCount,
               status: 'in_progress', // Set back to in_progress
@@ -472,10 +502,14 @@ export const requestSubtaskChanges = async (req: AuthRequest, res: Response) => 
       ]
     });
     
-    // Fetch updated subtask
+    // Fetch updated subtask (exclude reviewedAt and submittedForReviewAt - stored as strings)
     const updatedSubtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         assignee: { select: { id: true, name: true, email: true } },
         parentTask: {
           select: {
@@ -554,12 +588,17 @@ export const getPendingReviewSubtasks = async (req: AuthRequest, res: Response) 
       return;
     }
 
-    // Get all subtasks for those tasks via Prisma (without review fields)
+    // Get all subtasks for those tasks via Prisma (exclude reviewedAt and submittedForReviewAt)
     const subtasks = await prisma.subtask.findMany({
       where: {
         parentTaskId: { in: taskIds },
       },
-      include: {
+      select: {
+        id: true,
+        parentTaskId: true,
+        title: true,
+        status: true,
+        assigneeId: true,
         assignee: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true, email: true } },
         parentTask: {

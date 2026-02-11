@@ -157,9 +157,25 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
       return;
     }
     
+    // Fetch subtasks but exclude submittedForReviewAt (stored as string in MongoDB, causes Prisma error)
     const subtasks = await prisma.subtask.findMany({
       where: { parentTaskId },
-      include: {
+      select: {
+        id: true,
+        parentTaskId: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        assigneeId: true,
+        createdById: true,
+        startDate: true,
+        dueDate: true,
+        estimatedHours: true,
+        actualHours: true,
+        orderIndex: true,
+        createdAt: true,
+        updatedAt: true,
         assignee: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true } },
         blockedBy: {
@@ -180,20 +196,45 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
     });
     
     // Fetch review fields for all subtasks via raw MongoDB (workaround for Prisma 6.19.2 bug)
-    const reviewData: any = await prisma.$runCommandRaw({
-      find: 'subtasks',
-      filter: { parentTaskId: parentTaskId },
-      projection: { _id: 1, reviewStatus: 1, reviewedBy: 1, reviewedAt: 1, reviewComments: 1, revisionCount: 1 }
-    });
+    // Also fetch submittedForReviewAt which is stored as string in MongoDB
+    let reviewMap = new Map<string, any>();
+    try {
+      const reviewData: any = await prisma.$runCommandRaw({
+        find: 'subtasks',
+        filter: { parentTaskId: parentTaskId },
+        projection: { _id: 1, reviewStatus: 1, reviewedBy: 1, reviewedAt: 1, reviewComments: 1, revisionCount: 1, submittedForReviewAt: 1 }
+      });
 
-    const reviewMap = new Map<string, any>();
-    (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
-      reviewMap.set(r._id, r);
-    });
+      (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
+        reviewMap.set(r._id, r);
+      });
+    } catch (mongoError: any) {
+      console.error('[getSubtasks] Error fetching review fields via MongoDB:', mongoError);
+      console.error('[getSubtasks] MongoDB error details:', mongoError.message, mongoError.stack);
+      // Continue without review fields if MongoDB query fails
+    }
 
     // Merge review data with subtasks
     const subtasksWithReview = subtasks.map((s: any) => {
       const review = reviewMap.get(s.id) || {};
+      // Convert submittedForReviewAt to ISO string (may be string, ISODate, or Extended JSON)
+      let submittedForReviewAt = null;
+      if (review.submittedForReviewAt) {
+        try {
+          const val = review.submittedForReviewAt;
+          if (typeof val === 'string') {
+            submittedForReviewAt = new Date(val).toISOString();
+          } else if (val.$date) {
+            submittedForReviewAt = typeof val.$date === 'string'
+              ? new Date(val.$date).toISOString()
+              : new Date(parseInt(val.$date.$numberLong)).toISOString();
+          } else if (val instanceof Date) {
+            submittedForReviewAt = val.toISOString();
+          }
+        } catch (e) {
+          console.warn(`[getSubtasks] Failed to parse submittedForReviewAt for subtask ${s.id}:`, e);
+        }
+      }
       return {
         ...s,
         reviewStatus: review.reviewStatus || 'not_submitted',
@@ -201,6 +242,7 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
         reviewedAt: review.reviewedAt || null,
         reviewComments: review.reviewComments || null,
         revisionCount: review.revisionCount || 0,
+        submittedForReviewAt: submittedForReviewAt,
       };
     });
     
@@ -219,9 +261,25 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
     const { id } = req.params;
     const userId = req.user!.userId;
     
+    // Exclude submittedForReviewAt (stored as string, causes Prisma error)
     const subtask = await prisma.subtask.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        parentTaskId: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        assigneeId: true,
+        createdById: true,
+        startDate: true,
+        dueDate: true,
+        estimatedHours: true,
+        actualHours: true,
+        orderIndex: true,
+        createdAt: true,
+        updatedAt: true,
         parentTask: {
           select: {
             id: true,
@@ -334,6 +392,25 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
                           subtask.parentTask.assigneeId === userId || 
                           req.user!.role === 'admin';
     
+    // Convert submittedForReviewAt to ISO string (may be string, ISODate, or Extended JSON)
+    let submittedForReviewAt = null;
+    if (reviewFields.submittedForReviewAt) {
+      try {
+        const val = reviewFields.submittedForReviewAt;
+        if (typeof val === 'string') {
+          submittedForReviewAt = new Date(val).toISOString();
+        } else if (val.$date) {
+          submittedForReviewAt = typeof val.$date === 'string'
+            ? new Date(val.$date).toISOString()
+            : new Date(parseInt(val.$date.$numberLong)).toISOString();
+        } else if (val instanceof Date) {
+          submittedForReviewAt = val.toISOString();
+        }
+      } catch (e) {
+        console.warn(`[getSubtask] Failed to parse submittedForReviewAt:`, e);
+      }
+    }
+    
     // Merge regular fields with review fields
     res.json({
       ...subtask,
@@ -343,7 +420,7 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
       reviewedAt: reviewFields.reviewedAt,
       reviewComments: reviewFields.reviewComments,
       revisionCount: reviewFields.revisionCount || 0,
-      submittedForReviewAt: reviewFields.submittedForReviewAt,
+      submittedForReviewAt: submittedForReviewAt,
       reviewHistory: reviewFields.reviewHistory || [],
       accessLevel: hasFullAccess ? 'full' : 'view-only'
     });
@@ -362,9 +439,17 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     const { title, description, assigneeId, dueDate, status, estimatedHours, priority, startDate } = req.body;
     const userId = req.user!.userId;
     
+    // Exclude reviewedAt and submittedForReviewAt (stored as strings, causes Prisma error)
     const existing = await prisma.subtask.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        title: true,
+        assigneeId: true,
+        status: true,
+        startDate: true,
+        dueDate: true,
+        parentTaskId: true,
         parentTask: { select: { creatorId: true, assigneeId: true, dueDate: true } }
       }
     });
@@ -447,17 +532,38 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       updateData.startDate = startDate ? new Date(startDate) : null;
     }
     
-    // Update subtask using Prisma (regular fields only)
+    // Update subtask using Prisma (regular fields only, exclude reviewedAt and submittedForReviewAt)
     const updated = await prisma.subtask.update({
       where: { id },
       data: updateData,
-      include: {
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        assigneeId: true,
+        createdById: true,
+        startDate: true,
+        dueDate: true,
+        estimatedHours: true,
+        actualHours: true,
+        completedAt: true,
+        orderIndex: true,
+        createdAt: true,
+        updatedAt: true,
         assignee: { select: { id: true, name: true, email: true } }
       }
     });
     
     // Handle review fields separately using raw MongoDB (workaround for Prisma 6.19.2 bug)
     if (status === 'completed' && existing.status !== 'completed') {
+      if (!existing.parentTaskId) {
+        console.error(`[updateSubtask] Subtask ${id} has no parentTaskId`);
+        res.status(500).json({ error: 'Subtask has no parent task' });
+        return;
+      }
+      
       const parentTask = await prisma.task.findUnique({
         where: { id: existing.parentTaskId },
         select: { approvalType: true },
@@ -475,7 +581,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
                 u: {
                   $set: {
                     reviewStatus: 'pending_review',
-                    submittedForReviewAt: new Date(),
+                    submittedForReviewAt: { $date: new Date().toISOString() },
                   },
                   $push: {
                     reviewHistory: {
@@ -598,7 +704,15 @@ export const deleteSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    await prisma.subtask.delete({ where: { id } });
+    // Delete all related records first (relations use onDelete: NoAction)
+    await prisma.$transaction([
+      prisma.subtaskChecklistItem.deleteMany({ where: { subtaskId: id } }),
+      prisma.subtaskAttachment.deleteMany({ where: { subtaskId: id } }),
+      prisma.subtaskActivity.deleteMany({ where: { subtaskId: id } }),
+      prisma.subtaskComment.deleteMany({ where: { subtaskId: id } }),
+      prisma.subtaskDependency.deleteMany({ where: { OR: [{ subtaskId: id }, { dependsOnId: id }] } }),
+      prisma.subtask.delete({ where: { id } }),
+    ]);
     
     // Update parent status
     await updateParentTaskStatus(subtask.parentTaskId);
@@ -866,9 +980,25 @@ export const getMySubtasks = async (req: AuthRequest, res: Response) => {
       where.status = { not: 'completed' };
     }
     
+    // Exclude reviewedAt and submittedForReviewAt (stored as strings, causes Prisma error)
     const subtasks = await prisma.subtask.findMany({
       where,
-      include: {
+      select: {
+        id: true,
+        parentTaskId: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        assigneeId: true,
+        createdById: true,
+        startDate: true,
+        dueDate: true,
+        estimatedHours: true,
+        actualHours: true,
+        orderIndex: true,
+        createdAt: true,
+        updatedAt: true,
         parentTask: {
           select: {
             id: true,

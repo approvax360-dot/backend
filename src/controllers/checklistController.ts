@@ -9,10 +9,14 @@ export const getChecklistItems = async (req: AuthRequest, res: Response): Promis
   try {
     const { taskId } = req.params;
     
-    // Verify task exists and user has access
+    // Verify task exists and user has access - use select to exclude subtasksReviewedAt
     const task = await prisma.task.findUnique({
       where: { id: taskId },
-      include: {
+      select: {
+        id: true,
+        creatorId: true,
+        assigneeId: true,
+        // Exclude subtasksReviewedAt - not needed for checklist
         creator: { select: { organizationId: true } },
         assignee: { select: { organizationId: true } },
         department: { select: { organizationId: true } },

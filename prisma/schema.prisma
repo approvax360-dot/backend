@@ -254,7 +254,7 @@ model Task {
   
   // Task Duplication
   duplicatedFromTaskId String? // Reference to original task if this is a duplicate
-  duplicatedFromTask    Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: SetNull)
+  duplicatedFromTask    Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   duplicatedTasks      Task[]  @relation("TaskDuplication")
   
   createdAt DateTime @default(now())
@@ -299,7 +299,7 @@ model Subtask {
   
   // Parent relationship
   parentTaskId      String
-  parentTask        Task           @relation(fields: [parentTaskId], references: [id], onDelete: Cascade)
+  parentTask        Task           @relation(fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   // Core fields
   title             String
@@ -373,11 +373,11 @@ model SubtaskDependency {
   
   // The subtask that has the dependency (successor)
   subtaskId         String
-  subtask           Subtask        @relation("BlockedSubtask", fields: [subtaskId], references: [id], onDelete: Cascade)
+  subtask           Subtask        @relation("BlockedSubtask", fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   // The subtask it depends on (predecessor)
   dependsOnId       String
-  dependsOn         Subtask        @relation("BlockingSubtask", fields: [dependsOnId], references: [id], onDelete: Cascade)
+  dependsOn         Subtask        @relation("BlockingSubtask", fields: [dependsOnId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   // Type of dependency
   type              DependencyType @default(finish_to_start)
@@ -396,7 +396,7 @@ model SubtaskDependency {
 model SubtaskComment {
   id          String   @id @default(uuid()) @map("_id")
   subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   userId      String
   user        User     @relation("SubtaskCommentAuthor", fields: [userId], references: [id])
@@ -423,7 +423,7 @@ model SubtaskComment {
 model SubtaskActivity {
   id          String   @id @default(uuid()) @map("_id")
   subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   userId      String
   user        User     @relation("SubtaskActivityUser", fields: [userId], references: [id])
@@ -447,7 +447,7 @@ model SubtaskActivity {
 model SubtaskAttachment {
   id          String   @id @default(uuid()) @map("_id")
   subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   fileName    String
   fileUrl     String
@@ -466,7 +466,7 @@ model SubtaskAttachment {
 model SubtaskChecklistItem {
   id          String   @id @default(uuid()) @map("_id")
   subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   
   title       String
   description String?
@@ -522,7 +522,7 @@ model Flag {
 model TaskNode {
   id          String   @id @default(uuid()) @map("_id")
   taskId      String
-  task        Task     @relation(fields: [taskId], references: [id])
+  task        Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   fromUserId  String
   fromUser    User     @relation("NodeFrom", fields: [fromUserId], references: [id])
   toUserId    String
@@ -535,7 +535,7 @@ model TaskNode {
 model TaskApprover {
   id             String    @id @default(uuid()) @map("_id")
   taskId         String
-  task           Task      @relation(fields: [taskId], references: [id])
+  task           Task      @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   levelOrder     Int // 1, 2, 3... (order in approval queue)
   approverUserId String
   approver       User      @relation(fields: [approverUserId], references: [id])
@@ -577,7 +577,7 @@ model ApprovalTemplateStage {
 model Comment {
   id        String   @id @default(uuid()) @map("_id")
   taskId    String
-  task      Task     @relation(fields: [taskId], references: [id])
+  task      Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   content   String
@@ -589,7 +589,7 @@ model Comment {
 model TaskActivity {
   id          String   @id @default(uuid()) @map("_id")
   taskId      String
-  task        Task     @relation(fields: [taskId], references: [id])
+  task        Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   userId      String
   user        User     @relation(fields: [userId], references: [id])
   action      String // 'field_changed' | 'assigned' | 'status_changed' | 'due_date_changed' | 'title_changed' | etc.
@@ -605,7 +605,7 @@ model TaskActivity {
 model ReminderAcknowledgment {
   id             String   @id @default(uuid()) @map("_id")
   taskId         String
-  task           Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task           Task     @relation(fields: [taskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   userId         String
   user           User     @relation(fields: [userId], references: [id])
   reminderSentAt DateTime // When the reminder was sent
@@ -621,7 +621,7 @@ model ReminderAcknowledgment {
 model Attachment {
   id        String   @id @default(uuid()) @map("_id")
   taskId    String
-  task      Task     @relation(fields: [taskId], references: [id])
+  task      Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   filename  String
@@ -636,7 +636,7 @@ model Attachment {
 model ChecklistItem {
   id          String    @id @default(uuid()) @map("_id")
   taskId      String
-  task        Task      @relation(fields: [taskId], references: [id])
+  task        Task      @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   userId      String
   user        User      @relation(fields: [userId], references: [id])
   assigneeId  String?
@@ -1547,7 +1547,7 @@ model BroadcastMessage {
 model DueDateChangeRequest {
   id            String    @id @default(uuid()) @map("_id")
   taskId        String
-  task          Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task          Task      @relation(fields: [taskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   requestedById String
   requestedBy   User      @relation("DueDateChangeRequestRequester", fields: [requestedById], references: [id])
   requestedDate DateTime  @default(now())

@@ -13,9 +13,21 @@ export const getSubtaskAttachments = async (req: AuthRequest, res: Response) => 
     const { subtaskId } = req.params;
     const userId = req.user!.userId;
 
+    // Exclude submittedForReviewAt (stored as string, causes Prisma error)
     const subtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: { parentTask: true }
+      select: {
+        id: true,
+        createdById: true,
+        assigneeId: true,
+        parentTask: {
+          select: {
+            id: true,
+            creatorId: true,
+            assigneeId: true,
+          }
+        }
+      }
     });
 
     if (!subtask) {
@@ -73,9 +85,21 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
       return;
     }
 
+    // Exclude submittedForReviewAt (stored as string, causes Prisma error)
     const subtask = await prisma.subtask.findUnique({
       where: { id: subtaskId },
-      include: { parentTask: true }
+      select: {
+        id: true,
+        createdById: true,
+        assigneeId: true,
+        parentTask: {
+          select: {
+            id: true,
+            creatorId: true,
+            assigneeId: true,
+          }
+        }
+      }
     });
 
     if (!subtask) {
@@ -157,11 +181,21 @@ export const deleteSubtaskAttachment = async (req: AuthRequest, res: Response) =
     const { subtaskId, attachmentId } = req.params;
     const userId = req.user!.userId;
 
+    // Exclude submittedForReviewAt from subtask (stored as string, causes Prisma error)
     const attachment = await prisma.subtaskAttachment.findUnique({
       where: { id: attachmentId },
       include: {
         subtask: {
-          include: { parentTask: true }
+          select: {
+            id: true,
+            createdById: true,
+            parentTask: {
+              select: {
+                id: true,
+                creatorId: true,
+              }
+            }
+          }
         }
       }
     });

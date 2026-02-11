@@ -171,10 +171,15 @@ export const generateTaskApproversFromTemplate = async (
     } else if (stage.approverType === 'dynamic_role') {
       // Handle dynamic roles like 'HOD'
       if (stage.approverValue === 'HOD') {
-        // Get task's department HOD
+        // Get task's department HOD - use select to exclude subtasksReviewedAt
         const task = await prisma.task.findUnique({
           where: { id: taskId },
-          include: { department: true },
+          select: {
+            id: true,
+            departmentId: true,
+            // Exclude subtasksReviewedAt - not needed here
+            department: true,
+          },
         });
         if (task?.departmentId) {
           const hod = await prisma.user.findFirst({
@@ -274,9 +279,15 @@ export const processTaskCompletion = async (
   completerUserId: string,
   io?: any
 ): Promise<{ success: boolean; error?: string; approvers: TaskApprover[] }> => {
+  // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
   const task = await prisma.task.findUnique({
     where: { id: taskId },
-    include: {
+    select: {
+      id: true,
+      status: true,
+      approvalType: true,
+      approvalTemplateId: true,
+      // Exclude subtasksReviewedAt - not needed for approval processing
       department: true,
       approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
     },
@@ -386,9 +397,15 @@ export const processApproval = async (
   approverUserId: string,
   io?: any
 ): Promise<{ success: boolean; error?: string; isComplete: boolean }> => {
+  // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
   const task = await prisma.task.findUnique({
     where: { id: taskId },
-    include: { approvers: { orderBy: { levelOrder: 'asc' } } },
+    select: {
+      id: true,
+      status: true,
+      // Exclude subtasksReviewedAt - not needed for approval processing
+      approvers: { orderBy: { levelOrder: 'asc' } },
+    },
   });
 
   if (!task) {
@@ -514,9 +531,16 @@ export const processRejection = async (
   rejectionType: 'reject' | 'suggest_changes' = 'reject',
   io?: any
 ): Promise<{ success: boolean; error?: string }> => {
+  // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
   const task = await prisma.task.findUnique({
     where: { id: taskId },
-    include: { approvers: true },
+    select: {
+      id: true,
+      assigneeId: true,
+      creatorId: true,
+      // Exclude subtasksReviewedAt - not needed for rejection processing
+      approvers: true,
+    },
   });
 
   if (!task) {

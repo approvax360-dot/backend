@@ -105,6 +105,10 @@ const io = new Server(httpServer, {
     methods: ['GET', 'POST'],
     credentials: true,
   },
+  allowEIO3: true, // Allow Engine.IO v3 clients for backward compatibility
+  transports: ['polling', 'websocket'],
+  pingTimeout: 60000,
+  pingInterval: 25000,
 });
 
 // Socket.io connection handling
@@ -147,9 +151,23 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('disconnect', () => {
-    console.log('Client disconnected:', socket.id);
+  socket.on('disconnect', (reason) => {
+    console.log('Client disconnected:', socket.id, 'Reason:', reason);
   });
+
+  socket.on('error', (error) => {
+    console.error('Socket error:', error);
+  });
+});
+
+// Handle connection errors
+io.engine.on('connection_error', (err) => {
+  console.error('Socket.IO connection error:', err);
+});
+
+// Handle invalid session IDs (400 errors)
+io.engine.on('upgrade_error', (err) => {
+  console.error('Socket.IO upgrade error:', err);
 });
 
 // Make io available to routes/controllers
@@ -160,6 +178,14 @@ app.set('io', io);
 // Setting to 1 means we only trust the first proxy (Render's load balancer)
 // This prevents IP spoofing while still working with Render's infrastructure
 app.set('trust proxy', 1);
+
+// Skip middleware for Socket.IO requests
+app.use((req, res, next) => {
+  if (req.path.startsWith('/socket.io/')) {
+    return next();
+  }
+  next();
+});
 
 // Handle preflight OPTIONS requests FIRST - before ANY other middleware
 app.options('*', (req, res) => {
