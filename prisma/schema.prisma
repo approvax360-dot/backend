@@ -28,7 +28,7 @@ model User {
 
   createdTasks           Task[]          @relation("TaskCreator")
   assignedTasks          Task[]          @relation("TaskAssignee")
-  reviewedTaskSubtasks       Task[]          @relation("TaskSubtasksReviewer")
+  reviewedTaskSubtasks   Task[]          @relation("TaskSubtasksReviewer")
   taskNodesFrom          TaskNode[]      @relation("NodeFrom")
   taskNodesTo            TaskNode[]      @relation("NodeTo")
   taskApprovers          TaskApprover[]
@@ -111,7 +111,6 @@ model User {
   subtaskChecklistsCreated   SubtaskChecklistItem[] @relation("SubtaskChecklistCreator")
   subtaskChecklistsAssigned  SubtaskChecklistItem[] @relation("SubtaskChecklistAssignee")
   subtaskChecklistsCompleted SubtaskChecklistItem[] @relation("SubtaskChecklistCompleter")
-  
 
   // InfoDesk Relations
   infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
@@ -317,7 +316,7 @@ model Subtask {
   // Timing & scheduling
   startDate         DateTime?      // User-defined start date
   dueDate           DateTime?      // User-defined due date
-  completedAt       DateTime?      // Auto-set when status â†’ completed
+  completedAt       DateTime?      // Auto-set when status → completed
   estimatedHours    Float?         // Estimated effort
   actualHours       Float?         // Actual time spent (future: time tracking)
   

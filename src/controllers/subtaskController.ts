@@ -16,6 +16,34 @@ import {
   calculateCriticalPath
 } from '../utils/subtaskHelpers';
 
+// Helper: parse a date string (YYYY-MM-DD or ISO) into UTC midnight to avoid timezone shift
+function parseToUTCDate(value: any): Date | null {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    if (!value.includes('T')) {
+      // Date-only string "YYYY-MM-DD" → UTC midnight
+      const [year, month, day] = value.split('-').map(Number);
+      if (year && month && day) {
+        return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      }
+    } else {
+      // ISO string with time — extract date part to avoid timezone conversion
+      const datePart = value.split('T')[0];
+      const [year, month, day] = datePart.split('-').map(Number);
+      if (year && month && day) {
+        return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      }
+    }
+  }
+  try {
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return null;
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
+  } catch {
+    return null;
+  }
+}
+
 // ============================================
 // CREATE SUBTASK
 // ============================================
@@ -58,7 +86,10 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     // Validate date range
-    if (startDate && dueDate && new Date(startDate) > new Date(dueDate)) {
+    const parsedStartDate = parseToUTCDate(startDate);
+    const parsedDueDate = parseToUTCDate(dueDate);
+
+    if (startDate && dueDate && parsedStartDate && parsedDueDate && parsedStartDate > parsedDueDate) {
       res.status(400).json({ 
         error: 'Start date cannot be later than due date' 
       });
@@ -66,7 +97,7 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     // Validate due date (must be <= parent due date)
-    if (dueDate && task.dueDate && new Date(dueDate) > task.dueDate) {
+    if (dueDate && task.dueDate && parsedDueDate && parsedDueDate > task.dueDate) {
       res.status(400).json({ 
         error: 'Subtask due date cannot be later than parent task due date' 
       });
@@ -88,8 +119,8 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
         title: title.trim(),
         description: description?.trim() || null,
         assigneeId: assigneeId || null,
-        startDate: startDate ? new Date(startDate) : null,
-        dueDate: dueDate ? new Date(dueDate) : null,
+        startDate: parsedStartDate,
+        dueDate: parsedDueDate,
         estimatedHours: estimatedHours || null,
         priority: priority || null,
         orderIndex,
@@ -471,8 +502,8 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     // Validate date range
-    const finalStartDate = startDate !== undefined ? (startDate ? new Date(startDate) : null) : existing.startDate;
-    const finalDueDate = dueDate !== undefined ? (dueDate ? new Date(dueDate) : null) : existing.dueDate;
+    const finalStartDate = startDate !== undefined ? (startDate ? parseToUTCDate(startDate) : null) : existing.startDate;
+    const finalDueDate = dueDate !== undefined ? (dueDate ? parseToUTCDate(dueDate) : null) : existing.dueDate;
     
     if (finalStartDate && finalDueDate && finalStartDate > finalDueDate) {
       res.status(400).json({ 
@@ -482,7 +513,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     // Validate due date
-    if (dueDate && existing.parentTask.dueDate && new Date(dueDate) > existing.parentTask.dueDate) {
+    if (dueDate && existing.parentTask.dueDate && parseToUTCDate(dueDate) && parseToUTCDate(dueDate)! > existing.parentTask.dueDate) {
       res.status(400).json({ 
         error: 'Subtask due date cannot be later than parent task due date' 
       });
@@ -509,7 +540,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     if (title !== undefined) updateData.title = title.trim();
     if (description !== undefined) updateData.description = description?.trim() || null;
     if (assigneeId !== undefined) updateData.assigneeId = assigneeId;
-    if (dueDate !== undefined) updateData.dueDate = dueDate ? new Date(dueDate) : null;
+    if (dueDate !== undefined) updateData.dueDate = dueDate ? parseToUTCDate(dueDate) : null;
     if (estimatedHours !== undefined) updateData.estimatedHours = estimatedHours;
     if (priority !== undefined) updateData.priority = priority;
     
@@ -529,7 +560,7 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     if (startDate !== undefined) {
-      updateData.startDate = startDate ? new Date(startDate) : null;
+      updateData.startDate = startDate ? parseToUTCDate(startDate) : null;
     }
     
     // Update subtask using Prisma (regular fields only, exclude reviewedAt and submittedForReviewAt)

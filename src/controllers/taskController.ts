@@ -85,6 +85,19 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    // Validate that specific approval type has at least one approver
+    if (approvalType === 'specific') {
+      const validApprovers = Array.isArray(manualApprovers)
+        ? manualApprovers.filter((a: any) => a.approverUserId)
+        : [];
+      if (validApprovers.length === 0) {
+        res.status(400).json({
+          error: 'At least one approver is required when using "Specific Approver" approval type'
+        });
+        return;
+      }
+    }
+
     // Get organization settings to check if back-dated entries are allowed
     let allowBackDatedEntries = false;
     if (req.user?.organizationId) {
@@ -577,11 +590,25 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       where.status = { not: 'completed' };
     }
     
-    if (assigneeId) where.assigneeId = assigneeId;
+    if (assigneeId) {
+      if (Array.isArray(assigneeId)) {
+        const ids = assigneeId.map(String).filter(Boolean);
+        if (ids.length > 0) where.assigneeId = { in: ids };
+      } else {
+        where.assigneeId = assigneeId;
+      }
+    }
     if (creatorId) where.creatorId = creatorId;
     if (projectId) where.projectId = projectId;
     if (folderId) where.folderId = folderId;
-    if (departmentId) where.departmentId = departmentId;
+    if (departmentId) {
+      if (Array.isArray(departmentId)) {
+        const ids = departmentId.map(String).filter(Boolean);
+        if (ids.length > 0) where.departmentId = { in: ids };
+      } else {
+        where.departmentId = departmentId;
+      }
+    }
 
     // Initialize AND array for complex filters
     const additionalFilters: any[] = [];
@@ -2024,7 +2051,8 @@ export const forwardTask = async (req: AuthRequest, res: Response): Promise<void
       where: { id },
       data: {
         assigneeId: toUserId,
-        status: task.status === 'open' ? 'in_progress' : task.status,
+        // Reset to 'open' so the new assignee sees "Start Task"
+        status: (task.status === 'open' || task.status === 'in_progress') ? 'open' : task.status,
       },
       include: {
         assignee: { select: { id: true, name: true, email: true } },
@@ -6661,9 +6689,9 @@ export const getTasksNeedingApprovalManagement = async (req: AuthRequest, res: R
       // Continue without org filter if it fails
     }
 
-    // Build base where clause
+    // Build base where clause (skip 360 — auto-managed via forward path)
     const baseWhere: any = {
-      approvalType: { not: 'none' },
+      approvalType: { notIn: ['none', '360'] },
       ...(includeCompleted !== 'true' ? { status: { not: 'completed' } } : {}),
     };
 
@@ -6837,7 +6865,9 @@ export const replaceUserInTasks = async (req: AuthRequest, res: Response): Promi
     const updates: any = {};
     let updateCount = 0;
 
-    // Replace assignee
+    // ── Task-level replacements ──
+
+    // Replace task assignee
     if (replaceType === 'assignee' || replaceType === 'both') {
       const assigneeTasks = await prisma.task.updateMany({
         where: { assigneeId: oldUserId },
@@ -6847,7 +6877,7 @@ export const replaceUserInTasks = async (req: AuthRequest, res: Response): Promi
       updates.assigneeTasks = assigneeTasks.count;
     }
 
-    // Replace creator (optional - usually we keep creator for audit)
+    // Replace task creator
     if (replaceType === 'creator' || replaceType === 'both') {
       const creatorTasks = await prisma.task.updateMany({
         where: { creatorId: oldUserId },
@@ -6857,11 +6887,85 @@ export const replaceUserInTasks = async (req: AuthRequest, res: Response): Promi
       updates.creatorTasks = creatorTasks.count;
     }
 
+    // ── Subtask-level replacements ──
+
+    // Replace subtask assignee
+    if (replaceType === 'assignee' || replaceType === 'both') {
+      const subtaskAssignees = await prisma.subtask.updateMany({
+        where: { assigneeId: oldUserId },
+        data: { assigneeId: newUserId },
+      });
+      updateCount += subtaskAssignees.count;
+      updates.subtaskAssignees = subtaskAssignees.count;
+    }
+
+    // Replace subtask creator
+    if (replaceType === 'creator' || replaceType === 'both') {
+      const subtaskCreators = await prisma.subtask.updateMany({
+        where: { createdById: oldUserId },
+        data: { createdById: newUserId },
+      });
+      updateCount += subtaskCreators.count;
+      updates.subtaskCreators = subtaskCreators.count;
+    }
+
+    // ── Checklist-level replacements (always replace) ──
+
+    // Replace task checklist item assignees
+    const checklistAssignees = await prisma.checklistItem.updateMany({
+      where: { assigneeId: oldUserId },
+      data: { assigneeId: newUserId },
+    });
+    updateCount += checklistAssignees.count;
+    updates.checklistAssignees = checklistAssignees.count;
+
+    // Replace subtask checklist item assignees
+    const subtaskChecklistAssignees = await prisma.subtaskChecklistItem.updateMany({
+      where: { assigneeId: oldUserId },
+      data: { assigneeId: newUserId },
+    });
+    updateCount += subtaskChecklistAssignees.count;
+    updates.subtaskChecklistAssignees = subtaskChecklistAssignees.count;
+
+    // Replace subtask checklist item creators
+    if (replaceType === 'creator' || replaceType === 'both') {
+      const subtaskChecklistCreators = await prisma.subtaskChecklistItem.updateMany({
+        where: { createdById: oldUserId },
+        data: { createdById: newUserId },
+      });
+      updateCount += subtaskChecklistCreators.count;
+      updates.subtaskChecklistCreators = subtaskChecklistCreators.count;
+    }
+
+    // ── Document-level replacements ──
+
+    // Replace document creator
+    if (replaceType === 'creator' || replaceType === 'both') {
+      const documentCreators = await prisma.document.updateMany({
+        where: { createdById: oldUserId },
+        data: { createdById: newUserId },
+      });
+      updateCount += documentCreators.count;
+      updates.documentCreators = documentCreators.count;
+    }
+
+    // Replace document approvers (always replace)
+    const documentApprovers = await prisma.documentApprover.updateMany({
+      where: { approverUserId: oldUserId },
+      data: { approverUserId: newUserId },
+    });
+    updateCount += documentApprovers.count;
+    updates.documentApprovers = documentApprovers.count;
+
+    // ── Activity logs ──
+
     // Create activity log for affected tasks (limit to avoid too many logs)
     const affectedTasks = await prisma.task.findMany({
       where: {
-        ...(replaceType === 'assignee' || replaceType === 'both' ? { assigneeId: newUserId } : {}),
-        ...(replaceType === 'creator' || replaceType === 'both' ? { creatorId: newUserId } : {}),
+        OR: [
+          ...(replaceType === 'assignee' || replaceType === 'both' ? [{ assigneeId: newUserId }] : []),
+          ...(replaceType === 'creator' || replaceType === 'both' ? [{ creatorId: newUserId }] : []),
+        ],
       },
       select: { id: true },
       take: 100, // Limit to avoid too many logs
@@ -6876,13 +6980,13 @@ export const replaceUserInTasks = async (req: AuthRequest, res: Response): Promi
           fieldName: replaceType,
           oldValue: oldUser.name,
           newValue: newUser.name,
-          description: `Admin replaced ${oldUser.name} with ${newUser.name} in tasks (${replaceType})`,
+          description: `Admin transferred ownership from ${oldUser.name} to ${newUser.name} (${replaceType}) — includes tasks, subtasks, checklists & documents`,
         })),
       });
     }
 
     res.json({
-      message: 'User replaced successfully in tasks',
+      message: 'Ownership transferred successfully across tasks, subtasks, checklists & documents',
       updates,
       totalUpdated: updateCount,
     });
@@ -6995,10 +7099,14 @@ export const getInactiveUsersWithCounts = async (req: AuthRequest, res: Response
 
     const usersWithCounts = await Promise.all(
       inactiveUsers.map(async (user) => {
-        const [assigneeTasks, creatorTasks, approverCount] = await Promise.all([
+        const [assigneeTasks, creatorTasks, approverCount, subtaskAssignee, subtaskCreator, checklistAssignee, documentCreator] = await Promise.all([
           prisma.task.count({ where: { assigneeId: user.id } }),
           prisma.task.count({ where: { creatorId: user.id } }),
           prisma.taskApprover.count({ where: { approverUserId: user.id, status: 'pending' } }),
+          prisma.subtask.count({ where: { assigneeId: user.id } }),
+          prisma.subtask.count({ where: { createdById: user.id } }),
+          prisma.checklistItem.count({ where: { assigneeId: user.id } }),
+          prisma.document.count({ where: { createdById: user.id } }),
         ]);
 
         return {
@@ -7007,6 +7115,10 @@ export const getInactiveUsersWithCounts = async (req: AuthRequest, res: Response
             assignedTasks: assigneeTasks,
             createdTasks: creatorTasks,
             pendingApprovals: approverCount,
+            subtaskAssignee,
+            subtaskCreator,
+            checklistAssignee,
+            documentCreator,
           },
         };
       })
