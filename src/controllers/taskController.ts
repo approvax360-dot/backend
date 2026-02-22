@@ -3916,23 +3916,49 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           }
 
           updateData.recurrenceType = newRecurrenceType;
-          updateData.recurrenceRule = typeof newRecurrenceRule === 'string' 
-            ? newRecurrenceRule 
+          updateData.recurrenceRule = typeof newRecurrenceRule === 'string'
+            ? newRecurrenceRule
             : JSON.stringify(newRecurrenceRule);
           updateData.nextRecurrenceDate = calculatedNextRecurrenceDate;
 
-          const oldRecurrenceSummary = oldTask.recurrenceType 
-            ? `${oldTask.recurrenceType} (${oldTask.recurrenceRule || 'no rule'})` 
-            : 'none';
-          const newRecurrenceSummary = `${newRecurrenceType} (${newRecurrenceRule || 'no rule'})`;
+          const typeChanged = newRecurrenceType !== oldTask.recurrenceType;
+          const ruleOnlyChanged = !typeChanged && newRecurrenceRule !== oldTask.recurrenceRule;
 
-          activities.push({
-            action: 'recurrence_changed',
-            fieldName: 'recurrence',
-            oldValue: oldRecurrenceSummary,
-            newValue: newRecurrenceSummary,
-            description: `Recurrence changed from ${oldRecurrenceSummary} to ${newRecurrenceSummary}`,
-          });
+          const shortSummary = (type: string | null, ruleStr: string | null): string => {
+            if (!type || type === 'none') return 'none';
+            try {
+              const r = parseRecurrenceRule(ruleStr ? (typeof ruleStr === 'string' ? ruleStr : JSON.stringify(ruleStr)) : null);
+              if (!r) return type;
+              const parts: string[] = [];
+              if (r.durationDays) parts.push(`duration ${r.durationDays} day(s)`);
+              if (r.interval && r.interval > 1) parts.push(`every ${r.interval}`);
+              return parts.length ? `${type} (${parts.join(', ')})` : type;
+            } catch {
+              return type;
+            }
+          };
+
+          if (ruleOnlyChanged) {
+            activities.push({
+              action: 'recurrence_changed',
+              fieldName: 'recurrence',
+              oldValue: shortSummary(oldTask.recurrenceType, oldTask.recurrenceRule),
+              newValue: shortSummary(newRecurrenceType, newRecurrenceRule),
+              description: 'Recurrence rule updated',
+            });
+          } else {
+            const oldShort = shortSummary(oldTask.recurrenceType, oldTask.recurrenceRule);
+            const newShort = shortSummary(newRecurrenceType, newRecurrenceRule);
+            activities.push({
+              action: 'recurrence_changed',
+              fieldName: 'recurrence',
+              oldValue: oldShort,
+              newValue: newShort,
+              description: typeChanged
+                ? `Recurrence changed from ${oldShort} to ${newShort}`
+                : 'Recurrence rule updated',
+            });
+          }
         }
       }
     }
@@ -4198,7 +4224,7 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
   }
 };
 
-// Get task counts for badges (approval bucket, waiting on, resubmission)
+// Get task counts for badges (approval bucket, waiting on, resubmission, reminders)
 export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
@@ -4399,10 +4425,27 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
       },
     });
 
+    // Pending reminder acknowledgments for current user (creator or assignee visibility)
+    const remindersCount = await prisma.task.count({
+      where: {
+        AND: [
+          {
+            OR: [{ assigneeId: userId }, { creatorId: userId }],
+          },
+          {
+            reminderType: { not: 'none' },
+            lastReminderSentAt: { not: null },
+            reminderAcknowledgedAt: null,
+          },
+        ],
+      },
+    });
+
     res.json({
       approvalBucket: approvalBucketCount,
       waitingOn: waitingOnCount,
       resubmission: resubmissionCount,
+      reminders: remindersCount,
     });
   } catch (error: any) {
     console.error('Get task counts error:', error);

@@ -78,11 +78,17 @@ export async function processConversationalInput(
     actualSessionId = slotMemory.sessionId;
   }
 
-  // Detect change request
-  const isChangeRequest = userInput.trim().startsWith('CHANGE REQUEST:');
-  const cleanInput = isChangeRequest 
-    ? userInput.replace(/^CHANGE REQUEST:\s*/i, '').trim()
-    : userInput;
+  // Detect change request (explicit OR inferred when user edits an existing proposal)
+  const rawInput = userInput.trim();
+  const explicitChangeRequest = rawInput.startsWith('CHANGE REQUEST:');
+  const inferredChangeRequest =
+    !explicitChangeRequest &&
+    Boolean(sessionId) &&
+    /^(change|update|modify|edit|set|add|remove|assign|reassign|move|shift|replace)\b/i.test(rawInput);
+  const isChangeRequest = explicitChangeRequest || inferredChangeRequest;
+  const cleanInput = explicitChangeRequest
+    ? rawInput.replace(/^CHANGE REQUEST:\s*/i, '').trim()
+    : rawInput;
 
   // Add user input to history (use original, not cleaned)
   slotMemory.addToHistory('user', userInput);
@@ -232,6 +238,20 @@ export async function processConversationalInput(
     } else {
       checklistSuggestions = [];
     }
+  }
+
+  // Persist checklist suggestions into session slots so confirm step can reliably use them
+  if (checklistSuggestions.length > 0) {
+    slotMemory.update({
+      checklistItems: {
+        value: checklistSuggestions.map((item) => ({
+          title: item.title,
+          assigneeId: item.assigneeId,
+        })),
+        confidence: 0.85,
+        source: 'inference',
+      },
+    });
   }
 
   // Check if we have all required slots
@@ -487,6 +507,47 @@ async function extractEntitiesFromText(
   }
 
   // Extract project name from text
+  // Prefer explicit "in/for/under <name> project" first (handles lower-case and avoids greedy full-sentence captures)
+  const anchoredProjectMatch = text.match(/\b(?:in|for|under)\s+([a-z0-9][a-z0-9\s&().-]{1,80}?)\s+project\b/i);
+  if (anchoredProjectMatch && !updates.projectId) {
+    let projectCandidate = anchoredProjectMatch[1]
+      .replace(/\b(by|to|and|with|submit|due)\b.*$/i, '')
+      .trim()
+      .replace(/\s+/g, ' ');
+
+    if (projectCandidate.length >= 2) {
+      const anchoredProject = await prisma.project.findFirst({
+        where: {
+          organizationId,
+          OR: [
+            { name: { contains: projectCandidate, mode: 'insensitive' } },
+            { name: { contains: projectCandidate.split(' ')[0], mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true, name: true },
+      });
+      if (anchoredProject) {
+        erneCache.cacheProject(organizationId, projectCandidate, anchoredProject.id, anchoredProject.name);
+        updates.projectId = {
+          value: anchoredProject.id,
+          confidence: 0.9,
+          source: 'user_input',
+        };
+        updates.projectName = {
+          value: anchoredProject.name,
+          confidence: 0.9,
+          source: 'user_input',
+        };
+      } else {
+        updates.projectName = {
+          value: `${projectCandidate} project`,
+          confidence: 0.7,
+          source: 'user_input',
+        };
+      }
+    }
+  }
+
   const projectPatterns = [
     /\b(?:for|in|under|of)\s+([A-Z][a-zA-Z0-9\s]+(?:project|department|dept|initiative|program))\b/i,
     /\b([A-Z][a-zA-Z0-9\s]+(?:project|department|dept))\b/i,
@@ -497,7 +558,7 @@ async function extractEntitiesFromText(
 
   for (const pattern of projectPatterns) {
     const match = text.match(pattern);
-    if (match && !updates.projectId) {
+    if (match && !updates.projectId && !updates.projectName) {
       const projectName = match[1].trim();
       
       // Check cache first
@@ -652,6 +713,26 @@ async function findUserByName(name: string, organizationId: string) {
   };
 
   const nameLower = normalizeName(name);
+  const nameParts = nameLower.split(' ').filter(Boolean);
+  const singleToken = nameParts.length === 1;
+  const genericStopwords = new Set([
+    'agreement',
+    'project',
+    'developer',
+    'consent',
+    'draft',
+    'task',
+    'document',
+    'file',
+    'society',
+    'group',
+  ]);
+
+  // Guardrail: avoid mapping generic business words to users
+  if (!nameLower || genericStopwords.has(nameLower) || (singleToken && nameLower.length < 3)) {
+    console.log(`[ERNE] ⚠️  Skipping non-person token for assignee match: "${name}"`);
+    return null;
+  }
   
   // Exact match (normalized) - case insensitive
   let match = users.find(u => normalizeName(u.name) === nameLower);
@@ -691,7 +772,6 @@ async function findUserByName(name: string, organizationId: string) {
   match = users.find(u => normalizeName(u.name).includes(nameLower));
   if (match) {
     console.log(`[ERNE] ✅ Contains match: "${name}" -> "${match.name}"`);
-    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
@@ -699,21 +779,24 @@ async function findUserByName(name: string, organizationId: string) {
   match = users.find(u => nameLower.includes(normalizeName(u.name)));
   if (match) {
     console.log(`[ERNE] ✅ Reverse contains match: "${name}" -> "${match.name}"`);
-    erneCache.cacheUser(organizationId, name, match.id, match.name);
     return match;
   }
 
-  // Fuzzy match: check if first letters match (handles "ANiket" vs "Aniket")
-  const firstLetters = nameLower.split(' ').map(n => n[0]).join('');
-  match = users.find(u => {
-    const userFirstLetters = normalizeName(u.name).split(' ').map(n => n[0]).join('');
-    return userFirstLetters === firstLetters && 
-           normalizeName(u.name).length >= nameLower.length * 0.7; // At least 70% length match
-  });
-  if (match) {
-    console.log(`[ERNE] ✅ Fuzzy match: "${name}" -> "${match.name}"`);
-    erneCache.cacheUser(organizationId, name, match.id, match.name);
-    return match;
+  // Fuzzy match (strict): only for multi-token person-like names
+  if (!singleToken) {
+    const firstLetters = nameParts.map(n => n[0]).join('');
+    match = users.find(u => {
+      const normalizedUser = normalizeName(u.name);
+      const userParts = normalizedUser.split(' ').filter(Boolean);
+      const userFirstLetters = userParts.map(n => n[0]).join('');
+      return userFirstLetters === firstLetters &&
+             userParts.length >= 2 &&
+             normalizedUser.length >= nameLower.length * 0.85;
+    });
+    if (match) {
+      console.log(`[ERNE] ✅ Fuzzy match: "${name}" -> "${match.name}"`);
+      return match;
+    }
   }
 
   console.log(`[ERNE] ⚠️  No user match found for: "${name}"`);
@@ -1056,19 +1139,38 @@ async function generateTaskProposalAI(
 
     // Validate required fields
     if (!proposal.title || typeof proposal.title !== 'string') {
-      throw new Error('Invalid proposal: title is required and must be a string');
+      if (isChangeRequest && currentProposal?.title) {
+        proposal.title = currentProposal.title;
+      } else {
+        throw new Error('Invalid proposal: title is required and must be a string');
+      }
     }
     if (!proposal.description || typeof proposal.description !== 'string') {
-      throw new Error('Invalid proposal: description is required and must be a string');
+      if (isChangeRequest && currentProposal?.description) {
+        proposal.description = currentProposal.description;
+      } else {
+        throw new Error('Invalid proposal: description is required and must be a string');
+      }
     }
     if (!Array.isArray(proposal.checklistItems)) {
-      throw new Error('Invalid proposal: checklistItems must be an array');
+      proposal.checklistItems = isChangeRequest
+        ? (currentProposal?.checklistItems || [])
+        : [];
     }
     if (proposal.checklistItems.length === 0) {
-      throw new Error('Checklist empty — unacceptable for enterprise task');
+      if (isChangeRequest && currentProposal?.checklistItems?.length) {
+        // Change requests can be partial updates (e.g., only assignee/date change)
+        proposal.checklistItems = currentProposal.checklistItems;
+      } else {
+        throw new Error('Checklist empty — unacceptable for enterprise task');
+      }
     }
     if (!['low', 'medium', 'high'].includes(proposal.priority)) {
-      throw new Error('Invalid proposal: priority must be low, medium, or high');
+      if (isChangeRequest) {
+        proposal.priority = 'medium';
+      } else {
+        throw new Error('Invalid proposal: priority must be low, medium, or high');
+      }
     }
 
     // Validate checklist items are strings

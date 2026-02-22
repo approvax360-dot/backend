@@ -1,6 +1,6 @@
 import prisma from '../database';
 import { Task } from '@prisma/client';
-import { addDays, addWeeks, addMonths, isBefore, parseISO, format, getDay, getDate, startOfMonth, subDays } from 'date-fns';
+import { addDays, addWeeks, addMonths, isBefore, parseISO, format, getDay, getDate, startOfMonth, subDays, differenceInDays } from 'date-fns';
 
 interface RecurrenceRule {
   interval?: number; // e.g., every 2 days, every 3 weeks
@@ -551,18 +551,138 @@ export const createRecurringTaskInstance = async (
       where: { taskId: parentTask.id },
     });
 
+    // Safety: keep only user IDs that still exist to avoid FK failures during cloning
+    const candidateUserIds = new Set<string>();
+    candidateUserIds.add(parentTask.creatorId);
+    for (const item of parentChecklistItems) {
+      if (item.userId) candidateUserIds.add(item.userId);
+      if (item.assigneeId) candidateUserIds.add(item.assigneeId);
+    }
+
+    // Copy parent subtasks (template breakdown) to recurring child task
+    const parentSubtasks = await prisma.subtask.findMany({
+      where: { parentTaskId: parentTask.id },
+      include: {
+        checklistItems: {
+          orderBy: { orderIndex: 'asc' },
+        },
+        blockedBy: {
+          select: {
+            dependsOnId: true,
+            type: true,
+            createdById: true,
+          },
+        },
+      },
+      orderBy: { orderIndex: 'asc' },
+    });
+
+    for (const subtask of parentSubtasks) {
+      if (subtask.createdById) candidateUserIds.add(subtask.createdById);
+      if (subtask.assigneeId) candidateUserIds.add(subtask.assigneeId);
+      for (const checklistItem of subtask.checklistItems) {
+        if (checklistItem.createdById) candidateUserIds.add(checklistItem.createdById);
+        if (checklistItem.assigneeId) candidateUserIds.add(checklistItem.assigneeId);
+      }
+      for (const dependency of subtask.blockedBy) {
+        if (dependency.createdById) candidateUserIds.add(dependency.createdById);
+      }
+    }
+
+    const existingUsers = await prisma.user.findMany({
+      where: { id: { in: Array.from(candidateUserIds) } },
+      select: { id: true },
+    });
+    const existingUserIds = new Set(existingUsers.map((u) => u.id));
+    const resolveRequiredUserId = (userId: string | null | undefined): string =>
+      userId && existingUserIds.has(userId) ? userId : parentTask.creatorId;
+    const resolveOptionalUserId = (userId: string | null | undefined): string | null =>
+      userId && existingUserIds.has(userId) ? userId : null;
+
     for (const item of parentChecklistItems) {
       await prisma.checklistItem.create({
         data: {
           taskId: newTask.id,
-          userId: item.userId, // Keep same creator
+          userId: resolveRequiredUserId(item.userId), // Keep creator when valid; fallback to parent creator
           title: item.title,
-          description: item.description, // Copy description if exists
-          completed: false, // Always start as incomplete for new instance
-          assigneeId: item.assigneeId, // Copy assignee if exists
-          // Don't copy completedAt or completedBy - new instance starts fresh
+          description: item.description,
+          completed: false,
+          assigneeId: resolveOptionalUserId(item.assigneeId),
         },
       });
+    }
+
+    if (parentSubtasks.length > 0) {
+      const oldToNewSubtaskId = new Map<string, string>();
+
+      for (const parentSubtask of parentSubtasks) {
+        // Keep subtask schedule relative to parent task start date
+        const subtaskStartDate =
+          parentSubtask.startDate && parentTask.startDate
+            ? addDays(newStartDate, differenceInDays(parentSubtask.startDate, parentTask.startDate))
+            : null;
+
+        const subtaskDueDate =
+          parentSubtask.dueDate && parentTask.startDate
+            ? addDays(newStartDate, differenceInDays(parentSubtask.dueDate, parentTask.startDate))
+            : null;
+
+        const newSubtask = await prisma.subtask.create({
+          data: {
+            parentTaskId: newTask.id,
+            title: parentSubtask.title,
+            description: parentSubtask.description,
+            status: 'pending',
+            priority: parentSubtask.priority,
+            assigneeId: resolveOptionalUserId(parentSubtask.assigneeId),
+            createdById: resolveRequiredUserId(parentSubtask.createdById),
+            startDate: subtaskStartDate,
+            dueDate: subtaskDueDate,
+            estimatedHours: parentSubtask.estimatedHours,
+            orderIndex: parentSubtask.orderIndex,
+            organizationId: parentSubtask.organizationId,
+          },
+        });
+
+        oldToNewSubtaskId.set(parentSubtask.id, newSubtask.id);
+
+        // Copy subtask checklist template items (reset completion state)
+        for (const checklistItem of parentSubtask.checklistItems) {
+          await prisma.subtaskChecklistItem.create({
+            data: {
+              subtaskId: newSubtask.id,
+              title: checklistItem.title,
+              description: checklistItem.description,
+              completed: false,
+              completedAt: null,
+              completedBy: null,
+              assigneeId: resolveOptionalUserId(checklistItem.assigneeId),
+              createdById: resolveRequiredUserId(checklistItem.createdById),
+              orderIndex: checklistItem.orderIndex,
+            },
+          });
+        }
+      }
+
+      // Recreate subtask dependencies using remapped IDs
+      for (const parentSubtask of parentSubtasks) {
+        const newSubtaskId = oldToNewSubtaskId.get(parentSubtask.id);
+        if (!newSubtaskId) continue;
+
+        for (const dependency of parentSubtask.blockedBy) {
+          const newDependsOnId = oldToNewSubtaskId.get(dependency.dependsOnId);
+          if (!newDependsOnId) continue;
+
+          await prisma.subtaskDependency.create({
+            data: {
+              subtaskId: newSubtaskId,
+              dependsOnId: newDependsOnId,
+              type: dependency.type,
+              createdById: resolveRequiredUserId(dependency.createdById),
+            },
+          });
+        }
+      }
     }
 
     // Create activity log

@@ -295,8 +295,9 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
             ],
           },
           // Include tasks past their due date (beyond SLA threshold) with active statuses
+          // Exclude 'pending_approval' - those should only appear in Pending Approvals section
           {
-            status: { in: ['open', 'in_progress', 'pending_approval'] },
+            status: { in: ['open', 'in_progress'] },
             OR: [
               {
                 AND: [
@@ -766,8 +767,9 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
                 ],
               },
               // Include tasks past their due date (beyond SLA threshold) with active statuses
+              // Exclude 'pending_approval' - those should only appear in Pending Approvals section
               {
-                status: { in: ['open', 'in_progress', 'pending_approval'] },
+                status: { in: ['open', 'in_progress'] },
                 OR: [
                   {
                     AND: [
@@ -1014,8 +1016,9 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
             ],
           },
           // Include tasks past their due date (beyond SLA threshold) with active statuses
+          // Exclude 'pending_approval' - those should only appear in Pending Approvals section
           {
-            status: { in: ['open', 'in_progress', 'pending_approval'] },
+            status: { in: ['open', 'in_progress'] },
             OR: [
               {
                 AND: [

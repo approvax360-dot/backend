@@ -194,6 +194,28 @@ export const confirmConversational = async (req: AuthRequest, res: Response): Pr
       });
     }
 
+    // Normalize checklist payload from request first
+    const requestedChecklist = Array.isArray(checklistItems)
+      ? checklistItems
+          .map((item: any) => ({
+            title: typeof item?.title === 'string' ? item.title.trim() : '',
+            assigneeId: item?.assigneeId || undefined,
+          }))
+          .filter((item: any) => item.title.length > 0)
+      : [];
+
+    // Fallback to checklist stored in conversational slot memory if request payload is empty
+    const slotChecklist = Array.isArray(slots.checklistItems?.value)
+      ? slots.checklistItems.value
+          .map((item: any) => ({
+            title: typeof item?.title === 'string' ? item.title.trim() : '',
+            assigneeId: item?.assigneeId || undefined,
+          }))
+          .filter((item: any) => item.title.length > 0)
+      : [];
+
+    const finalChecklistItems = requestedChecklist.length > 0 ? requestedChecklist : slotChecklist;
+
     const erneSlots = {
       title: slots.title.value || '',
       description: slots.description.value || '',
@@ -205,7 +227,7 @@ export const confirmConversational = async (req: AuthRequest, res: Response): Pr
       priority: slots.priority.value || 'medium',
       departmentId: slots.departmentId.value || undefined,
       amount: slots.amount.value || undefined,
-      checklistItems: checklistItems || [],
+      checklistItems: finalChecklistItems,
     };
 
     // Ensure description is never null/empty

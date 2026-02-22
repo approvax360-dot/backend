@@ -107,9 +107,10 @@ export class TaskSlotMemory {
       }
 
       
-      // Update if: higher confidence OR current value is null/empty
+      // Update if: higher confidence OR explicit user_input at equal confidence OR current value is null/empty
       const shouldUpdate = 
         entity.confidence > currentSlot.confidence ||
+        (entity.confidence === currentSlot.confidence && (entity.source || 'user_input') === 'user_input') ||
         currentSlot.value === null ||
         currentSlot.value === undefined ||
         (Array.isArray(currentSlot.value) && currentSlot.value.length === 0);
