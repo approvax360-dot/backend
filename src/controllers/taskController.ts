@@ -36,8 +36,9 @@ import {
   NotificationTypes,
 } from '../services/notificationService';
 import fs from 'fs/promises';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { uploadBufferToCloudinary } from '../utils/cloudinary';
+import { sheetToJson } from '../utils/excelUtils';
 
 // Helper function to safely convert query parameter to boolean
 const isQueryParamTrue = (value: any): boolean => {
@@ -4896,41 +4897,16 @@ export const exportTasks = async (req: AuthRequest, res: Response): Promise<void
     }));
 
     // Create workbook and worksheet
-    const workbook = XLSX.utils.book_new();
-    const worksheet = XLSX.utils.json_to_sheet(excelData);
-    
-    // Set column widths
-    const columnWidths = [
-      { wch: 36 }, // Task ID
-      { wch: 40 }, // Title
-      { wch: 50 }, // Description
-      { wch: 15 }, // Status
-      { wch: 15 }, // Approval Type
-      { wch: 15 }, // Priority Flag
-      { wch: 25 }, // Creator
-      { wch: 30 }, // Creator Email
-      { wch: 25 }, // Assignee
-      { wch: 30 }, // Assignee Email
-      { wch: 15 }, // Assignee Type
-      { wch: 20 }, // Department
-      { wch: 20 }, // Project
-      { wch: 20 }, // Folder
-      { wch: 12 }, // Amount
-      { wch: 12 }, // Start Date
-      { wch: 12 }, // Due Date
-      { wch: 15 }, // Recurrence Type
-      { wch: 30 }, // Recurrence Rule
-      { wch: 20 }, // Requires Resubmission
-      { wch: 40 }, // Rejection Reason
-      { wch: 20 }, // Created At
-      { wch: 20 }, // Updated At
-    ];
-    worksheet['!cols'] = columnWidths;
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet('Tasks');
+    const keys = excelData.length > 0 ? Object.keys(excelData[0]) : [];
+    worksheet.columns = keys.map((k) => ({ header: k, key: k }));
+    worksheet.addRows(excelData);
 
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Tasks');
+    const columnWidths = [36, 40, 50, 15, 15, 15, 25, 30, 25, 30, 15, 20, 20, 20, 12, 12, 12, 15, 30, 20, 40, 20, 20];
+    columnWidths.forEach((w, i) => { worksheet.getColumn(i + 1).width = w; });
 
-    // Generate Excel file buffer
-    const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    const excelBuffer = await workbook.xlsx.writeBuffer();
 
     // Set response headers
     const filename = `tasks_export_${new Date().toISOString().split('T')[0]}.xlsx`;
@@ -4958,10 +4934,14 @@ export const importTasks = async (req: AuthRequest, res: Response): Promise<void
     }
 
     // Read Excel file
-    const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const sheetName = workbook.SheetNames[0];
-    const worksheet = workbook.Sheets[sheetName];
-    const data = XLSX.utils.sheet_to_json(worksheet);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(req.file.buffer as any);
+    const worksheet = workbook.worksheets[0];
+    if (!worksheet) {
+      res.status(400).json({ error: 'Excel file has no worksheets' });
+      return;
+    }
+    const data = sheetToJson(worksheet);
 
     if (!Array.isArray(data) || data.length === 0) {
       res.status(400).json({ error: 'Excel file is empty or invalid' });
@@ -5111,36 +5091,14 @@ export const downloadTaskTemplate = async (req: AuthRequest, res: Response): Pro
       },
     ];
 
-    // Create workbook and worksheet
-    const workbook = XLSX.utils.book_new();
-    const worksheet = XLSX.utils.json_to_sheet(templateData);
-    
-    // Set column widths
-    const columnWidths = [
-      { wch: 40 }, // Title
-      { wch: 50 }, // Description
-      { wch: 15 }, // Status
-      { wch: 15 }, // Approval Type
-      { wch: 15 }, // Priority Flag
-      { wch: 25 }, // Creator
-      { wch: 30 }, // Creator Email
-      { wch: 25 }, // Assignee
-      { wch: 30 }, // Assignee Email
-      { wch: 15 }, // Assignee Type
-      { wch: 20 }, // Department
-      { wch: 20 }, // Project
-      { wch: 20 }, // Folder
-      { wch: 12 }, // Amount
-      { wch: 12 }, // Start Date
-      { wch: 12 }, // Due Date
-      { wch: 15 }, // Recurrence Type
-      { wch: 30 }, // Recurrence Rule
-      { wch: 20 }, // Requires Resubmission
-      { wch: 40 }, // Rejection Reason
-    ];
-    worksheet['!cols'] = columnWidths;
+    // Create workbook and worksheets
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet('Tasks');
+    const templateKeys = Object.keys(templateData[0]);
+    worksheet.columns = templateKeys.map((k) => ({ header: k, key: k }));
+    worksheet.addRows(templateData);
+    [40, 50, 15, 15, 15, 25, 30, 25, 30, 15, 20, 20, 20, 12, 12, 12, 15, 30, 20, 40].forEach((w, i) => { worksheet.getColumn(i + 1).width = w; });
 
-    // Add instructions sheet
     const instructions = [
       { 'Column': 'Title', 'Required': 'Yes', 'Description': 'Task title (required)' },
       { 'Column': 'Description', 'Required': 'No', 'Description': 'Task description' },
@@ -5161,14 +5119,15 @@ export const downloadTaskTemplate = async (req: AuthRequest, res: Response): Pro
       { 'Column': 'Requires Resubmission', 'Required': 'No', 'Description': 'Yes or No' },
       { 'Column': 'Rejection Reason', 'Required': 'No', 'Description': 'Reason for rejection if applicable' },
     ];
-    const instructionsSheet = XLSX.utils.json_to_sheet(instructions);
-    instructionsSheet['!cols'] = [{ wch: 20 }, { wch: 10 }, { wch: 60 }];
+    const instructionsSheet = workbook.addWorksheet('Instructions');
+    const instKeys = Object.keys(instructions[0]);
+    instructionsSheet.columns = instKeys.map((k) => ({ header: k, key: k }));
+    instructionsSheet.addRows(instructions);
+    instructionsSheet.getColumn(1).width = 20;
+    instructionsSheet.getColumn(2).width = 10;
+    instructionsSheet.getColumn(3).width = 60;
 
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Tasks');
-    XLSX.utils.book_append_sheet(workbook, instructionsSheet, 'Instructions');
-
-    // Generate Excel file buffer
-    const excelBuffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+    const excelBuffer = await workbook.xlsx.writeBuffer();
 
     // Set response headers
     const filename = `task_import_template.xlsx`;

@@ -7,7 +7,8 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import swaggerUi from 'swagger-ui-express';
-import YAML from 'yamljs';
+import yaml from 'js-yaml';
+import fsSync from 'fs';
 import path from 'path';
 import fs from 'fs';
 import { Server } from 'socket.io';
@@ -161,13 +162,13 @@ io.on('connection', (socket) => {
 });
 
 // Handle connection errors
-io.engine.on('connection_error', (err) => {
-  console.error('Socket.IO connection error:', err);
+io.engine.on('connection_error', (err: any) => {
+  console.warn(`Socket.IO connection error [code ${err.code}]: ${err.message}`);
 });
 
 // Handle invalid session IDs (400 errors)
-io.engine.on('upgrade_error', (err) => {
-  console.error('Socket.IO upgrade error:', err);
+io.engine.on('upgrade_error', (err: any) => {
+  console.warn(`Socket.IO upgrade error: ${err.message || err}`);
 });
 
 // Make io available to routes/controllers
@@ -347,7 +348,8 @@ if (fs.existsSync(uploadsPath)) {
 
 // API Documentation
 try {
-  const swaggerDocument = YAML.load(path.join(__dirname, '../swagger.yaml'));
+  const swaggerPath = path.join(__dirname, '../swagger.yaml');
+  const swaggerDocument = yaml.load(fsSync.readFileSync(swaggerPath, 'utf8')) as object;
   app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
 } catch (error) {
   console.warn('Swagger documentation not found, skipping...');

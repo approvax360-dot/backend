@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
+import { sheetToJson } from '../utils/excelUtils';
 import { WorkflowTemplateService } from './workflowTemplateService';
 import { HandoverService } from './handoverService';
 
@@ -660,10 +661,13 @@ export class ChequeService {
 
     try {
       // Read Excel/CSV file
-      const workbook = XLSX.readFile(filePath);
-      const sheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[sheetName];
-      const data = XLSX.utils.sheet_to_json(worksheet);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.readFile(filePath);
+      const worksheet = workbook.worksheets[0];
+      if (!worksheet) {
+        throw new Error('Excel file has no worksheets');
+      }
+      const data = sheetToJson(worksheet);
 
       const errors: string[] = [];
       let successCount = 0;

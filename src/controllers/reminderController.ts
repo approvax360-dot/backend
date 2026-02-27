@@ -12,6 +12,12 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
     const { comment } = req.body;
     const userId = req.user!.userId;
 
+    const commentTrimmed = typeof comment === 'string' ? comment.trim() : '';
+    if (!commentTrimmed) {
+      res.status(400).json({ error: 'Comment is required for reminder acknowledgment' });
+      return;
+    }
+
     // Get task
     const task = await prisma.task.findUnique({
       where: { id },
@@ -61,7 +67,7 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
         userId: userId,
         reminderSentAt: task.lastReminderSentAt || new Date(),
         acknowledgedAt: new Date(),
-        comment: comment?.trim() || null
+        comment: commentTrimmed
       }
     });
 
@@ -79,7 +85,7 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
         taskId: id,
         userId: userId,
         action: 'reminder_acknowledged',
-        description: `Reminder acknowledged${comment ? `: ${comment}` : ''}`,
+        description: `Reminder acknowledged: ${commentTrimmed}`,
         fieldName: 'reminder',
         oldValue: 'pending',
         newValue: 'acknowledged'
