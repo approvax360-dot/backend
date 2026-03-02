@@ -3,6 +3,7 @@ import { AuthRequest } from '../middleware/auth';
 import { processConversationalInput } from '../services/erneService';
 import { createTaskFromERNESlots } from '../services/erneTaskService';
 import { sessionStorage } from '../utils/taskSlotMemory';
+import { textToSpeech, isTTSAvailable } from '../services/elevenLabsService';
 import prisma from '../database';
 
 /**
@@ -194,6 +195,58 @@ export const confirmConversational = async (req: AuthRequest, res: Response): Pr
       });
     }
 
+    // Resolve project/department IDs from names when IDs are missing.
+    // This ensures task detail cards can show linked project/department instead of "—".
+    let resolvedProjectId = slots.projectId.value || null;
+    let resolvedDepartmentId = slots.departmentId.value || null;
+
+    if (!resolvedProjectId && slots.projectName.value) {
+      const projectName = String(slots.projectName.value).trim();
+      const project = await prisma.project.findFirst({
+        where: {
+          organizationId,
+          OR: [
+            { name: { contains: projectName, mode: 'insensitive' } },
+            { name: { contains: projectName.split(' ')[0], mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true, name: true },
+      });
+      if (project) {
+        resolvedProjectId = project.id;
+        console.log(`[ERNE Confirm] Resolved projectName "${projectName}" -> ${project.id} (${project.name})`);
+      } else {
+        console.log(`[ERNE Confirm] Could not resolve projectName "${projectName}" to projectId`);
+      }
+    }
+
+    if (!resolvedDepartmentId && slots.departmentName?.value) {
+      const departmentName = String(slots.departmentName.value).trim();
+      const department = await prisma.department.findFirst({
+        where: {
+          organizationId,
+          isDiscontinued: false,
+          OR: [
+            { name: { contains: departmentName, mode: 'insensitive' } },
+            { name: { contains: departmentName.split(' ')[0], mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true, name: true },
+      });
+      if (department) {
+        resolvedDepartmentId = department.id;
+        console.log(`[ERNE Confirm] Resolved departmentName "${departmentName}" -> ${department.id} (${department.name})`);
+      } else {
+        console.log(`[ERNE Confirm] Could not resolve departmentName "${departmentName}" to departmentId`);
+      }
+    }
+
+    // Fallback: infer department from assignee if still missing
+    if (!resolvedDepartmentId && assignee.departmentId) {
+      resolvedDepartmentId = assignee.departmentId;
+      console.log(`[ERNE Confirm] Fallback department from assignee -> ${resolvedDepartmentId}`);
+    }
+
     // Normalize checklist payload from request first
     const requestedChecklist = Array.isArray(checklistItems)
       ? checklistItems
@@ -221,14 +274,22 @@ export const confirmConversational = async (req: AuthRequest, res: Response): Pr
       description: slots.description.value || '',
       assigneeId: slots.assigneeId.value!, // Already validated above
       dueDate: slots.dueDate.value!, // Already validated above
-      projectId: slots.projectId.value || undefined,
+      projectId: resolvedProjectId || undefined,
       folderId: slots.folderId.value || undefined,
       approvalType: slots.approvalType.value || '360',
       priority: slots.priority.value || 'medium',
-      departmentId: slots.departmentId.value || undefined,
+      departmentId: resolvedDepartmentId || undefined,
       amount: slots.amount.value || undefined,
       checklistItems: finalChecklistItems,
     };
+
+    console.log('[ERNE Confirm] Final linked IDs for create:', {
+      projectName: slots.projectName.value || null,
+      projectId: erneSlots.projectId || null,
+      departmentName: slots.departmentName?.value || null,
+      departmentId: erneSlots.departmentId || null,
+      assigneeId: erneSlots.assigneeId,
+    });
 
     // Ensure description is never null/empty
     if (!erneSlots.description || erneSlots.description.trim().length === 0) {
@@ -265,5 +326,42 @@ export const confirmConversational = async (req: AuthRequest, res: Response): Pr
         name: error.name,
       } : undefined,
     });
+  }
+};
+
+/**
+ * Text-to-speech for ERNE responses
+ * POST /api/erne/tts
+ */
+export const tts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isTTSAvailable()) {
+      res.status(503).json({ error: 'TTS service not configured' });
+      return;
+    }
+
+    const { text } = req.body;
+    if (!text || typeof text !== 'string' || text.trim().length === 0) {
+      res.status(400).json({ error: 'text is required' });
+      return;
+    }
+
+    // Limit text length to prevent abuse
+    if (text.length > 1000) {
+      res.status(400).json({ error: 'Text too long (max 1000 chars)' });
+      return;
+    }
+
+    const audioBuffer = await textToSpeech(text.trim());
+
+    res.set({
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': String(audioBuffer.length),
+      'Cache-Control': 'public, max-age=3600',
+    });
+    res.send(audioBuffer);
+  } catch (error: any) {
+    console.error('[ERNE TTS] Error:', error.message);
+    res.status(500).json({ error: 'TTS generation failed' });
   }
 };

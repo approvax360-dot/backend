@@ -52,6 +52,7 @@ import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
 import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
+import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -636,6 +637,7 @@ app.use('*', (req, res) => {
     'POST /api/erne/create',
     'POST /api/erne/process-conversational',
     'POST /api/erne/confirm-conversational',
+    'POST /api/erne/tts',
     'GET /api/erne/test',
   ];
   console.log(`[404] Available routes: ${availableRoutes.join(', ')}`);
@@ -752,6 +754,11 @@ const startServer = async () => {
       console.log(`🔒 Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log(`🔗 Test personal tasks route: http://localhost:${PORT}/api/personal-tasks/test`);
       console.log(`🔔 Socket.IO server initialized`);
+
+      // Warm frequently used ERNE TTS responses in background.
+      void prewarmElevenLabsCache().catch((err: any) => {
+        console.warn('[ElevenLabs] Cache prewarm failed:', err?.message || err);
+      });
     });
   } catch (error) {
     console.error('Failed to start server:', error);

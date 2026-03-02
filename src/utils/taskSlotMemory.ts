@@ -33,6 +33,7 @@ export interface TaskSlots {
   approvalType: SlotValue<'360' | 'specific' | 'predefined' | 'none'>;
   priority: SlotValue<'low' | 'medium' | 'high' | 'urgent'>;
   departmentId: SlotValue<string>;
+  departmentName: SlotValue<string>;
   folderId: SlotValue<string>;
   amount: SlotValue<number>;
   checklistItems: SlotValue<Array<{ title: string; assigneeId?: string }>>;
@@ -71,6 +72,7 @@ export class TaskSlotMemory {
       approvalType: { value: '360', confidence: 1.0, source: 'default', locked: false },
       priority: { value: 'medium', confidence: 0.6, source: 'default', locked: false },
       departmentId: { value: null, confidence: 0, source: 'default', locked: false },
+      departmentName: { value: null, confidence: 0, source: 'default', locked: false },
       folderId: { value: null, confidence: 0, source: 'default', locked: false },
       amount: { value: null, confidence: 0, source: 'default', locked: false },
       checklistItems: { value: [], confidence: 0, source: 'default', locked: false },

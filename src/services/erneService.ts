@@ -615,6 +615,60 @@ async function extractEntitiesFromText(
     }
   }
 
+  // Extract department from explicit department/dept phrases
+  const departmentPatterns = [
+    /\b(?:in|for|under|to)\s+([a-z0-9][a-z0-9\s&().-]{1,80}?)\s+(?:department|dept)\b/i,
+    /\b(?:department|dept)\s+([a-z0-9][a-z0-9\s&().-]{1,80})\b/i,
+  ];
+
+  for (const pattern of departmentPatterns) {
+    const match = text.match(pattern);
+    if (match && !updates.departmentId) {
+      const departmentCandidate = match[1]
+        .replace(/\b(by|to|and|with|submit|due)\b.*$/i, '')
+        .trim()
+        .replace(/\s+/g, ' ');
+
+      if (departmentCandidate.length < 2) {
+        continue;
+      }
+
+      const department = await prisma.department.findFirst({
+        where: {
+          organizationId,
+          isDiscontinued: false,
+          OR: [
+            { name: { contains: departmentCandidate, mode: 'insensitive' } },
+            { name: { contains: departmentCandidate.split(' ')[0], mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true, name: true },
+      });
+
+      if (department) {
+        updates.departmentId = {
+          value: department.id,
+          confidence: 0.85,
+          source: 'user_input',
+        };
+        updates.departmentName = {
+          value: department.name,
+          confidence: 0.85,
+          source: 'user_input',
+        };
+        console.log(`[ERNE] ✅ Department extracted: "${department.name}"`);
+      } else {
+        updates.departmentName = {
+          value: departmentCandidate,
+          confidence: 0.6,
+          source: 'user_input',
+        };
+        console.log(`[ERNE] ⚠️  Department name captured but not resolved: "${departmentCandidate}"`);
+      }
+      break;
+    }
+  }
+
   // Extract amount/currency (e.g., "₹50000", "$1000", "50000 rupees")
   const amountPatterns = [
     /\b(?:rs\.?|rupees?|inr)\s*[:\s]*(\d+(?:[,\s]\d{3})*(?:\.\d{2})?)\b/i, // "Rs. 50000" or "rupees 50000"
@@ -919,6 +973,9 @@ NON-NEGOTIABLE RULES:
 5. Assume the task will be executed in a real organization.
 6. Prefer clarity over verbosity.
 7. If something is implied, infer responsibly.
+8. Description must be task-centric and impersonal (focus on the work, not the person).
+9. Do NOT mention assignee name, title, or pronouns in the description unless explicitly required by user.
+10. Start description with the work objective (action-oriented), not with "X is tasked with...".
 
 OUTPUT MUST STRICTLY FOLLOW THE JSON SCHEMA PROVIDED.
 No markdown. No extra text.
@@ -1017,6 +1074,54 @@ Return the full updated proposal using the same JSON schema as before.
   ],
   "priority": "low | medium | high"
 }`;
+}
+
+/**
+ * Keep AI descriptions neutral and task-focused.
+ * Removes common scripted assignee-led openings like:
+ * - "Eng. Vijay is tasked with ..."
+ * - "Vijay is responsible for ..."
+ * - "Vijay will ..."
+ */
+function sanitizeProposalDescription(description: string, assigneeName?: string | null): string {
+  let cleaned = description.trim();
+  if (!cleaned) return cleaned;
+
+  const assigneeEscaped = assigneeName
+    ? assigneeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : null;
+
+  const patterns: RegExp[] = [
+    // Generic titled-name openings
+    /^(?:eng\.?|mr\.?|mrs\.?|ms\.?|dr\.?)\s*[a-z][a-z.\-\s]*\s+is\s+(?:tasked with|responsible for|assigned to)\s+/i,
+    /^(?:eng\.?|mr\.?|mrs\.?|ms\.?|dr\.?)\s*[a-z][a-z.\-\s]*\s+will\s+/i,
+    // Untitled name openings
+    /^[a-z][a-z.\-\s]*\s+is\s+(?:tasked with|responsible for|assigned to)\s+/i,
+    /^[a-z][a-z.\-\s]*\s+will\s+/i,
+  ];
+
+  // Assignee-specific opening removal (higher precision when known)
+  if (assigneeEscaped) {
+    patterns.unshift(
+      new RegExp(`^(?:eng\\.?|mr\\.?|mrs\\.?|ms\\.?|dr\\.?)?\\s*${assigneeEscaped}\\s+is\\s+(?:tasked with|responsible for|assigned to)\\s+`, 'i'),
+      new RegExp(`^(?:eng\\.?|mr\\.?|mrs\\.?|ms\\.?|dr\\.?)?\\s*${assigneeEscaped}\\s+will\\s+`, 'i')
+    );
+  }
+
+  for (const pattern of patterns) {
+    if (pattern.test(cleaned)) {
+      cleaned = cleaned.replace(pattern, '');
+      break;
+    }
+  }
+
+  // Normalize sentence opening.
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  if (cleaned.length > 0) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+
+  return cleaned;
 }
 
 /**
@@ -1152,6 +1257,10 @@ async function generateTaskProposalAI(
         throw new Error('Invalid proposal: description is required and must be a string');
       }
     }
+    proposal.description = sanitizeProposalDescription(
+      proposal.description,
+      context.assigneeName || null
+    );
     if (!Array.isArray(proposal.checklistItems)) {
       proposal.checklistItems = isChangeRequest
         ? (currentProposal?.checklistItems || [])

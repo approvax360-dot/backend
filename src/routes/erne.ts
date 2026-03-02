@@ -9,6 +9,7 @@ import {
   createTaskFromSlots,
   processConversational,
   confirmConversational,
+  tts,
 } from '../controllers/erneController';
 
 const router = Router();
@@ -22,6 +23,7 @@ console.log('[ERNE Routes] POST /api/erne/parse');
 console.log('[ERNE Routes] POST /api/erne/create');
 console.log('[ERNE Routes] POST /api/erne/process-conversational');
 console.log('[ERNE Routes] POST /api/erne/confirm-conversational');
+console.log('[ERNE Routes] POST /api/erne/tts');
 
 // Original ERNE endpoints (single-shot generation)
 router.post('/parse', parseInput);
@@ -36,6 +38,9 @@ router.post('/confirm-conversational', (req, res, next) => {
   console.log('[ERNE] confirm-conversational route hit!');
   next();
 }, confirmConversational);
+
+// TTS endpoint
+router.post('/tts', tts);
 
 // Test endpoint to verify route registration
 router.get('/test', (req, res) => {

@@ -30,6 +30,7 @@
   "author": "TaskFlow Team",
   "license": "MIT",
   "dependencies": {
+    "@elevenlabs/elevenlabs-js": "^2.37.0",
     "@prisma/client": "^6.19.2",
     "@types/bcryptjs": "^2.4.2",
     "@types/cors": "^2.8.13",
