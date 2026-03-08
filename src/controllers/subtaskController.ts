@@ -423,24 +423,25 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
                           subtask.parentTask.assigneeId === userId || 
                           req.user!.role === 'admin';
     
-    // Convert submittedForReviewAt to ISO string (may be string, ISODate, or Extended JSON)
-    let submittedForReviewAt = null;
-    if (reviewFields.submittedForReviewAt) {
+    // Helper to convert MongoDB date fields to ISO string
+    const parseMongoDate = (val: any): string | null => {
+      if (!val) return null;
       try {
-        const val = reviewFields.submittedForReviewAt;
-        if (typeof val === 'string') {
-          submittedForReviewAt = new Date(val).toISOString();
-        } else if (val.$date) {
-          submittedForReviewAt = typeof val.$date === 'string'
+        if (typeof val === 'string') return new Date(val).toISOString();
+        if (val.$date) {
+          return typeof val.$date === 'string'
             ? new Date(val.$date).toISOString()
             : new Date(parseInt(val.$date.$numberLong)).toISOString();
-        } else if (val instanceof Date) {
-          submittedForReviewAt = val.toISOString();
         }
+        if (val instanceof Date) return val.toISOString();
       } catch (e) {
-        console.warn(`[getSubtask] Failed to parse submittedForReviewAt:`, e);
+        return null;
       }
-    }
+      return null;
+    };
+
+    const submittedForReviewAt = parseMongoDate(reviewFields.submittedForReviewAt);
+    const reviewedAt = parseMongoDate(reviewFields.reviewedAt);
     
     // Merge regular fields with review fields
     res.json({
@@ -448,7 +449,7 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
       reviewStatus: reviewFields.reviewStatus || 'not_submitted',
       reviewedBy: reviewFields.reviewedBy,
       reviewedByUser,
-      reviewedAt: reviewFields.reviewedAt,
+      reviewedAt,
       reviewComments: reviewFields.reviewComments,
       revisionCount: reviewFields.revisionCount || 0,
       submittedForReviewAt: submittedForReviewAt,

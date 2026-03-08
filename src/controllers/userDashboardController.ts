@@ -173,7 +173,7 @@ export const getUserOpenBeyondSla = async (req: AuthRequest, res: Response): Pro
             ],
           },
           {
-            status: { in: ['open', 'in_progress'] },
+            status: 'open',
             createdAt: { lt: slaThreshold },
           },
         ],
