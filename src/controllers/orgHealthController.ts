@@ -551,7 +551,7 @@ export const getCongestion = async (req: AuthRequest, res: Response): Promise<vo
       },
       include: {
         approver: { select: { id: true, name: true, role: true } },
-        task: { select: { id: true, createdAt: true, updatedAt: true } },
+        task: { select: { id: true, status: true, createdAt: true, updatedAt: true } },
       },
     });
 
