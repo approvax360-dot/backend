@@ -16,6 +16,7 @@ import {
   getUnacknowledgedReminders,
   getTasksNotTouched,
 } from '../controllers/executiveController';
+import { getOrgHealthSummary, getExecutionFlow, getDecisionVelocity, getCongestion } from '../controllers/orgHealthController';
 
 const router = Router();
 
@@ -24,6 +25,10 @@ router.use(authenticate);
 router.use(requireExecutiveView);
 
 router.get('/sla-summary', getSlaSummary);
+router.get('/org-health-summary', getOrgHealthSummary);
+router.get('/execution-flow', getExecutionFlow);
+router.get('/decision-velocity', getDecisionVelocity);
+router.get('/congestion', getCongestion);
 router.get('/open-beyond-sla', getOpenBeyondSla);
 router.get('/overdue', getOverdue);
 router.get('/pending-approvals', getPendingApprovals);

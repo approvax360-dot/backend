@@ -47,12 +47,15 @@ import broadcastRoutes from './routes/broadcasts';
 import infodeskRoutes from './routes/infodesk';
 import erneRoutes from './routes/erne';
 import momentumRoutes from './routes/momentum';
+import personalRhythmRoutes from './routes/personalRhythm';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
 import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
+import { computeDailySnapshots } from './jobs/snapshotJob';
+import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -569,6 +572,7 @@ app.use('/api/broadcasts', broadcastRoutes);
 app.use('/api/infodesk', infodeskRoutes);
 app.use('/api/erne', erneRoutes);
 app.use('/api/momentum', momentumRoutes);
+app.use('/api/my-rhythm', personalRhythmRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -691,6 +695,22 @@ cron.schedule('0 2 * * *', async () => {
     console.log(`[Cron] Reminders processed. Sent ${result.sent} reminders, ${result.errors} errors.`);
   } catch (error) {
     console.error('[Cron] Error processing reminders:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
+// Daily execution snapshot for Momentum Field analytics
+// Runs at 00:15 UTC — captures previous day's metrics
+cron.schedule('15 0 * * *', async () => {
+  console.log('[Cron] Starting daily execution snapshot...');
+  try {
+    const result = await computeDailySnapshots();
+    console.log(`[Cron] Snapshots complete — ${result.orgs} orgs, ${result.depts} departments.`);
+    const personalCount = await computePersonalSnapshots();
+    console.log(`[Cron] Personal snapshots complete — ${personalCount} users.`);
+  } catch (error) {
+    console.error('[Cron] Error computing daily snapshots:', error);
   }
 }, {
   timezone: 'UTC'

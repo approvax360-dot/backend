@@ -97,8 +97,9 @@ model User {
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
   // Momentum OS Relations
-  momentumSignals MomentumSignal[]
-  momentumBadges  MomentumBadge[]
+  momentumSignals            MomentumSignal[]
+  momentumBadges             MomentumBadge[]
+  personalExecutionSnapshots PersonalExecutionSnapshot[]
 
   // Subtask Relations
   assignedSubtasks     Subtask[]                @relation("SubtaskAssignee")
@@ -1345,6 +1346,7 @@ model Organization {
   infoDeskItems        InfoDeskItem[]
   subtasks             Subtask[]
   momentumSignals      MomentumSignal[]
+  executionSnapshots   DailyExecutionSnapshot[]
   
   @@index([status])
   @@index([plan])
@@ -1689,4 +1691,54 @@ model InfoDeskReminder {
   
   @@index([infoDeskItemId, userId])
   @@map("infodesk_reminders")
+}
+
+// ============================================
+// Momentum Field — Daily Execution Snapshots
+// ============================================
+
+model PersonalExecutionSnapshot {
+  id               String   @id @default(uuid()) @map("_id")
+  userId           String
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  snapshotDate     DateTime
+  tasksCreated     Int      @default(0)
+  tasksCompleted   Int      @default(0)
+  tasksOpen        Int      @default(0)
+  avgResponseHours Float?
+  momentumScore    Int      @default(0)
+  signalsGenerated Int      @default(0)
+  approvalsGiven   Int      @default(0)
+  loopsClosed      Int      @default(0)
+  loopsOpen        Int      @default(0)
+
+  createdAt        DateTime @default(now())
+
+  @@unique([userId, snapshotDate])
+  @@map("personal_execution_snapshots")
+}
+
+model DailyExecutionSnapshot {
+  id              String       @id @default(uuid()) @map("_id")
+  snapshotDate    DateTime
+  scope           String       // 'org' | 'department'
+  scopeId         String       // organizationId or departmentId
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  tasksCreated    Int          @default(0)
+  tasksCompleted  Int          @default(0)
+  tasksApproved   Int          @default(0)
+  overdueCount    Int          @default(0)
+  openCount       Int          @default(0)
+
+  avgApprovalHours Float?
+  resubmissionCount Int        @default(0)
+
+  createdAt       DateTime     @default(now())
+
+  @@unique([snapshotDate, scope, scopeId])
+  @@index([scope, scopeId, snapshotDate])
+  @@index([organizationId, snapshotDate])
+  @@map("daily_execution_snapshots")
 }
