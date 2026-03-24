@@ -218,33 +218,75 @@ export const getOpenBeyondSla = async (req: AuthRequest, res: Response): Promise
 
     const taskFilter = await buildOrgTaskFilter(req);
     const slaConfig = await getSlaConfig(req.user!.organizationId);
-    const slaThreshold = subDays(new Date(), slaConfig.openSlaDays);
+    const slaThreshold = startOfDay(subDays(new Date(), slaConfig.openSlaDays));
 
     const tasks = await prisma.task.findMany({
       where: {
         ...taskFilter,
-        status: 'open',
-        createdAt: { lt: slaThreshold },
+        OR: [
+          // Tasks in 'open' status created more than SLA days ago
+          {
+            status: 'open',
+            createdAt: { lt: slaThreshold },
+          },
+          // Parent tasks that have subtasks in 'pending' status open beyond SLA
+          {
+            subtasks: {
+              some: {
+                status: 'pending',
+                createdAt: { lt: slaThreshold },
+              },
+            },
+          },
+        ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
+        subtasks: {
+          where: {
+            status: 'pending',
+            createdAt: { lt: slaThreshold },
+          },
+          select: { createdAt: true },
+        },
       },
       orderBy: { createdAt: 'asc' },
     });
 
+    // Filter: only include tasks open beyond SLA (or with subtasks that are)
+    const now = new Date();
+    const filteredTasks = tasks.filter((task) => {
+      const taskOpenSince = differenceInDays(now, task.createdAt);
+      const taskQualifies = task.status === 'open' && taskOpenSince > slaConfig.openSlaDays;
+      const openSubtasks = (task as any).subtasks || [];
+      const hasSubtaskOpenBeyondSla = openSubtasks.length > 0;
+      return taskQualifies || hasSubtaskOpenBeyondSla;
+    });
+
     const result = {
-      count: tasks.length,
+      count: filteredTasks.length,
       slaDays: slaConfig.openSlaDays,
-      tasks: tasks.map((task) => ({
-        id: task.id,
-        title: task.title,
-        department: task.department?.name || 'No Department',
-        currentOwner: task.assignee?.name || task.creator.name,
-        openSince: differenceInDays(new Date(), task.createdAt),
-        createdAt: task.createdAt.toISOString(),
-      })),
+      tasks: filteredTasks.map((task) => {
+        const taskOpenSince = differenceInDays(now, task.createdAt);
+        const openSubtasks = (task as any).subtasks || [];
+        const oldestSubtaskCreated = openSubtasks.length > 0
+          ? openSubtasks.reduce((min: Date, s: { createdAt: Date }) =>
+              !min || (s.createdAt && s.createdAt < min) ? s.createdAt : min, null as Date | null)
+          : null;
+        const subtaskOpenSince = oldestSubtaskCreated ? differenceInDays(now, oldestSubtaskCreated) : 0;
+        const openSince = Math.max(taskOpenSince, subtaskOpenSince);
+        return {
+          id: task.id,
+          title: task.title,
+          department: task.department?.name || 'No Department',
+          currentOwner: task.assignee?.name || task.creator?.name || 'Unassigned',
+          openSince,
+          createdAt: task.createdAt.toISOString(),
+          openSubtaskCount: openSubtasks.length > 0 ? openSubtasks.length : undefined,
+        };
+      }),
     };
 
     setCached(cacheKey, result);
@@ -311,40 +353,82 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
               },
             ],
           },
+          // Include parent tasks that have subtasks overdue beyond SLA
+          {
+            subtasks: {
+              some: {
+                AND: [
+                  { dueDate: { not: null } },
+                  { dueDate: { lt: slaThreshold } },
+                  { status: { not: 'completed' } },
+                ],
+              },
+            },
+          },
         ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
+        subtasks: {
+          where: {
+            AND: [
+              { dueDate: { not: null } },
+              { dueDate: { lt: slaThreshold } },
+              { status: { not: 'completed' } },
+            ],
+          },
+          select: { dueDate: true },
+        },
       },
       orderBy: { dueDate: 'asc' },
     });
 
     // Additional filter: Only include tasks that are actually overdue by more than 3 days
-    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
+    // For tasks with overdue subtasks, use the most overdue subtask's due date
     const filteredTasks = tasks.filter((task) => {
-      const dueDate = task.dueDate || task.createdAt;
-      const overdueBy = differenceInDays(now, dueDate);
-      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
-      return overdueBy > slaConfig.overdueSlaDays;
+      const directDueDate = task.dueDate || task.createdAt;
+      const directOverdueBy = differenceInDays(now, directDueDate);
+      const hasDirectOverdue = directOverdueBy > slaConfig.overdueSlaDays;
+
+      const overdueSubtasks = (task as any).subtasks || [];
+      const worstSubtaskDue = overdueSubtasks.length > 0
+        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
+            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
+        : null;
+      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
+      const hasSubtaskOverdue = subtaskOverdueBy > slaConfig.overdueSlaDays;
+
+      return hasDirectOverdue || hasSubtaskOverdue;
     });
 
     const result = {
       count: filteredTasks.length,
       slaDays: slaConfig.overdueSlaDays,
       tasks: filteredTasks.map((task) => {
-        const dueDate = task.dueDate || task.createdAt;
-        const overdueBy = differenceInDays(now, dueDate);
+        const directDueDate = task.dueDate || task.createdAt;
+        const directOverdueBy = differenceInDays(now, directDueDate);
+        const overdueSubtasks = (task as any).subtasks || [];
+        const worstSubtaskDue = overdueSubtasks.length > 0
+          ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
+              !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
+          : null;
+        const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
+        // Use worst of task overdue or subtask overdue for display
+        const overdueBy = Math.max(directOverdueBy, subtaskOverdueBy);
+        const effectiveDueDate = overdueBy === subtaskOverdueBy && worstSubtaskDue ? worstSubtaskDue : directDueDate;
+        const displayDueDate = task.dueDate ?? worstSubtaskDue;
         return {
           id: task.id,
           title: task.title,
           assignedTo: task.assignee?.name || 'Unassigned',
-          dueDate: task.dueDate?.toISOString() || null,
+          dueDate: displayDueDate ? new Date(displayDueDate).toISOString() : null,
           overdueBy,
           severity: overdueBy > 5 ? 'critical' : overdueBy > 3 ? 'high' : 'medium',
           department: task.department?.name || 'No Department',
-          status: task.status, // Include status to identify explicitly overdue tasks
+          status: task.status,
+          overdueSubtaskCount: overdueSubtasks.length > 0 ? overdueSubtasks.length : undefined,
         };
       }),
     };
@@ -954,26 +1038,61 @@ export const getDepartmentOpenBeyondSla = async (req: AuthRequest, res: Response
       where: {
         ...taskFilter,
         departmentId: departmentId,
-        status: 'open',
-        createdAt: { lt: openSlaThreshold },
+        OR: [
+          { status: 'open', createdAt: { lt: openSlaThreshold } },
+          {
+            subtasks: {
+              some: {
+                status: 'pending',
+                createdAt: { lt: openSlaThreshold },
+              },
+            },
+          },
+        ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
+        subtasks: {
+          where: {
+            status: 'pending',
+            createdAt: { lt: openSlaThreshold },
+          },
+          select: { createdAt: true },
+        },
       },
       orderBy: { createdAt: 'asc' },
     });
 
-    const result = tasks.map((task) => ({
-      id: task.id,
-      title: task.title,
-      department: task.department?.name || 'No Department',
-      currentOwner: task.assignee?.name || task.creator.name,
-      openSince: differenceInDays(new Date(), task.createdAt),
-      createdAt: task.createdAt.toISOString(),
-      status: task.status,
-    }));
+    const now = new Date();
+    const filteredTasks = tasks.filter((task) => {
+      const taskOpenSince = differenceInDays(now, task.createdAt);
+      const taskQualifies = task.status === 'open' && taskOpenSince > slaConfig.openSlaDays;
+      const hasSubtaskOpenBeyondSla = ((task as any).subtasks || []).length > 0;
+      return taskQualifies || hasSubtaskOpenBeyondSla;
+    });
+
+    const result = filteredTasks.map((task) => {
+      const taskOpenSince = differenceInDays(now, task.createdAt);
+      const openSubtasks = (task as any).subtasks || [];
+      const oldestSubtaskCreated = openSubtasks.length > 0
+        ? openSubtasks.reduce((min: Date | null, s: { createdAt: Date }) =>
+            !min || (s.createdAt && s.createdAt < min) ? s.createdAt : min, null)
+        : null;
+      const subtaskOpenSince = oldestSubtaskCreated ? differenceInDays(now, oldestSubtaskCreated) : 0;
+      const openSince = Math.max(taskOpenSince, subtaskOpenSince);
+      return {
+        id: task.id,
+        title: task.title,
+        department: task.department?.name || 'No Department',
+        currentOwner: task.assignee?.name || task.creator?.name || 'Unassigned',
+        openSince,
+        createdAt: task.createdAt.toISOString(),
+        status: task.status,
+        openSubtaskCount: openSubtasks.length > 0 ? openSubtasks.length : undefined,
+      };
+    });
 
     res.json({ items: result, count: result.length });
   } catch (error: any) {
@@ -1006,17 +1125,16 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
               {
                 AND: [
                   { dueDate: { not: null } },
-                  { dueDate: { lt: overdueSlaThreshold } }, // Must be overdue by more than 3 days
+                  { dueDate: { lt: overdueSlaThreshold } },
                 ],
               },
               {
                 dueDate: null,
-                createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
+                createdAt: { lt: overdueSlaThreshold },
               },
             ],
           },
           // Include tasks past their due date (beyond SLA threshold) with active statuses
-          // Exclude 'pending_approval' - those should only appear in Pending Approvals section
           {
             status: { in: ['open', 'in_progress'] },
             OR: [
@@ -1032,37 +1150,71 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
               },
             ],
           },
+          // Include parent tasks that have subtasks overdue beyond SLA
+          {
+            subtasks: {
+              some: {
+                AND: [
+                  { dueDate: { not: null } },
+                  { dueDate: { lt: overdueSlaThreshold } },
+                  { status: { not: 'completed' } },
+                ],
+              },
+            },
+          },
         ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
+        subtasks: {
+          where: {
+            AND: [
+              { dueDate: { not: null } },
+              { dueDate: { lt: overdueSlaThreshold } },
+              { status: { not: 'completed' } },
+            ],
+          },
+          select: { dueDate: true },
+        },
       },
       orderBy: { dueDate: 'asc' },
     });
 
-    // Additional filter: Only include tasks that are actually overdue by more than 3 days
-    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
     const filteredTasks = tasks.filter((task) => {
-      const dueDate = task.dueDate || task.createdAt;
-      const overdueBy = differenceInDays(now, dueDate);
-      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
-      return overdueBy > slaConfig.overdueSlaDays;
+      const directDueDate = task.dueDate || task.createdAt;
+      const directOverdueBy = differenceInDays(now, directDueDate);
+      const overdueSubtasks = (task as any).subtasks || [];
+      const worstSubtaskDue = overdueSubtasks.length > 0
+        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
+            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
+        : null;
+      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
+      return directOverdueBy > slaConfig.overdueSlaDays || subtaskOverdueBy > slaConfig.overdueSlaDays;
     });
 
     const result = filteredTasks.map((task) => {
-      const dueDate = task.dueDate || task.createdAt;
-      const overdueBy = differenceInDays(now, dueDate);
+      const directDueDate = task.dueDate || task.createdAt;
+      const directOverdueBy = differenceInDays(now, directDueDate);
+      const overdueSubtasks = (task as any).subtasks || [];
+      const worstSubtaskDue = overdueSubtasks.length > 0
+        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
+            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
+        : null;
+      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
+      const overdueBy = Math.max(directOverdueBy, subtaskOverdueBy);
+      const displayDueDate = task.dueDate ?? worstSubtaskDue;
       return {
         id: task.id,
         title: task.title,
         assignedTo: task.assignee?.name || 'Unassigned',
-        dueDate: task.dueDate?.toISOString() || null,
+        dueDate: displayDueDate ? new Date(displayDueDate).toISOString() : null,
         overdueBy,
         severity: overdueBy > 5 ? 'critical' : overdueBy > 3 ? 'high' : 'medium',
         department: task.department?.name || 'No Department',
         status: task.status,
+        overdueSubtaskCount: overdueSubtasks.length > 0 ? overdueSubtasks.length : undefined,
       };
     });
 

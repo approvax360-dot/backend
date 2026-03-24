@@ -161,8 +161,69 @@ export const formatMessageForSocket = (message: any) => {
     fileName: message.fileName,
     fileSize: message.fileSize,
     replyToId: message.replyToId,
+    taskId: message.taskId ?? null,
+    commentId: message.commentId ?? null,
+    taskMetadata: (() => {
+      if (!message.taskMetadata) return null;
+      try {
+        return typeof message.taskMetadata === 'string' ? JSON.parse(message.taskMetadata) : message.taskMetadata;
+      } catch {
+        return null;
+      }
+    })(),
     createdAt: message.createdAt,
     updatedAt: message.updatedAt,
   };
 };
 
+/**
+ * Create a task_mention message in chat when user is @mentioned in a task comment.
+ * Creates or reuses direct conversation between commenter and mentioned user.
+ */
+export const createTaskMentionMessage = async (params: {
+  commenterId: string;
+  mentionedUserId: string;
+  taskId: string;
+  commentId: string;
+  content: string;
+  taskTitle: string;
+  taskStatus?: string | null;
+  io?: any;
+}) => {
+  const { commenterId, mentionedUserId, taskId, commentId, content, taskTitle, taskStatus, io } = params;
+  if (commenterId === mentionedUserId) return;
+
+  const conversation = await getOrCreateDirectConversation(commenterId, mentionedUserId);
+  const taskMetadata = JSON.stringify({
+    title: taskTitle,
+    status: taskStatus ?? 'open',
+    link: `/tasks/${taskId}`,
+  });
+
+  const message = await prisma.message.create({
+    data: {
+      conversationId: conversation.id,
+      senderId: commenterId,
+      content,
+      type: 'task_mention',
+      taskId,
+      commentId,
+      taskMetadata,
+    },
+    include: {
+      sender: { select: { id: true, name: true, email: true } },
+    },
+  });
+
+  await prisma.conversation.update({
+    where: { id: conversation.id },
+    data: { lastMessageAt: new Date() },
+  });  if (io) {
+    io.to(`conversation:${conversation.id}`).emit('new_message', {
+      message: formatMessageForSocket(message),
+      conversationId: conversation.id,
+    });
+  }
+
+  return message;
+};

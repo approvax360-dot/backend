@@ -15,7 +15,11 @@ export const getConversations = async (req: AuthRequest, res: Response): Promise
   try {
     const userId = req.user!.userId;
     const now = new Date();
-    const orgUserIds = await getOrganizationUserIds(req);
+    let orgUserIds = await getOrganizationUserIds(req);
+    // Ensure current user is included so their own conversations always appear
+    if (orgUserIds.length > 0 && !orgUserIds.includes(userId)) {
+      orgUserIds = [...orgUserIds, userId];
+    }
 
     // Get all conversations where user is a participant
     // Also filter to only include conversations with participants from the same organization
@@ -784,26 +788,34 @@ export const removeParticipant = async (req: AuthRequest, res: Response): Promis
 
 /**
  * Search users for starting conversations
+ * Scoped to same organization when user has org (team chat)
  */
 export const searchUsers = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { q } = req.query;
     const userId = req.user!.userId;
+    const orgId = req.user?.organizationId;
 
     if (!q || typeof q !== 'string') {
       res.status(400).json({ error: 'Search query is required' });
       return;
     }
 
+    const whereClause: any = {
+      id: { not: userId },
+      active: true,
+      OR: [
+        { name: { contains: q, mode: 'insensitive' } },
+        { email: { contains: q, mode: 'insensitive' } },
+      ],
+    };
+    // Restrict to same organization for team chat (super admins see all)
+    if (orgId && !req.user?.isSuperAdmin) {
+      whereClause.organizationId = orgId;
+    }
+
     const users = await prisma.user.findMany({
-      where: {
-        id: { not: userId },
-        active: true,
-        OR: [
-          { name: { contains: q, mode: 'insensitive' } },
-          { email: { contains: q, mode: 'insensitive' } },
-        ],
-      },
+      where: whereClause,
       select: {
         id: true,
         name: true,

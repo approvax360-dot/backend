@@ -35,6 +35,7 @@ import {
   createNotification,
   NotificationTypes,
 } from '../services/notificationService';
+import { createTaskMentionMessage } from '../services/chatService';
 import fs from 'fs/promises';
 import ExcelJS from 'exceljs';
 import { uploadBufferToCloudinary } from '../utils/cloudinary';
@@ -678,10 +679,23 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       });
     }
 
-    // Handle overdue filter - use status = 'overdue' instead of checking dueDate
+    // Handle overdue filter - include tasks that are overdue OR have overdue subtasks
     if (isQueryParamTrue(showOverdueOnly)) {
+      const now = new Date();
+      const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
       additionalFilters.push({
-        status: 'overdue'
+        OR: [
+          { status: 'overdue' },
+          // Include parent tasks that have at least one overdue subtask (due date passed, not completed)
+          {
+            subtasks: {
+              some: {
+                dueDate: { lt: todayStart },
+                status: { not: 'completed' }
+              }
+            }
+          }
+        ]
       });
     }
 
@@ -4692,7 +4706,7 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
 export const addComment = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { content } = req.body;
+    const { content, mentionedUserIds } = req.body;
 
     if (!content) {
       res.status(400).json({ error: 'Content is required' });
@@ -4721,11 +4735,15 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    const mentionedIds = Array.isArray(mentionedUserIds) ? mentionedUserIds : [];
+    const mentionedUserIdsJson = mentionedIds.length > 0 ? JSON.stringify(mentionedIds) : null;
+
     const comment = await prisma.comment.create({
       data: {
         taskId: id,
         userId: req.user!.userId,
         content,
+        mentionedUserIds: mentionedUserIdsJson,
       },
       include: {
         user: { select: { id: true, name: true, email: true } },
@@ -4757,6 +4775,39 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
           userIdsToNotify.map((userId) =>
             notifyCommentAdded(
               userId,
+              id,
+              task.title,
+              comment.user.name || comment.user.email,
+              io
+            )
+          )
+        );
+      }
+
+      // Mirror @mention comments into chat (task-chat bridge)
+      if (mentionedIds.length > 0 && io) {
+        const taskStatus = (task as any).status ?? 'open';
+        for (const mentionedUserId of mentionedIds) {
+          try {
+            await createTaskMentionMessage({
+              commenterId: req.user!.userId,
+              mentionedUserId,
+              taskId: id,
+              commentId: comment.id,
+              content,
+              taskTitle: task.title,
+              taskStatus,
+              io,
+            });
+          } catch (err: any) {
+            console.error('[Task-Chat] Failed to create mention message:', err?.message || err);
+          }
+        }
+        // Also notify mentioned users via existing notification
+        await Promise.all(
+          mentionedIds.map((mentionedUserId: string) =>
+            notifyCommentMention(
+              mentionedUserId,
               id,
               task.title,
               comment.user.name || comment.user.email,
