@@ -3,7 +3,7 @@ import { Response } from 'express';
 
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { createTaskFromActionItem } from '../services/documentService';
+import { createTasksFromMOMActionItems } from '../services/documentService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
 import { format } from 'date-fns';
@@ -535,10 +535,6 @@ export const getDocumentById = async (req: AuthRequest, res: Response): Promise<
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'documentController.ts:532',message:'getDocumentById - agendaItems taskId check',data:{documentId:id,agendaItemsCount:document.agendaItems?.length||0,agendaItemsWithTaskId:(document.agendaItems||[]).filter((ai:any)=>ai.taskId).map((ai:any)=>({id:ai.id,title:ai.title,taskId:ai.taskId,category:ai.category})),allAgendaItems:(document.agendaItems||[]).map((ai:any)=>({id:ai.id,title:ai.title,taskId:ai.taskId,category:ai.category}))},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-    // #endregion
 
     // Verify organization access via project
     const hasAccess = await verifyOrganizationAccess(req, document.project?.organizationId || null);
@@ -1228,6 +1224,22 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
       }
     }
 
+    // If document is already submitted/approved and agenda items were updated,
+    // recreate tasks for the new action items (old tasks were deleted above)
+    if (agendaItems !== undefined && (document.status === 'submitted' || document.status === 'approved' || document.status === 'changes_requested')) {
+      try {
+        const { created, errors: momErrs } = await createTasksFromMOMActionItems(id, req.user!.userId);
+        if (momErrs.length > 0) {
+          console.warn('[updateDocument] Some MOM tasks failed to recreate:', momErrs);
+        }
+        if (created > 0) {
+          console.log(`[updateDocument] Recreated ${created} task(s) from updated MOM action items`);
+        }
+      } catch (momErr) {
+        console.error('[updateDocument] createTasksFromMOMActionItems error:', momErr);
+      }
+    }
+
     // Fetch updated document with relations
     const documentWithRelations = await prisma.document.findUnique({
       where: { id },
@@ -1255,7 +1267,6 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
                 email: true,
               },
             },
-            // Note: task relation removed - use taskId field to fetch task separately if needed
           },
         },
         participants: true,
@@ -1375,14 +1386,13 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       await sendMeetingInvitations(id, document.participants);
     }
 
-    // Create tasks from action items (category='action_item')
-    for (const agendaItem of document.agendaItems) {
-      if (agendaItem.category === 'action_item' && agendaItem.assignedToId) {
-        await createTaskFromActionItem(agendaItem, document, req.user!.userId);
-      }
+    // Create tasks from action items (idempotent; partial failures logged, submit still succeeds)
+    const { created: tasksCreated, errors: momTaskErrors } = await createTasksFromMOMActionItems(id, req.user!.userId);
+    if (momTaskErrors.length > 0) {
+      console.warn('[submitDocument] Some MOM tasks failed to create:', momTaskErrors);
     }
 
-    // Return updated document with relations
+    // Return updated document with full relations including agenda items with taskId
     const updatedWithRelations = await prisma.document.findUnique({
       where: { id },
       include: {
@@ -1397,10 +1407,27 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
             },
           },
         },
+        agendaItems: {
+          include: {
+            assignedTo: {
+              select: { id: true, name: true, email: true },
+            },
+            reportTo: {
+              select: { id: true, name: true, email: true },
+            },
+          },
+          orderBy: { itemNumber: 'asc' },
+        },
       },
     });
 
-    res.json(updatedWithRelations);
+    res.json({
+      ...updatedWithRelations,
+      _taskCreation: {
+        created: tasksCreated,
+        errors: momTaskErrors.length > 0 ? momTaskErrors : undefined,
+      },
+    });
   } catch (error: any) {
     console.error('Submit document error:', error);
     console.error('Error details:', error.message, error.stack);
@@ -1466,6 +1493,20 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
         comments: comments || null,
       },
     });
+
+    // When any approver approves, create tasks from MOM action items (idempotent; repeats are no-ops)
+    if (action === 'approve') {
+      try {
+        const { created, errors: momErrs } = await createTasksFromMOMActionItems(id, document.createdById);
+        if (momErrs.length > 0) {
+          console.warn('[approveDocument] Some MOM tasks failed to create:', momErrs);
+        } else if (created > 0) {
+          console.log(`[approveDocument] Created ${created} task(s) from MOM action items`);
+        }
+      } catch (momErr) {
+        console.error('[approveDocument] createTasksFromMOMActionItems:', momErr);
+      }
+    }
 
     // If suggesting changes with comments, create a document comment so it appears in comments panel
     if (action === 'suggest_changes' && comments && comments.trim()) {
@@ -1545,6 +1586,17 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
               },
             },
           },
+        },
+        agendaItems: {
+          include: {
+            assignedTo: {
+              select: { id: true, name: true, email: true },
+            },
+            reportTo: {
+              select: { id: true, name: true, email: true },
+            },
+          },
+          orderBy: { itemNumber: 'asc' },
         },
       },
     });
@@ -1816,5 +1868,105 @@ export const acknowledgeAgendaItem = async (req: AuthRequest, res: Response): Pr
   } catch (error: any) {
     console.error('Acknowledge agenda item error:', error);
     res.status(500).json({ error: 'Failed to acknowledge agenda item' });
+  }
+};
+
+/**
+ * Trigger task creation for a specific document's action items.
+ * Useful for older documents where tasks were never generated.
+ */
+export const generateTasksForDocument = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+
+    const document = await prisma.document.findUnique({
+      where: { id },
+      select: { id: true, title: true, status: true, createdById: true },
+    });
+
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const { created, skipped, errors } = await createTasksFromMOMActionItems(id, document.createdById);
+
+    const updatedDoc = await prisma.document.findUnique({
+      where: { id },
+      include: {
+        agendaItems: {
+          include: {
+            assignedTo: { select: { id: true, name: true, email: true } },
+            reportTo: { select: { id: true, name: true, email: true } },
+          },
+          orderBy: { itemNumber: 'asc' },
+        },
+      },
+    });
+
+    res.json({
+      message: `Task generation complete: ${created} created, ${skipped} already existed, ${errors.length} failed`,
+      created,
+      skipped,
+      errors: errors.length > 0 ? errors : undefined,
+      agendaItems: updatedDoc?.agendaItems || [],
+    });
+  } catch (error: any) {
+    console.error('Generate tasks error:', error);
+    res.status(500).json({ error: 'Failed to generate tasks' });
+  }
+};
+
+/**
+ * Bulk-generate tasks for ALL documents that have action items without linked tasks.
+ * Admin-only endpoint for fixing older data.
+ */
+export const bulkGenerateTasks = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (req.user?.role !== 'admin') {
+      res.status(403).json({ error: 'Admin access required' });
+      return;
+    }
+
+    const documentsWithOrphanedActions = await prisma.document.findMany({
+      where: {
+        agendaItems: {
+          some: {
+            category: 'action_item',
+            assignedToId: { not: null },
+            autoCreateTask: true,
+            taskId: null,
+          },
+        },
+      },
+      select: { id: true, title: true, createdById: true },
+    });
+
+    console.log(`[Bulk Tasks] Found ${documentsWithOrphanedActions.length} documents with action items missing tasks`);
+
+    let totalCreated = 0;
+    let totalSkipped = 0;
+    let totalErrors = 0;
+    const results: Array<{ documentId: string; title: string; created: number; errors: number }> = [];
+
+    for (const doc of documentsWithOrphanedActions) {
+      const { created, skipped, errors } = await createTasksFromMOMActionItems(doc.id, doc.createdById);
+      totalCreated += created;
+      totalSkipped += skipped;
+      totalErrors += errors.length;
+      results.push({ documentId: doc.id, title: doc.title, created, errors: errors.length });
+    }
+
+    res.json({
+      message: `Processed ${documentsWithOrphanedActions.length} documents: ${totalCreated} tasks created, ${totalSkipped} skipped, ${totalErrors} errors`,
+      documentsProcessed: documentsWithOrphanedActions.length,
+      totalCreated,
+      totalSkipped,
+      totalErrors,
+      details: results,
+    });
+  } catch (error: any) {
+    console.error('Bulk generate tasks error:', error);
+    res.status(500).json({ error: 'Failed to bulk generate tasks' });
   }
 };

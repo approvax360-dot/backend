@@ -223,7 +223,5 @@ export const createTaskMentionMessage = async (params: {
       message: formatMessageForSocket(message),
       conversationId: conversation.id,
     });
-  }
-
-  return message;
+  }  return message;
 };

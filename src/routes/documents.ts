@@ -19,6 +19,8 @@ import {
   respondToInvitation,
   getInvitationDetails,
   acknowledgeAgendaItem,
+  generateTasksForDocument,
+  bulkGenerateTasks,
 } from '../controllers/documentController';
 import {
   getDocumentTypes,
@@ -54,9 +56,11 @@ router.post('/', createDocument);
 router.put('/:id', updateDocument);
 router.post('/:id/submit', submitDocument);
 router.post('/:id/approve', approveDocument);
+router.post('/:id/generate-tasks', generateTasksForDocument);
 router.post('/:id/comments', addDocumentComment);
 router.get('/:documentId/invitation', getInvitationDetails);
 router.post('/:documentId/invitation/respond', respondToInvitation);
 router.post('/agenda-items/:itemId/acknowledge', acknowledgeAgendaItem);
+router.post('/bulk-generate-tasks', bulkGenerateTasks);
 
 export default router;

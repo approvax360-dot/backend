@@ -14,6 +14,10 @@ export const createTaskFromActionItem = async (
     return null;
   }
 
+  if (agendaItem.autoCreateTask === false) {
+    return null;
+  }
+
   // CHECK: If a task already exists for this agenda item, return it instead of creating a new one
   if (agendaItem.taskId) {
     // Task already exists, fetch and return it
@@ -116,4 +120,61 @@ export const createTaskFromActionItem = async (
 
   return task;
 };
+
+/**
+ * Create tasks for all MOM action items. Per-item try/catch so one failure does not block others.
+ * Idempotent: createTaskFromActionItem skips items that already have a task.
+ */
+export async function createTasksFromMOMActionItems(
+  documentId: string,
+  creatorUserId: string
+): Promise<{ created: number; skipped: number; errors: Array<{ agendaItemId: string; title: string; message: string }> }> {
+  const document = await prisma.document.findUnique({
+    where: { id: documentId },
+    include: { agendaItems: true },
+  });
+
+  if (!document) {
+    console.error(`[MOM Tasks] Document ${documentId} not found`);
+    return { created: 0, skipped: 0, errors: [{ agendaItemId: '', title: '', message: 'Document not found' }] };
+  }
+
+  const actionItems = document.agendaItems.filter(
+    (ai) => ai.category === 'action_item' && ai.assignedToId && ai.autoCreateTask !== false
+  );
+
+  console.log(`[MOM Tasks] Document "${document.title}" (${documentId}): ${document.agendaItems.length} total agenda items, ${actionItems.length} eligible action items`);
+
+  if (actionItems.length === 0) {
+    const skippedReasons = document.agendaItems
+      .filter((ai) => ai.category === 'action_item')
+      .map((ai) => `"${ai.title}" (assignee: ${ai.assignedToId || 'NONE'}, autoCreate: ${ai.autoCreateTask})`);
+    if (skippedReasons.length > 0) {
+      console.warn(`[MOM Tasks] Action items skipped: ${skippedReasons.join(', ')}`);
+    }
+  }
+
+  let created = 0;
+  let skipped = 0;
+  const errors: Array<{ agendaItemId: string; title: string; message: string }> = [];
+
+  for (const agendaItem of actionItems) {
+    try {
+      const task = await createTaskFromActionItem(agendaItem, document, creatorUserId);
+      if (task && !agendaItem.taskId) {
+        created++;
+        console.log(`[MOM Tasks] Created task "${task.id}" for action item "${agendaItem.title}"`);
+      } else {
+        skipped++;
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[MOM Tasks] Failed for "${agendaItem.title}" (${agendaItem.id}):`, message);
+      errors.push({ agendaItemId: agendaItem.id, title: agendaItem.title, message });
+    }
+  }
+
+  console.log(`[MOM Tasks] Result: ${created} created, ${skipped} skipped (already exist), ${errors.length} errors`);
+  return { created, skipped, errors };
+}
 

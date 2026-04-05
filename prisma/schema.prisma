@@ -97,9 +97,8 @@ model User {
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
   // Momentum OS Relations
-  momentumSignals            MomentumSignal[]
-  momentumBadges             MomentumBadge[]
-  personalExecutionSnapshots PersonalExecutionSnapshot[]
+  momentumSignals MomentumSignal[]
+  momentumBadges  MomentumBadge[]
 
   // Subtask Relations
   assignedSubtasks     Subtask[]                @relation("SubtaskAssignee")
@@ -575,14 +574,13 @@ model ApprovalTemplateStage {
 }
 
 model Comment {
-  id               String   @id @default(uuid()) @map("_id")
-  taskId           String
-  task             Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId           String
-  user             User     @relation(fields: [userId], references: [id])
-  content          String
-  mentionedUserIds String?  // JSON array of user IDs for @mentions (task-chat bridge)
-  createdAt        DateTime @default(now())
+  id        String   @id @default(uuid()) @map("_id")
+  taskId    String
+  task      Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  content   String
+  createdAt DateTime @default(now())
 
   @@map("comments")
 }
@@ -1347,7 +1345,6 @@ model Organization {
   infoDeskItems        InfoDeskItem[]
   subtasks             Subtask[]
   momentumSignals      MomentumSignal[]
-  executionSnapshots   DailyExecutionSnapshot[]
   
   @@index([status])
   @@index([plan])
@@ -1477,7 +1474,7 @@ model Message {
   senderId       String
   sender         User              @relation("MessageSender", fields: [senderId], references: [id])
   content        String
-  type           String            @default("text") // 'text' | 'image' | 'file' | 'system' | 'task_mention'
+  type           String            @default("text") // 'text' | 'image' | 'file' | 'system'
   fileUrl        String?
   fileName       String?
   fileSize       Int?
@@ -1486,9 +1483,6 @@ model Message {
   replies        Message[]         @relation("MessageReply")
   reactions      MessageReaction[]
   readBy         MessageRead[]
-  taskId         String?           // Task reference for task_mention messages
-  commentId      String?           // Original comment ID (for sync)
-  taskMetadata   String?           // JSON: { title, status, link } for task card display
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   deletedAt      DateTime?
@@ -1496,7 +1490,6 @@ model Message {
   @@index([conversationId, createdAt])
   @@index([senderId])
   @@index([replyToId])
-  @@index([taskId])
   @@map("messages")
 }
 
@@ -1696,54 +1689,4 @@ model InfoDeskReminder {
   
   @@index([infoDeskItemId, userId])
   @@map("infodesk_reminders")
-}
-
-// ============================================
-// Momentum Field — Daily Execution Snapshots
-// ============================================
-
-model PersonalExecutionSnapshot {
-  id               String   @id @default(uuid()) @map("_id")
-  userId           String
-  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  snapshotDate     DateTime
-  tasksCreated     Int      @default(0)
-  tasksCompleted   Int      @default(0)
-  tasksOpen        Int      @default(0)
-  avgResponseHours Float?
-  momentumScore    Int      @default(0)
-  signalsGenerated Int      @default(0)
-  approvalsGiven   Int      @default(0)
-  loopsClosed      Int      @default(0)
-  loopsOpen        Int      @default(0)
-
-  createdAt        DateTime @default(now())
-
-  @@unique([userId, snapshotDate])
-  @@map("personal_execution_snapshots")
-}
-
-model DailyExecutionSnapshot {
-  id              String       @id @default(uuid()) @map("_id")
-  snapshotDate    DateTime
-  scope           String       // 'org' | 'department'
-  scopeId         String       // organizationId or departmentId
-  organizationId  String?
-  organization    Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-
-  tasksCreated    Int          @default(0)
-  tasksCompleted  Int          @default(0)
-  tasksApproved   Int          @default(0)
-  overdueCount    Int          @default(0)
-  openCount       Int          @default(0)
-
-  avgApprovalHours Float?
-  resubmissionCount Int        @default(0)
-
-  createdAt       DateTime     @default(now())
-
-  @@unique([snapshotDate, scope, scopeId])
-  @@index([scope, scopeId, snapshotDate])
-  @@index([organizationId, snapshotDate])
-  @@map("daily_execution_snapshots")
 }
