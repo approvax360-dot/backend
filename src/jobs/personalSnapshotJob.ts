@@ -26,7 +26,7 @@ export async function computePersonalSnapshots(targetDate?: Date): Promise<numbe
     try {
       const metrics = await computeUserMetrics(user.id, dayStart, dayEnd);
 
-      await prisma.personalExecutionSnapshot.upsert({
+      await (prisma as any).personalExecutionSnapshot.upsert({
         where: {
           userId_snapshotDate: {
             userId: user.id,

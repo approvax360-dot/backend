@@ -200,7 +200,7 @@ export const createTaskMentionMessage = async (params: {
     link: `/tasks/${taskId}`,
   });
 
-  const message = await prisma.message.create({
+  const message = await (prisma.message.create as any)({
     data: {
       conversationId: conversation.id,
       senderId: commenterId,

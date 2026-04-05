@@ -4748,7 +4748,7 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
       include: {
         user: { select: { id: true, name: true, email: true } },
       },
-    });
+    }) as any;
 
     await recordMomentumSignal({
       userId: req.user!.userId,

@@ -121,6 +121,9 @@ model User {
   infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
   infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
 
+  // Execution Snapshot Relations
+  personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
+
   @@map("users")
 }
 
@@ -574,13 +577,14 @@ model ApprovalTemplateStage {
 }
 
 model Comment {
-  id        String   @id @default(uuid()) @map("_id")
-  taskId    String
-  task      Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
-  content   String
-  createdAt DateTime @default(now())
+  id               String   @id @default(uuid()) @map("_id")
+  taskId           String
+  task             Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId           String
+  user             User     @relation(fields: [userId], references: [id])
+  content          String
+  mentionedUserIds String?
+  createdAt        DateTime @default(now())
 
   @@map("comments")
 }
@@ -1341,10 +1345,11 @@ model Organization {
   chequeBatches        ChequeBatch[]         @relation("ChequeBatchOrganization")
   vendors              Vendor[]              @relation("VendorOrganization")
   workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
-  broadcastMessages    BroadcastMessage[]
-  infoDeskItems        InfoDeskItem[]
-  subtasks             Subtask[]
-  momentumSignals      MomentumSignal[]
+  broadcastMessages        BroadcastMessage[]
+  infoDeskItems            InfoDeskItem[]
+  subtasks                 Subtask[]
+  momentumSignals          MomentumSignal[]
+  dailyExecutionSnapshots  DailyExecutionSnapshot[]
   
   @@index([status])
   @@index([plan])
@@ -1474,7 +1479,7 @@ model Message {
   senderId       String
   sender         User              @relation("MessageSender", fields: [senderId], references: [id])
   content        String
-  type           String            @default("text") // 'text' | 'image' | 'file' | 'system'
+  type           String            @default("text") // 'text' | 'image' | 'file' | 'system' | 'task_mention'
   fileUrl        String?
   fileName       String?
   fileSize       Int?
@@ -1483,6 +1488,9 @@ model Message {
   replies        Message[]         @relation("MessageReply")
   reactions      MessageReaction[]
   readBy         MessageRead[]
+  taskId         String?
+  commentId      String?
+  taskMetadata   String?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   deletedAt      DateTime?
@@ -1689,4 +1697,46 @@ model InfoDeskReminder {
   
   @@index([infoDeskItemId, userId])
   @@map("infodesk_reminders")
+}
+
+model DailyExecutionSnapshot {
+  id               String   @id @default(uuid()) @map("_id")
+  snapshotDate     DateTime
+  scope            String   // 'org' | 'department'
+  scopeId          String
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tasksCreated     Int      @default(0)
+  tasksCompleted   Int      @default(0)
+  tasksApproved    Int      @default(0)
+  overdueCount     Int      @default(0)
+  openCount        Int      @default(0)
+  avgApprovalHours Float?
+  resubmissionCount Int     @default(0)
+  createdAt        DateTime @default(now())
+
+  @@unique([snapshotDate, scope, scopeId], map: "snapshotDate_scope_scopeId")
+  @@index([organizationId])
+  @@index([scope, scopeId, snapshotDate])
+  @@map("daily_execution_snapshots")
+}
+
+model PersonalExecutionSnapshot {
+  id               String   @id @default(uuid()) @map("_id")
+  userId           String
+  user             User     @relation("PersonalSnapshots", fields: [userId], references: [id], onDelete: Cascade)
+  snapshotDate     DateTime
+  tasksCreated     Int      @default(0)
+  tasksCompleted   Int      @default(0)
+  tasksOpen        Int      @default(0)
+  avgResponseHours Float?
+  momentumScore    Float    @default(0)
+  signalsGenerated Int      @default(0)
+  approvalsGiven   Int      @default(0)
+  loopsClosed      Int      @default(0)
+  loopsOpen        Int      @default(0)
+  createdAt        DateTime @default(now())
+
+  @@unique([userId, snapshotDate], map: "userId_snapshotDate")
+  @@map("personal_execution_snapshots")
 }

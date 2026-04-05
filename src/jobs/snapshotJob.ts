@@ -24,7 +24,7 @@ export async function computeDailySnapshots(targetDate?: Date): Promise<{ orgs: 
     try {
       const orgMetrics = await computeMetricsForScope(org.id, null, dayStart, dayEnd);
 
-      await prisma.dailyExecutionSnapshot.upsert({
+      await (prisma as any).dailyExecutionSnapshot.upsert({
         where: {
           snapshotDate_scope_scopeId: {
             snapshotDate: dayStart,
@@ -52,7 +52,7 @@ export async function computeDailySnapshots(targetDate?: Date): Promise<{ orgs: 
         try {
           const deptMetrics = await computeMetricsForScope(org.id, dept.id, dayStart, dayEnd);
 
-          await prisma.dailyExecutionSnapshot.upsert({
+          await (prisma as any).dailyExecutionSnapshot.upsert({
             where: {
               snapshotDate_scope_scopeId: {
                 snapshotDate: dayStart,

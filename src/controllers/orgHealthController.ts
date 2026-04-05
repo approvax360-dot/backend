@@ -73,7 +73,7 @@ export const getOrgHealthSummary = async (req: AuthRequest, res: Response): Prom
     };
 
     // Snapshot data for 30-day trends
-    const snapshots = await prisma.dailyExecutionSnapshot.findMany({
+    const snapshots = await (prisma as any).dailyExecutionSnapshot.findMany({
       where: {
         scope: 'org',
         scopeId: orgId,
@@ -166,29 +166,29 @@ export const getOrgHealthSummary = async (req: AuthRequest, res: Response): Prom
     }
 
     const completionTrend = last30Dates.map(d => {
-      const snap = snapshots.find(s => s.snapshotDate.toISOString().split('T')[0] === d);
+      const snap = snapshots.find((s: any) => s.snapshotDate.toISOString().split('T')[0] === d);
       if (!snap || (snap.tasksCreated || 0) === 0) return 0;
       return Math.round(((snap.tasksCompleted || 0) / (snap.tasksCreated || 1)) * 1000) / 10;
     });
 
     const approvalTrend = last30Dates.map(d => {
-      const snap = snapshots.find(s => s.snapshotDate.toISOString().split('T')[0] === d);
+      const snap = snapshots.find((s: any) => s.snapshotDate.toISOString().split('T')[0] === d);
       return snap?.avgApprovalHours ?? 0;
     });
 
     const backlogTrend = last30Dates.map(d => {
-      const snap = snapshots.find(s => s.snapshotDate.toISOString().split('T')[0] === d);
+      const snap = snapshots.find((s: any) => s.snapshotDate.toISOString().split('T')[0] === d);
       return (snap?.tasksCreated || 0) - (snap?.tasksCompleted || 0);
     });
 
     const loopTrend = last30Dates.map(d => {
-      const snap = snapshots.find(s => s.snapshotDate.toISOString().split('T')[0] === d);
+      const snap = snapshots.find((s: any) => s.snapshotDate.toISOString().split('T')[0] === d);
       if (!snap || (snap.tasksCreated || 0) === 0) return 0;
       return Math.round(((snap.tasksApproved || 0) / (snap.tasksCreated || 1)) * 1000) / 10;
     });
 
     const omiTrend = last30Dates.map((d, i) => {
-      const snap = snapshots.find(s => s.snapshotDate.toISOString().split('T')[0] === d);
+      const snap = snapshots.find((s: any) => s.snapshotDate.toISOString().split('T')[0] === d);
       if (!snap) return i === last30Dates.length - 1 ? omi : null;
       const cr = (snap.tasksCreated || 0) > 0 ? ((snap.tasksCompleted || 0) / (snap.tasksCreated || 1)) * 100 : 0;
       const li = (snap.tasksCreated || 0) > 0 ? ((snap.tasksApproved || 0) / (snap.tasksCreated || 1)) * 100 : 0;
@@ -296,7 +296,7 @@ export const getExecutionFlow = async (req: AuthRequest, res: Response): Promise
     }
 
     const scopeId = scope === 'department' && departmentId ? departmentId : orgId;
-    const snapshots = await prisma.dailyExecutionSnapshot.findMany({
+    const snapshots: any[] = await (prisma as any).dailyExecutionSnapshot.findMany({
       where: {
         scope: scope === 'department' ? 'department' : 'org',
         scopeId,
@@ -403,7 +403,7 @@ export const getDecisionVelocity = async (req: AuthRequest, res: Response): Prom
     }
 
     const scopeId = scope === 'department' && departmentId ? departmentId : orgId;
-    const snapshots = await prisma.dailyExecutionSnapshot.findMany({
+    const snapshots: any[] = await (prisma as any).dailyExecutionSnapshot.findMany({
       where: {
         scope: scope === 'department' ? 'department' : 'org',
         scopeId,

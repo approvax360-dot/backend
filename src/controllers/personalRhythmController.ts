@@ -42,7 +42,7 @@ export const getMyRhythmDashboard = async (req: AuthRequest, res: Response): Pro
     };
 
     // ── Snapshots (30 days) ──────────────────────────────────
-    const snapshots = await prisma.personalExecutionSnapshot.findMany({
+    const snapshots: any[] = await (prisma as any).personalExecutionSnapshot.findMany({
       where: { userId, snapshotDate: { gte: thirtyDaysAgo } },
       orderBy: { snapshotDate: 'asc' },
     });
@@ -52,7 +52,7 @@ export const getMyRhythmDashboard = async (req: AuthRequest, res: Response): Pro
       dates.push(startOfDay(subDays(now, i)).toISOString().split('T')[0]);
     }
 
-    const snapMap = new Map(snapshots.map(s => [s.snapshotDate.toISOString().split('T')[0], s]));
+    const snapMap = new Map<string, any>(snapshots.map((s: any) => [s.snapshotDate.toISOString().split('T')[0], s]));
 
     // ── Live metrics for today ──────────────────────────────
     const [
@@ -166,12 +166,12 @@ export const getMyRhythmDashboard = async (req: AuthRequest, res: Response): Pro
 
     // ── 9. Reflection ───────────────────────────────────────
     // Compute deltas for this week vs 30-day average
-    const weekSnapshots = snapshots.filter(s => s.snapshotDate >= sevenDaysAgo);
-    const weekCompleted = weekSnapshots.reduce((s, snap) => s + snap.tasksCompleted, 0);
-    const weekLoopsClosed = weekSnapshots.reduce((s, snap) => s + snap.loopsClosed, 0);
+    const weekSnapshots = snapshots.filter((s: any) => s.snapshotDate >= sevenDaysAgo);
+    const weekCompleted = weekSnapshots.reduce((s: number, snap: any) => s + snap.tasksCompleted, 0);
+    const weekLoopsClosed = weekSnapshots.reduce((s: number, snap: any) => s + snap.loopsClosed, 0);
 
     const avg30Completed = snapshots.length > 0
-      ? snapshots.reduce((s, snap) => s + snap.tasksCompleted, 0) / (snapshots.length / 7)
+      ? snapshots.reduce((s: number, snap: any) => s + snap.tasksCompleted, 0) / (snapshots.length / 7)
       : 0;
 
     const completionDelta = avg30Completed > 0
