@@ -123,7 +123,10 @@ export const calculateUnreadCount = async (
     return await prisma.message.count({
       where: {
         conversationId,
-        deletedAt: null,
+        OR: [
+          { deletedAt: { isSet: false } },
+          { deletedAt: null },
+        ],
         senderId: { not: userId }, // Don't count own messages
       },
     });
@@ -134,7 +137,10 @@ export const calculateUnreadCount = async (
     where: {
       conversationId,
       createdAt: { gt: participant.lastReadAt },
-      deletedAt: null,
+      OR: [
+        { deletedAt: { isSet: false } },
+        { deletedAt: null },
+      ],
       senderId: { not: userId },
     },
   });
@@ -198,9 +204,7 @@ export const createTaskMentionMessage = async (params: {
     title: taskTitle,
     status: taskStatus ?? 'open',
     link: `/tasks/${taskId}`,
-  });
-
-  const message = await (prisma.message.create as any)({
+  });  const message = await (prisma.message.create as any)({
     data: {
       conversationId: conversation.id,
       senderId: commenterId,
@@ -218,10 +222,25 @@ export const createTaskMentionMessage = async (params: {
   await prisma.conversation.update({
     where: { id: conversation.id },
     data: { lastMessageAt: new Date() },
-  });  if (io) {
+  });
+
+  if (io) {
+    const formattedMsg = formatMessageForSocket(message);
+
+    // Emit to conversation room (for sender if they happen to be viewing it)
     io.to(`conversation:${conversation.id}`).emit('new_message', {
-      message: formatMessageForSocket(message),
+      message: formattedMsg,
       conversationId: conversation.id,
     });
-  }  return message;
+
+    // Emit to the mentioned user's personal room so their unread badge updates
+    // even if the chat panel is closed or they're viewing another conversation
+    io.to(`user:${mentionedUserId}`).emit('new_chat_notification', {
+      conversationId: conversation.id,
+      message: formattedMsg,
+      senderId: commenterId,
+    });
+  }
+
+  return message;
 };

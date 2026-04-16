@@ -26,9 +26,11 @@ export const getConversations = async (req: AuthRequest, res: Response): Promise
     const whereClause: any = {
       userId,
       archived: false,
+      // Mongo stores optional fields as "unset" in many records (not null).
+      // Include conversations when snooze is not set OR snooze has expired.
       OR: [
-        { snoozedUntil: null },
-        { snoozedUntil: { lt: now } }, // Include if snooze expired
+        { snoozedUntil: { isSet: false } },
+        { snoozedUntil: { lt: now } },
       ],
     };
 
@@ -59,7 +61,12 @@ export const getConversations = async (req: AuthRequest, res: Response): Promise
               },
             },
             messages: {
-              where: { deletedAt: null },
+              where: {
+                OR: [
+                  { deletedAt: { isSet: false } },
+                  { deletedAt: null },
+                ],
+              },
               orderBy: { createdAt: 'desc' },
               take: 1,
               include: {
@@ -325,7 +332,10 @@ export const getMessages = async (req: AuthRequest, res: Response): Promise<void
     const messages = await prisma.message.findMany({
       where: {
         conversationId: id,
-        deletedAt: null,
+        OR: [
+          { deletedAt: { isSet: false } },
+          { deletedAt: null },
+        ],
         ...(cursor
           ? {
               createdAt: {
@@ -441,10 +451,26 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
     const io = req.app.get('io');
     if (io) {
       const formattedMessage = formatMessageForSocket(message);
+
+      // Emit to the conversation room (for users actively viewing it)
       io.to(`conversation:${id}`).emit('new_message', {
         message: formattedMessage,
         conversationId: id,
       });
+
+      // Also emit to each participant's personal room so unread badges update
+      // even when the recipient is not currently viewing that conversation
+      const allParticipants = await prisma.conversationParticipant.findMany({
+        where: { conversationId: id },
+        select: { userId: true },
+      });
+      for (const p of allParticipants) {
+        io.to(`user:${p.userId}`).emit('new_chat_notification', {
+          conversationId: id,
+          message: formattedMessage,
+          senderId,
+        });
+      }
     }
 
     res.status(201).json(formatMessageForSocket(message));

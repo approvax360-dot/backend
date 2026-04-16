@@ -121,6 +121,10 @@ model User {
   infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
   infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
 
+  // Reminder Instance Relations
+  reminderInstancesSentTo        ReminderInstance[] @relation("ReminderInstanceSentTo")
+  reminderInstancesAcknowledged  ReminderInstance[] @relation("ReminderInstanceAcknowledgedBy")
+
   // Execution Snapshot Relations
   personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
 
@@ -269,6 +273,7 @@ model Task {
   checklistItems          ChecklistItem[]
   activities              TaskActivity[]
   reminderAcknowledgments ReminderAcknowledgment[]
+  reminderInstances       ReminderInstance[]
   dueDateChangeRequests   DueDateChangeRequest[]
   subtasks                Subtask[]
 
@@ -619,6 +624,27 @@ model ReminderAcknowledgment {
   @@index([taskId])
   @@index([userId])
   @@map("reminder_acknowledgments")
+}
+
+model ReminderInstance {
+  id               String    @id @default(uuid()) @map("_id")
+  taskId           String
+  task             Task      @relation(fields: [taskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reminderNumber   Int       // Sequential: 1, 2, 3...
+  sentAt           DateTime  @default(now())
+  sentToUserId     String
+  sentToUser       User      @relation("ReminderInstanceSentTo", fields: [sentToUserId], references: [id])
+  status           String    @default("pending") // 'pending' | 'acknowledged'
+  acknowledgedAt   DateTime?
+  acknowledgedById String?
+  acknowledgedBy   User?     @relation("ReminderInstanceAcknowledgedBy", fields: [acknowledgedById], references: [id])
+  acknowledgmentComment String?
+  commentId        String?   // Link to the Comment created on acknowledgment
+  createdAt        DateTime  @default(now())
+
+  @@index([taskId, status])
+  @@index([sentToUserId, status])
+  @@map("reminder_instances")
 }
 
 model Attachment {

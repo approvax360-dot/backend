@@ -237,59 +237,67 @@ export const processReminders = async (io?: any): Promise<{
           finalNextReminderDate = null as any;
         }
 
+        const reminderNumber = (currentTask.reminderCount || 0) + 1;
+
         // Use transaction to ensure atomicity
         await prisma.$transaction(async (tx) => {
           // Send notification to assignee
-          // assigneeId is guaranteed to be non-null due to earlier check
           try {
             await createNotification({
               userId: currentTask.assigneeId!,
               type: NotificationTypes.REMINDER_DUE,
               title: 'Task Reminder',
-              message: `Reminder: "${currentTask.title}"${currentTask.dueDate ? ` is due on ${format(new Date(currentTask.dueDate), 'MMM d, yyyy')}` : ''}`,
+              message: `Reminder #${reminderNumber}: "${currentTask.title}"${currentTask.dueDate ? ` is due on ${format(new Date(currentTask.dueDate), 'MMM d, yyyy')}` : ''}`,
               link: `/tasks/${currentTask.id}`,
               metadata: {
                 taskId: currentTask.id,
                 taskTitle: currentTask.title,
                 reminderType: currentTask.reminderType,
+                reminderNumber,
                 dueDate: currentTask.dueDate
               }
             }, io);
           } catch (notifError) {
             console.error(`[Reminder] Failed to send notification for task ${currentTask.id}:`, notifError);
-            // Don't throw - we'll still update the reminder count but log the error
-            // This allows the reminder cycle to continue even if notification fails
           }
 
-          // Update task (always update even if notification failed, to prevent duplicate reminders)
+          // Create a ReminderInstance for this specific occurrence
+          await (tx as any).reminderInstance.create({
+            data: {
+              taskId: currentTask.id,
+              reminderNumber,
+              sentAt: now,
+              sentToUserId: currentTask.assigneeId!,
+              status: 'pending',
+            },
+          });
+
+          // Update task
           await tx.task.update({
             where: { id: currentTask.id },
-          data: {
-            lastReminderSentAt: now,
-            reminderCount: { increment: 1 },
-            nextReminderDate: finalNextReminderDate,
-            // Reset acknowledgment flag for next reminder cycle
-            reminderAcknowledgedAt: null
-          }
-        });
+            data: {
+              lastReminderSentAt: now,
+              reminderCount: { increment: 1 },
+              nextReminderDate: finalNextReminderDate,
+              reminderAcknowledgedAt: null,
+            },
+          });
 
-          // Create activity log (non-blocking - don't fail if this fails)
-          // assigneeId is guaranteed to be non-null due to earlier check
+          // Create activity log
           try {
             await tx.taskActivity.create({
-          data: {
+              data: {
                 taskId: currentTask.id,
                 userId: currentTask.assigneeId!,
-            action: 'reminder_sent',
-                description: `Reminder sent for task "${currentTask.title}"`,
-            fieldName: 'reminder',
-            oldValue: null,
-                newValue: `Reminder #${(currentTask.reminderCount || 0) + 1}`
-              }
+                action: 'reminder_sent',
+                description: `Reminder #${reminderNumber} sent for task "${currentTask.title}"`,
+                fieldName: 'reminder',
+                oldValue: null,
+                newValue: `Reminder #${reminderNumber}`,
+              },
             });
           } catch (activityError) {
             console.error(`[Reminder] Failed to create activity log for task ${currentTask.id}:`, activityError);
-            // Continue - activity log failure shouldn't block reminder processing
           }
         });
 

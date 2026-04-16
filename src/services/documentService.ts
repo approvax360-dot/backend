@@ -137,9 +137,7 @@ export async function createTasksFromMOMActionItems(
   if (!document) {
     console.error(`[MOM Tasks] Document ${documentId} not found`);
     return { created: 0, skipped: 0, errors: [{ agendaItemId: '', title: '', message: 'Document not found' }] };
-  }
-
-  const actionItems = document.agendaItems.filter(
+  }  const actionItems = document.agendaItems.filter(
     (ai) => ai.category === 'action_item' && ai.assignedToId && ai.autoCreateTask !== false
   );
 
@@ -177,4 +175,3 @@ export async function createTasksFromMOMActionItems(
   console.log(`[MOM Tasks] Result: ${created} created, ${skipped} skipped (already exist), ${errors.length} errors`);
   return { created, skipped, errors };
 }
-

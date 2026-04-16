@@ -18,15 +18,11 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    // Get task
     const task = await prisma.task.findUnique({
       where: { id },
       include: {
         assignee: {
-          select: {
-            id: true,
-            name: true
-          }
+          select: { id: true, name: true }
         }
       }
     });
@@ -36,65 +32,112 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    // Verify task has reminder enabled
     if (!task.reminderType || task.reminderType === 'none') {
       res.status(400).json({ error: 'Task does not have reminders enabled' });
       return;
     }
 
-    // Verify reminder was sent (lastReminderSentAt exists)
     if (!task.lastReminderSentAt) {
       res.status(400).json({ error: 'No reminder has been sent yet' });
       return;
     }
 
-    // Check if already acknowledged
     if (task.reminderAcknowledgedAt) {
       res.status(400).json({ error: 'Reminder already acknowledged' });
       return;
     }
 
-    // Verify user is the assignee
     if (task.assigneeId !== userId) {
       res.status(403).json({ error: 'Only the task assignee can acknowledge reminders' });
       return;
     }
 
-    // Create acknowledgment record
+    // Find the latest pending ReminderInstance for this task
+    const pendingInstance = await (prisma as any).reminderInstance.findFirst({
+      where: { taskId: id, status: 'pending' },
+      orderBy: { sentAt: 'desc' },
+    });
+
+    const reminderNum = pendingInstance?.reminderNumber || task.reminderCount || 0;
+
+    // Create a Comment so the acknowledgment appears in the task's comment thread
+    const taskComment = await prisma.comment.create({
+      data: {
+        taskId: id,
+        userId,
+        content: `[Reminder #${reminderNum} Acknowledged] ${commentTrimmed}`,
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Create acknowledgment record (legacy)
     await prisma.reminderAcknowledgment.create({
       data: {
         taskId: id,
-        userId: userId,
+        userId,
         reminderSentAt: task.lastReminderSentAt || new Date(),
         acknowledgedAt: new Date(),
-        comment: commentTrimmed
-      }
+        comment: commentTrimmed,
+      },
     });
+
+    // Mark the ReminderInstance as acknowledged
+    if (pendingInstance) {
+      await (prisma as any).reminderInstance.update({
+        where: { id: pendingInstance.id },
+        data: {
+          status: 'acknowledged',
+          acknowledgedAt: new Date(),
+          acknowledgedById: userId,
+          acknowledgmentComment: commentTrimmed,
+          commentId: taskComment.id,
+        },
+      });
+    }
 
     // Update task
     await prisma.task.update({
       where: { id },
-      data: {
-        reminderAcknowledgedAt: new Date()
-      }
+      data: { reminderAcknowledgedAt: new Date() },
     });
 
     // Create activity log
     await prisma.taskActivity.create({
       data: {
         taskId: id,
-        userId: userId,
+        userId,
         action: 'reminder_acknowledged',
-        description: `Reminder acknowledged: ${commentTrimmed}`,
+        description: `Reminder #${reminderNum} acknowledged: ${commentTrimmed}`,
         fieldName: 'reminder',
         oldValue: 'pending',
-        newValue: 'acknowledged'
-      }
+        newValue: 'acknowledged',
+      },
     });
 
-    res.json({ 
+    // Notify task creator about the acknowledgment
+    try {
+      if (task.creatorId && task.creatorId !== userId) {
+        const io = req.app.get('io');
+        const { createNotification } = await import('../services/notificationService');
+        await createNotification({
+          userId: task.creatorId,
+          type: 'reminder_acknowledged',
+          title: 'Reminder Acknowledged',
+          message: `${task.assignee?.name || 'Assignee'} acknowledged reminder #${reminderNum} for "${task.title}": ${commentTrimmed}`,
+          link: `/tasks/${id}`,
+          metadata: { taskId: id, acknowledgedBy: userId, reminderNumber: reminderNum },
+        }, io);
+      }
+    } catch (notifError) {
+      console.error('[Reminder] Failed to notify creator:', notifError);
+    }
+
+    res.json({
       success: true,
-      message: 'Reminder acknowledged successfully'
+      message: 'Reminder acknowledged successfully',
+      comment: taskComment,
     });
   } catch (error: any) {
     console.error('Acknowledge reminder error:', error);
@@ -103,16 +146,15 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
 };
 
 /**
- * Get reminder history for a task
+ * Get reminder history for a task (includes all instances with their statuses)
  */
 export const getReminderHistory = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
 
-    // Verify task exists
     const task = await prisma.task.findUnique({
       where: { id },
-      select: { id: true }
+      select: { id: true },
     });
 
     if (!task) {
@@ -120,22 +162,26 @@ export const getReminderHistory = async (req: AuthRequest, res: Response): Promi
       return;
     }
 
-    // Get all acknowledgments
+    // Get reminder instances (new model)
+    const instances = await (prisma as any).reminderInstance.findMany({
+      where: { taskId: id },
+      include: {
+        sentToUser: { select: { id: true, name: true, email: true } },
+        acknowledgedBy: { select: { id: true, name: true, email: true } },
+      },
+      orderBy: { sentAt: 'desc' },
+    });
+
+    // Also get legacy acknowledgments for older data
     const acknowledgments = await prisma.reminderAcknowledgment.findMany({
       where: { taskId: id },
       include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true
-          }
-        }
+        user: { select: { id: true, name: true, email: true } },
       },
-      orderBy: { acknowledgedAt: 'desc' }
+      orderBy: { acknowledgedAt: 'desc' },
     });
 
-    res.json(acknowledgments);
+    res.json({ instances, acknowledgments });
   } catch (error: any) {
     console.error('Get reminder history error:', error);
     res.status(500).json({ error: 'Failed to fetch reminder history', details: error.message });
