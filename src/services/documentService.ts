@@ -139,9 +139,7 @@ export async function createTasksFromMOMActionItems(
     return { created: 0, skipped: 0, errors: [{ agendaItemId: '', title: '', message: 'Document not found' }] };
   }  const actionItems = document.agendaItems.filter(
     (ai) => ai.category === 'action_item' && ai.assignedToId && ai.autoCreateTask !== false
-  );
-
-  console.log(`[MOM Tasks] Document "${document.title}" (${documentId}): ${document.agendaItems.length} total agenda items, ${actionItems.length} eligible action items`);
+  );  console.log(`[MOM Tasks] Document "${document.title}" (${documentId}): ${document.agendaItems.length} total agenda items, ${actionItems.length} eligible action items`);
 
   if (actionItems.length === 0) {
     const skippedReasons = document.agendaItems

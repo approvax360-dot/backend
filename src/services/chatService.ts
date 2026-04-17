@@ -197,9 +197,7 @@ export const createTaskMentionMessage = async (params: {
   io?: any;
 }) => {
   const { commenterId, mentionedUserId, taskId, commentId, content, taskTitle, taskStatus, io } = params;
-  if (commenterId === mentionedUserId) return;
-
-  const conversation = await getOrCreateDirectConversation(commenterId, mentionedUserId);
+  if (commenterId === mentionedUserId) return;  const conversation = await getOrCreateDirectConversation(commenterId, mentionedUserId);
   const taskMetadata = JSON.stringify({
     title: taskTitle,
     status: taskStatus ?? 'open',

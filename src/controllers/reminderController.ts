@@ -9,7 +9,7 @@ import { calculateNextReminderDate, initializeReminder } from '../services/remin
 export const acknowledgeReminder = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { comment } = req.body;
+    const { comment, reminderInstanceId } = req.body;
     const userId = req.user!.userId;
 
     const commentTrimmed = typeof comment === 'string' ? comment.trim() : '';
@@ -42,21 +42,38 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    if (task.reminderAcknowledgedAt) {
-      res.status(400).json({ error: 'Reminder already acknowledged' });
-      return;
-    }
-
     if (task.assigneeId !== userId) {
       res.status(403).json({ error: 'Only the task assignee can acknowledge reminders' });
       return;
     }
 
-    // Find the latest pending ReminderInstance for this task
-    const pendingInstance = await (prisma as any).reminderInstance.findFirst({
-      where: { taskId: id, status: 'pending' },
-      orderBy: { sentAt: 'desc' },
-    });
+    // Acknowledge a specific pending instance when provided; otherwise fallback
+    // to the latest pending instance for backward compatibility.
+    let pendingInstance: any = null;
+    if (typeof reminderInstanceId === 'string' && reminderInstanceId.trim()) {
+      pendingInstance = await (prisma as any).reminderInstance.findFirst({
+        where: {
+          id: reminderInstanceId.trim(),
+          taskId: id,
+          status: 'pending',
+          sentToUserId: userId,
+        },
+      });
+      if (!pendingInstance) {
+        res.status(404).json({ error: 'Pending reminder instance not found' });
+        return;
+      }
+    } else {
+      pendingInstance = await (prisma as any).reminderInstance.findFirst({
+        where: { taskId: id, status: 'pending', sentToUserId: userId },
+        orderBy: { sentAt: 'desc' },
+      });
+    }
+
+    if (!pendingInstance) {
+      res.status(400).json({ error: 'No pending reminder instance to acknowledge' });
+      return;
+    }
 
     const reminderNum = pendingInstance?.reminderNumber || task.reminderCount || 0;
 
@@ -77,25 +94,23 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       data: {
         taskId: id,
         userId,
-        reminderSentAt: task.lastReminderSentAt || new Date(),
+        reminderSentAt: pendingInstance.sentAt || task.lastReminderSentAt || new Date(),
         acknowledgedAt: new Date(),
         comment: commentTrimmed,
       },
     });
 
     // Mark the ReminderInstance as acknowledged
-    if (pendingInstance) {
-      await (prisma as any).reminderInstance.update({
-        where: { id: pendingInstance.id },
-        data: {
-          status: 'acknowledged',
-          acknowledgedAt: new Date(),
-          acknowledgedById: userId,
-          acknowledgmentComment: commentTrimmed,
-          commentId: taskComment.id,
-        },
-      });
-    }
+    await (prisma as any).reminderInstance.update({
+      where: { id: pendingInstance.id },
+      data: {
+        status: 'acknowledged',
+        acknowledgedAt: new Date(),
+        acknowledgedById: userId,
+        acknowledgmentComment: commentTrimmed,
+        commentId: taskComment.id,
+      },
+    });
 
     // Update task
     await prisma.task.update({
@@ -138,6 +153,8 @@ export const acknowledgeReminder = async (req: AuthRequest, res: Response): Prom
       success: true,
       message: 'Reminder acknowledged successfully',
       comment: taskComment,
+      reminderInstanceId: pendingInstance.id,
+      reminderNumber: reminderNum,
     });
   } catch (error: any) {
     console.error('Acknowledge reminder error:', error);
