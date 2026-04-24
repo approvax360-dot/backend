@@ -132,25 +132,19 @@ export async function createTasksFromMOMActionItems(
   const document = await prisma.document.findUnique({
     where: { id: documentId },
     include: { agendaItems: true },
-  });
-
-  if (!document) {
+  });  if (!document) {
     console.error(`[MOM Tasks] Document ${documentId} not found`);
     return { created: 0, skipped: 0, errors: [{ agendaItemId: '', title: '', message: 'Document not found' }] };
   }  const actionItems = document.agendaItems.filter(
     (ai) => ai.category === 'action_item' && ai.assignedToId && ai.autoCreateTask !== false
-  );  console.log(`[MOM Tasks] Document "${document.title}" (${documentId}): ${document.agendaItems.length} total agenda items, ${actionItems.length} eligible action items`);
-
-  if (actionItems.length === 0) {
+  );  console.log(`[MOM Tasks] Document "${document.title}" (${documentId}): ${document.agendaItems.length} total agenda items, ${actionItems.length} eligible action items`);  if (actionItems.length === 0) {
     const skippedReasons = document.agendaItems
       .filter((ai) => ai.category === 'action_item')
       .map((ai) => `"${ai.title}" (assignee: ${ai.assignedToId || 'NONE'}, autoCreate: ${ai.autoCreateTask})`);
     if (skippedReasons.length > 0) {
       console.warn(`[MOM Tasks] Action items skipped: ${skippedReasons.join(', ')}`);
     }
-  }
-
-  let created = 0;
+  }  let created = 0;
   let skipped = 0;
   const errors: Array<{ agendaItemId: string; title: string; message: string }> = [];
 

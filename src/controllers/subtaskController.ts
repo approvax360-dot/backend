@@ -15,6 +15,7 @@ import {
   validateDependencyTypes,
   calculateCriticalPath
 } from '../utils/subtaskHelpers';
+import { calculateDueDateWithWorkingDays } from '../utils/workingDaysCalculator';
 
 // Helper: parse a date string (YYYY-MM-DD or ISO) into UTC midnight to avoid timezone shift
 function parseToUTCDate(value: any): Date | null {
@@ -50,7 +51,18 @@ function parseToUTCDate(value: any): Date | null {
 export const createSubtask = async (req: AuthRequest, res: Response) => {
   try {
     const { parentTaskId } = req.params;
-    const { title, description, assigneeId, startDate, dueDate, estimatedHours, priority } = req.body;
+    const {
+      title,
+      description,
+      assigneeId,
+      startDate,
+      dueDate,
+      estimatedHours,
+      priority,
+      dependsOnId,
+      dependencyType = 'finish_to_start',
+      requiredDays
+    } = req.body;
     const userId = req.user!.userId;
     const organizationId = req.user!.organizationId;
     
@@ -85,11 +97,60 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // Validate date range
-    const parsedStartDate = parseToUTCDate(startDate);
-    const parsedDueDate = parseToUTCDate(dueDate);
+    // Validate date range / dependency-derived dates
+    let parsedStartDate = parseToUTCDate(startDate);
+    let parsedDueDate = parseToUTCDate(dueDate);
 
-    if (startDate && dueDate && parsedStartDate && parsedDueDate && parsedStartDate > parsedDueDate) {
+    // Dependency-first scheduling mode
+    if (dependsOnId) {
+      const required = Number(requiredDays);
+      if (!required || required <= 0) {
+        res.status(400).json({ error: 'requiredDays must be greater than 0 when dependsOnId is provided' });
+        return;
+      }
+
+      const predecessor = await prisma.subtask.findUnique({
+        where: { id: String(dependsOnId) },
+        select: {
+          id: true,
+          title: true,
+          parentTaskId: true,
+          startDate: true,
+          dueDate: true
+        }
+      });
+
+      if (!predecessor) {
+        res.status(404).json({ error: 'Dependency subtask not found' });
+        return;
+      }
+
+      if (predecessor.parentTaskId !== parentTaskId) {
+        res.status(400).json({ error: 'Dependency subtask must belong to the same parent task' });
+        return;
+      }
+
+      const depType = String(dependencyType) as 'finish_to_start' | 'start_to_start';
+      if (depType !== 'finish_to_start' && depType !== 'start_to_start') {
+        res.status(400).json({ error: 'Invalid dependencyType. Use finish_to_start or start_to_start' });
+        return;
+      }
+      const autoStart = depType === 'start_to_start' ? predecessor.startDate : predecessor.dueDate;
+      if (!autoStart) {
+        res.status(400).json({
+          error:
+            depType === 'start_to_start'
+              ? `Selected dependency "${predecessor.title}" has no start date`
+              : `Selected dependency "${predecessor.title}" has no due date`
+        });
+        return;
+      }
+
+      parsedStartDate = new Date(autoStart);
+      parsedDueDate = await calculateDueDateWithWorkingDays(parsedStartDate, required, organizationId || null);
+    }
+
+    if (parsedStartDate && parsedDueDate && parsedStartDate > parsedDueDate) {
       res.status(400).json({ 
         error: 'Start date cannot be later than due date' 
       });
@@ -97,7 +158,7 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     // Validate due date (must be <= parent due date)
-    if (dueDate && task.dueDate && parsedDueDate && parsedDueDate > task.dueDate) {
+    if (task.dueDate && parsedDueDate && parsedDueDate > task.dueDate) {
       res.status(400).json({ 
         error: 'Subtask due date cannot be later than parent task due date' 
       });
@@ -112,31 +173,54 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
     
     const orderIndex = (lastSubtask?.orderIndex || 0) + 1;
     
-    // Create subtask
-    const subtask = await prisma.subtask.create({
-      data: {
-        parentTaskId,
-        title: title.trim(),
-        description: description?.trim() || null,
-        assigneeId: assigneeId || null,
-        startDate: parsedStartDate,
-        dueDate: parsedDueDate,
-        estimatedHours: estimatedHours || null,
-        priority: priority || null,
-        orderIndex,
-        createdById: userId,
-        organizationId
-      },
-      include: {
-        assignee: { select: { id: true, name: true, email: true } },
-        createdBy: { select: { id: true, name: true } }
+    // Create subtask (+ optional dependency) atomically
+    const subtask = await prisma.$transaction(async (tx) => {
+      const created = await tx.subtask.create({
+        data: {
+          parentTaskId,
+          title: title.trim(),
+          description: description?.trim() || null,
+          assigneeId: assigneeId || null,
+          startDate: parsedStartDate,
+          dueDate: parsedDueDate,
+          estimatedHours: estimatedHours || (requiredDays ? Number(requiredDays) * 8 : null),
+          priority: priority || null,
+          orderIndex,
+          createdById: userId,
+          organizationId
+        },
+        include: {
+          assignee: { select: { id: true, name: true, email: true } },
+          createdBy: { select: { id: true, name: true } }
+        }
+      });
+
+      if (dependsOnId) {
+        await tx.subtaskDependency.create({
+          data: {
+            subtaskId: created.id,
+            dependsOnId: String(dependsOnId),
+            type: (String(dependencyType || 'finish_to_start') as any),
+            createdById: userId
+          }
+        });
       }
+
+      return created;
     });
     
     // Log activity
     await logSubtaskActivity(subtask.id, userId, 'created', {
-      title: subtask.title
+      title: subtask.title,
+      dependencyCreated: !!dependsOnId,
+      dependencyType: dependsOnId ? dependencyType : undefined,
+      dependsOnId: dependsOnId || undefined,
+      requiredDays: requiredDays || undefined
     });
+
+    if (dependsOnId) {
+      await updateSubtaskBlockedStatus(subtask.id);
+    }
     
     // Update parent status
     await updateParentTaskStatus(parentTaskId);
@@ -211,7 +295,7 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
         createdBy: { select: { id: true, name: true } },
         blockedBy: {
           include: {
-            dependsOn: { select: { id: true, title: true, status: true } }
+            dependsOn: { select: { id: true, title: true, status: true, startDate: true, dueDate: true } }
           }
         },
         blocking: {
@@ -338,6 +422,8 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
                 id: true, 
                 title: true, 
                 status: true, 
+                startDate: true,
+                dueDate: true,
                 assignee: { select: { name: true } } 
               } 
             }

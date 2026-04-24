@@ -215,23 +215,17 @@ export const createTaskMentionMessage = async (params: {
     include: {
       sender: { select: { id: true, name: true, email: true } },
     },
-  });
-
-  await prisma.conversation.update({
+  });  await prisma.conversation.update({
     where: { id: conversation.id },
     data: { lastMessageAt: new Date() },
-  });
-
-  if (io) {
+  });  if (io) {
     const formattedMsg = formatMessageForSocket(message);
 
     // Emit to conversation room (for sender if they happen to be viewing it)
     io.to(`conversation:${conversation.id}`).emit('new_message', {
       message: formattedMsg,
       conversationId: conversation.id,
-    });
-
-    // Emit to the mentioned user's personal room so their unread badge updates
+    });    // Emit to the mentioned user's personal room so their unread badge updates
     // even if the chat panel is closed or they're viewing another conversation
     io.to(`user:${mentionedUserId}`).emit('new_chat_notification', {
       conversationId: conversation.id,
