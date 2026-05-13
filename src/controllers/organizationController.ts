@@ -4,6 +4,10 @@ import { AuthRequest } from '../middleware/auth';
 import { getOrganizationUsage } from '../services/userLimitService';
 import { signAuthToken } from '../utils/jwt';
 import { hashPassword } from '../utils/password';
+import {
+  isOpenPublicRegistrationEnabled,
+  sendPublicRegistrationDisabled,
+} from '../utils/publicRegistration';
 
 // Get current user's organization
 export const getCurrentOrganization = async (
@@ -112,6 +116,11 @@ export const signupOrganization = async (
   res: Response
 ): Promise<void> => {
   try {
+    if (!isOpenPublicRegistrationEnabled()) {
+      sendPublicRegistrationDisabled(res);
+      return;
+    }
+
     const { 
       organizationName, 
       organizationSlug, 
@@ -347,6 +356,11 @@ export const checkSlugAvailability = async (
   res: Response
 ): Promise<void> => {
   try {
+    if (!isOpenPublicRegistrationEnabled()) {
+      sendPublicRegistrationDisabled(res);
+      return;
+    }
+
     const { slug } = req.query;
 
     if (!slug || typeof slug !== 'string') {

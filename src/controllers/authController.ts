@@ -3,6 +3,10 @@ import prisma from '../database';
 import { signAuthToken, verifyAuthToken } from '../utils/jwt';
 import { hashPassword, verifyPassword } from '../utils/password';
 import type { AuthRequest } from '../middleware/auth';
+import {
+  isOpenPublicRegistrationEnabled,
+  sendPublicRegistrationDisabled,
+} from '../utils/publicRegistration';
 
 // ---------------------------------------------------------------------------
 // Token helpers
@@ -51,6 +55,11 @@ export const verifySimpleToken = (token: string): string | null => {
 // ---------------------------------------------------------------------------
 export const signup = async (req: Request, res: Response): Promise<void> => {
   try {
+    if (!isOpenPublicRegistrationEnabled()) {
+      sendPublicRegistrationDisabled(res);
+      return;
+    }
+
     const { name, email, password, role, departmentId, organizationId } = req.body;
 
     if (!name || !email || !password) {

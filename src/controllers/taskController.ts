@@ -615,42 +615,31 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     // Initialize AND array for complex filters
     const additionalFilters: any[] = [];
 
-    // Handle Me Mode - filter tasks assigned to or created by current user
-    // This must be done before pagination to get correct counts
+    // Me Mode: only tasks assigned to the current user (assigneeId === me).
+    // Intentionally excludes tasks you created but assigned to someone else — those are "theirs", not "mine".
     if (isQueryParamTrue(meMode) && req.user?.userId) {
-      // If meMode is true, filter to show only tasks where user is assignee OR creator
-      // Don't override existing assigneeId/creatorId filters if they're set to different users
-      if (!assigneeId && !creatorId) {
-        // No existing filters - add OR condition for meMode
-        additionalFilters.push({
-          OR: [
-            { assigneeId: req.user.userId },
-            { creatorId: req.user.userId }
-          ]
-        });
-      } else if (assigneeId && assigneeId === req.user.userId) {
-        // Already filtering by assigneeId = current user, but need to also include creator
-        // Replace assigneeId filter with OR condition
-        delete where.assigneeId;
-        additionalFilters.push({
-          OR: [
-            { assigneeId: req.user.userId },
-            { creatorId: req.user.userId }
-          ]
-        });
-      } else if (creatorId && creatorId === req.user.userId) {
-        // Already filtering by creatorId = current user, but need to also include assignee
-        // Replace creatorId filter with OR condition
-        delete where.creatorId;
-        additionalFilters.push({
-          OR: [
-            { assigneeId: req.user.userId },
-            { creatorId: req.user.userId }
-          ]
-        });
+      const myId = req.user.userId;
+
+      let requestedAssigneeIds: string[] = [];
+      if (assigneeId) {
+        if (Array.isArray(assigneeId)) {
+          requestedAssigneeIds = assigneeId.map((a) => String(a)).filter(Boolean);
+        } else {
+          requestedAssigneeIds = [String(assigneeId)];
+        }
       }
-      // If assigneeId or creatorId is set to a different user, meMode is ignored
-      // (user explicitly filtered to another user's tasks)
+      const requestedCreatorId = creatorId ? String(creatorId) : null;
+
+      const viewingSomeoneElseAsAssignee =
+        requestedAssigneeIds.length > 0 && !requestedAssigneeIds.every((id) => id === myId);
+      const viewingSomeoneElseAsCreator =
+        requestedCreatorId !== null && requestedCreatorId !== myId;
+
+      if (!viewingSomeoneElseAsAssignee && !viewingSomeoneElseAsCreator) {
+        delete where.creatorId;
+        where.assigneeId = myId;
+      }
+      // If the client explicitly filters by another user's assignee/creator, keep that filter and ignore meMode.
     }
 
     // Handle search query - search in title, description, and assignee name
