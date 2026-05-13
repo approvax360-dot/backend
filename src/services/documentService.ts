@@ -254,8 +254,8 @@ export async function createDocumentVersionSnapshot(
       confidentiality: document.confidentiality,
       meetingDate: document.meetingDate,
       meetingTime: document.meetingTime,
-      duration: document.duration,
-      location: document.location,
+      duration: document.meetingDuration,
+      location: document.meetingLocation,
       summary: document.summary,
       conclusion: document.conclusion,
       chairUserId: document.chairUserId,
@@ -268,9 +268,9 @@ export async function createDocumentVersionSnapshot(
     },
     agendaItems: document.agendaItems.map((a) => ({
       id: a.id,
-      parentId: a.parentId,
+      parentId: a.parentAgendaItemId,
       displayNumber: a.displayNumber,
-      orderIndex: a.orderIndex,
+      orderIndex: a.itemNumber,
       title: a.title,
       description: a.description,
       category: a.category,
@@ -287,8 +287,8 @@ export async function createDocumentVersionSnapshot(
       role: p.role,
       userId: p.userId,
       user: p.user,
-      externalEmail: p.externalEmail,
-      externalName: p.externalName,
+      externalEmail: p.email,
+      externalName: p.name,
     })),
   };
 
