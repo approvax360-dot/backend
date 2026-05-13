@@ -45,6 +45,301 @@ function parseToUTCDate(value: any): Date | null {
   }
 }
 
+const sameUtcDate = (a?: Date | null, b?: Date | null): boolean => {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.toISOString().split('T')[0] === b.toISOString().split('T')[0];
+};
+
+/**
+ * Detect a subtask's actual start moment from its activity log.
+ * Mirrors the frontend logic exactly so persisted forecast dates and the UI agree.
+ *
+ * If no evidence exists, returns null. We deliberately do NOT fall back to the
+ * baseline start — "started date unknown" is a valid state and must not be
+ * silently rewritten to baseline (which would mask real slippage).
+ */
+const detectActualStartFromActivities = (
+  activities: Array<{ action?: string | null; createdAt?: Date | string | null; details?: any }> | undefined,
+  status?: string | null,
+  _baselineStart?: Date | null
+): Date | null => {
+  const tryParseDetails = (raw: any): Record<string, any> | null => {
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw;
+    if (typeof raw !== 'string') return null;
+    let parsed: any = raw;
+    for (let i = 0; i < 2; i++) {
+      if (typeof parsed !== 'string') break;
+      try { parsed = JSON.parse(parsed); } catch { break; }
+    }
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  };
+
+  const isStart = (a: any): boolean => {
+    const action = String(a?.action || '').toLowerCase();
+    if (action !== 'status_changed' && action !== 'started' && action !== 'start') return false;
+    const details = tryParseDetails(a?.details);
+    const to = typeof details?.to === 'string' ? details.to.toLowerCase() : '';
+    const statusKey = typeof details?.status === 'string' ? details.status.toLowerCase() : '';
+    const description = typeof details?.description === 'string' ? details.description.toLowerCase() : '';
+    return (
+      to === 'in_progress' ||
+      statusKey === 'in_progress' ||
+      description.includes('in progress') ||
+      action === 'started' ||
+      action === 'start'
+    );
+  };
+
+  const explicit = (activities || []).find(isStart);
+  const explicitDate = explicit?.createdAt ? new Date(explicit.createdAt as any) : null;
+  if (explicitDate && !isNaN(explicitDate.getTime())) return explicitDate;
+
+  // Best-effort: most-recent generic status_changed when status is in_progress / completed,
+  // for legacy data with non-standard activity payloads. Still no baseline fallback.
+  if (status === 'in_progress' || status === 'completed') {
+    const fallback = (activities || []).find((a) => String(a?.action || '').toLowerCase() === 'status_changed');
+    if (fallback?.createdAt) {
+      const dt = new Date(fallback.createdAt as any);
+      if (!isNaN(dt.getTime())) return dt;
+    }
+  }
+  return null;
+};
+
+/**
+ * Compute a single subtask's forecast (start + due) from its current state.
+ *
+ * Semantics (industry standard, MS Project / Primavera P6):
+ *   1. If completed → forecast collapses to actual.
+ *   2. If actually started → forecastStart = actualStart, forecastDue = actualStart + duration.
+ *   3. If a predecessor anchor (FS/SS) drives the start → forecastStart = anchor, forecastDue = anchor + duration.
+ *   4. Otherwise → forecast = baseline.
+ *
+ * Manual schedule overrides (scheduleMode === 'manual') are respected if present
+ * on the subtask document. In manual mode the function returns null which signals
+ * the caller to leave existing forecast columns alone.
+ *
+ * Returns null when nothing should be written (e.g. manual mode, missing data).
+ */
+async function computeForecastForSubtask(
+  subtaskId: string,
+  organizationId: string | null,
+): Promise<{ forecastStartDate: Date | null; forecastDueDate: Date | null } | null> {
+  const subtask = await prisma.subtask.findUnique({
+    where: { id: subtaskId },
+    select: {
+      id: true,
+      status: true,
+      startDate: true,
+      dueDate: true,
+      baselineStartDate: true,
+      baselineDueDate: true,
+      forecastStartDate: true,
+      forecastDueDate: true,
+      estimatedHours: true,
+      completedAt: true,
+      // scheduleMode is read via raw MongoDB to avoid schema dependency at this point.
+      activities: {
+        where: { action: 'status_changed' },
+        select: { id: true, action: true, createdAt: true, details: true },
+        orderBy: { createdAt: 'asc' },
+        take: 10,
+      },
+      blockedBy: {
+        include: {
+          dependsOn: {
+            select: {
+              id: true,
+              status: true,
+              startDate: true,
+              dueDate: true,
+              baselineStartDate: true,
+              baselineDueDate: true,
+              forecastStartDate: true,
+              forecastDueDate: true,
+              completedAt: true,
+              estimatedHours: true,
+              activities: {
+                where: { action: 'status_changed' },
+                select: { id: true, action: true, createdAt: true, details: true },
+                orderBy: { createdAt: 'asc' },
+                take: 10,
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!subtask) return null;
+
+  // Read scheduleMode via raw MongoDB (the column may not exist yet on legacy rows).
+  let scheduleMode = 'auto';
+  try {
+    const raw: any = await prisma.$runCommandRaw({
+      find: 'subtasks',
+      filter: { _id: subtaskId },
+      projection: { scheduleMode: 1 },
+    });
+    const doc = raw?.cursor?.firstBatch?.[0];
+    if (doc?.scheduleMode) scheduleMode = String(doc.scheduleMode);
+  } catch { /* ignore */ }
+
+  if (scheduleMode === 'manual') return null;
+
+  const baselineStart = subtask.baselineStartDate
+    ? new Date(subtask.baselineStartDate)
+    : (subtask.startDate ? new Date(subtask.startDate) : null);
+  const baselineDue = subtask.baselineDueDate
+    ? new Date(subtask.baselineDueDate)
+    : (subtask.dueDate ? new Date(subtask.dueDate) : null);
+  const requiredDays = Math.max(1, Math.round(((subtask.estimatedHours ?? 8) as number) / 8));
+  const actualStart = detectActualStartFromActivities(subtask.activities, subtask.status, baselineStart);
+  const actualEnd = subtask.completedAt ? new Date(subtask.completedAt) : null;
+
+  // 1. Completed
+  if (actualEnd) {
+    return {
+      forecastStartDate: actualStart ?? baselineStart ?? null,
+      forecastDueDate: actualEnd,
+    };
+  }
+
+  // 2/3. Determine forecast start: prefer actual start, else strongest dependency anchor, else baseline.
+  let forecastStart: Date | null = null;
+  if (actualStart) {
+    forecastStart = actualStart;
+  } else {
+    const anchorPromises = (subtask.blockedBy || []).map(async (link: any) => {
+      const predecessor = link.dependsOn;
+      if (!predecessor) return null;
+      const pBaselineStart = predecessor.baselineStartDate
+        ? new Date(predecessor.baselineStartDate)
+        : (predecessor.startDate ? new Date(predecessor.startDate) : null);
+      const pBaselineDue = predecessor.baselineDueDate
+        ? new Date(predecessor.baselineDueDate)
+        : (predecessor.dueDate ? new Date(predecessor.dueDate) : null);
+      const pForecastStart = predecessor.forecastStartDate ? new Date(predecessor.forecastStartDate) : pBaselineStart;
+      const pForecastDue = predecessor.forecastDueDate ? new Date(predecessor.forecastDueDate) : pBaselineDue;
+      const pActualEnd = predecessor.completedAt ? new Date(predecessor.completedAt) : null;
+      const pRequiredDays = Math.max(1, Math.round(((predecessor.estimatedHours ?? 8) as number) / 8));
+      const pActualStart = detectActualStartFromActivities(predecessor.activities, predecessor.status, pBaselineStart);
+
+      if (link.type === 'start_to_start') {
+        return pActualStart ?? pForecastStart ?? pBaselineStart ?? null;
+      }
+      // finish_to_start (default — also covers FF/SF here as best-effort FS anchor)
+      if (pActualEnd) return pActualEnd;
+      if (pActualStart) {
+        try {
+          return organizationId
+            ? await calculateDueDateWithWorkingDays(pActualStart, pRequiredDays, organizationId)
+            : null;
+        } catch {
+          return pForecastDue ?? pBaselineDue ?? null;
+        }
+      }
+      return pForecastDue ?? pBaselineDue ?? null;
+    });
+
+    const anchors = (await Promise.all(anchorPromises)).filter(
+      (d): d is Date => d instanceof Date && !Number.isNaN(d.getTime()),
+    );
+    if (anchors.length > 0) {
+      forecastStart = anchors.reduce((latest, current) => (current > latest ? current : latest), anchors[0]);
+    } else {
+      forecastStart = baselineStart;
+    }
+  }
+
+  if (!forecastStart) {
+    return { forecastStartDate: baselineStart, forecastDueDate: baselineDue };
+  }
+
+  let forecastDue: Date | null;
+  try {
+    forecastDue = organizationId
+      ? await calculateDueDateWithWorkingDays(forecastStart, requiredDays, organizationId)
+      : null;
+  } catch {
+    forecastDue = null;
+  }
+  if (!forecastDue) forecastDue = baselineDue;
+
+  return {
+    forecastStartDate: parseToUTCDate(forecastStart),
+    forecastDueDate: forecastDue ? parseToUTCDate(forecastDue) : null,
+  };
+}
+
+/**
+ * Active forecast propagation:
+ *   1. Recompute the changed subtask's OWN forecast (so its own forecast row in DB
+ *      reflects the latest actual/baseline state — this is what other endpoints
+ *      that don't go through buildPlanningMetricsMap will read).
+ *   2. Walk dependents in BFS order, recomputing each one's forecast from its
+ *      predecessors' freshly computed forecast.
+ *   3. Stop walking a branch when the dependent's forecast didn't change.
+ *
+ * Baseline columns are NEVER touched here.
+ */
+const propagateDependentForecastDates = async (
+  changedSubtaskId: string,
+  organizationId?: string | null,
+): Promise<void> => {
+  if (!organizationId) return;
+
+  const queue: string[] = [changedSubtaskId];
+  const visited = new Set<string>();
+
+  while (queue.length > 0) {
+    const currentId = queue.shift() as string;
+    if (visited.has(currentId)) continue;
+    visited.add(currentId);
+
+    // Recompute current subtask's own forecast.
+    const computed = await computeForecastForSubtask(currentId, organizationId);
+    let writtenForecastChanged = false;
+    if (computed) {
+      const existing = await prisma.subtask.findUnique({
+        where: { id: currentId },
+        select: { forecastStartDate: true, forecastDueDate: true },
+      });
+      const prevStart = existing?.forecastStartDate ? new Date(existing.forecastStartDate) : null;
+      const prevDue = existing?.forecastDueDate ? new Date(existing.forecastDueDate) : null;
+      const hasDelta = !sameUtcDate(prevStart, computed.forecastStartDate) || !sameUtcDate(prevDue, computed.forecastDueDate);
+      if (hasDelta) {
+        await prisma.subtask.update({
+          where: { id: currentId },
+          data: {
+            forecastStartDate: computed.forecastStartDate,
+            forecastDueDate: computed.forecastDueDate,
+          },
+        });
+        writtenForecastChanged = true;
+      }
+    }
+
+    // Always walk dependents on the FIRST hop (the originally-changed subtask),
+    // because the trigger event might not have changed THIS subtask's forecast
+    // (e.g. an upstream baseline edit). On subsequent hops, prune branches that
+    // didn't move so we don't recompute the entire downstream subgraph.
+    const isOrigin = currentId === changedSubtaskId;
+    if (!isOrigin && !writtenForecastChanged) continue;
+
+    const directDependents = await prisma.subtaskDependency.findMany({
+      where: { dependsOnId: currentId },
+      select: { subtaskId: true },
+    });
+    for (const d of directDependents) {
+      if (!visited.has(d.subtaskId)) queue.push(d.subtaskId);
+    }
+  }
+};
+
 // ============================================
 // CREATE SUBTASK
 // ============================================
@@ -116,7 +411,11 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
           title: true,
           parentTaskId: true,
           startDate: true,
-          dueDate: true
+          dueDate: true,
+          baselineStartDate: true,
+          baselineDueDate: true,
+          forecastStartDate: true,
+          forecastDueDate: true
         }
       });
 
@@ -135,7 +434,9 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
         res.status(400).json({ error: 'Invalid dependencyType. Use finish_to_start or start_to_start' });
         return;
       }
-      const autoStart = depType === 'start_to_start' ? predecessor.startDate : predecessor.dueDate;
+      const predecessorStartAnchor = predecessor.forecastStartDate || predecessor.baselineStartDate || predecessor.startDate;
+      const predecessorFinishAnchor = predecessor.forecastDueDate || predecessor.baselineDueDate || predecessor.dueDate;
+      const autoStart = depType === 'start_to_start' ? predecessorStartAnchor : predecessorFinishAnchor;
       if (!autoStart) {
         res.status(400).json({
           error:
@@ -183,6 +484,10 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
           assigneeId: assigneeId || null,
           startDate: parsedStartDate,
           dueDate: parsedDueDate,
+          baselineStartDate: parsedStartDate,
+          baselineDueDate: parsedDueDate,
+          forecastStartDate: parsedStartDate,
+          forecastDueDate: parsedDueDate,
           estimatedHours: estimatedHours || (requiredDays ? Number(requiredDays) * 8 : null),
           priority: priority || null,
           orderIndex,
@@ -286,6 +591,11 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
         createdById: true,
         startDate: true,
         dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
+        completedAt: true,
         estimatedHours: true,
         actualHours: true,
         orderIndex: true,
@@ -293,9 +603,35 @@ export const getSubtasks = async (req: AuthRequest, res: Response) => {
         updatedAt: true,
         assignee: { select: { id: true, name: true, email: true } },
         createdBy: { select: { id: true, name: true } },
+        activities: {
+          where: { action: 'status_changed' },
+          select: { id: true, action: true, createdAt: true, details: true },
+          orderBy: { createdAt: 'asc' },
+          take: 10
+        },
         blockedBy: {
           include: {
-            dependsOn: { select: { id: true, title: true, status: true, startDate: true, dueDate: true } }
+            dependsOn: {
+              select: {
+                id: true,
+                title: true,
+                status: true,
+                startDate: true,
+                dueDate: true,
+                baselineStartDate: true,
+                baselineDueDate: true,
+                forecastStartDate: true,
+                forecastDueDate: true,
+                completedAt: true,
+                estimatedHours: true,
+                activities: {
+                  where: { action: 'status_changed' },
+                  select: { id: true, action: true, createdAt: true, details: true },
+                  orderBy: { createdAt: 'asc' },
+                  take: 10
+                }
+              }
+            }
           }
         },
         blocking: {
@@ -390,6 +726,10 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
         createdById: true,
         startDate: true,
         dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
         estimatedHours: true,
         actualHours: true,
         orderIndex: true,
@@ -424,7 +764,19 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
                 status: true, 
                 startDate: true,
                 dueDate: true,
-                assignee: { select: { name: true } } 
+                baselineStartDate: true,
+                baselineDueDate: true,
+                forecastStartDate: true,
+                forecastDueDate: true,
+                completedAt: true,
+                estimatedHours: true,
+                assignee: { select: { name: true } },
+                activities: {
+                  where: { action: 'status_changed' },
+                  select: { id: true, action: true, createdAt: true, details: true },
+                  orderBy: { createdAt: 'asc' },
+                  take: 10
+                }
               } 
             }
           }
@@ -567,6 +919,11 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
         status: true,
         startDate: true,
         dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
+        estimatedHours: true,
         parentTaskId: true,
         parentTask: { select: { creatorId: true, assigneeId: true, dueDate: true } }
       }
@@ -587,10 +944,22 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       res.status(403).json({ error: 'Permission denied' });
       return;
     }
+
+    // Completion must be done by assignee (or admin), not by every manager.
+    if (status === 'completed' && existing.assigneeId !== userId && req.user!.role !== 'admin') {
+      res.status(403).json({
+        error: 'Only the subtask assignee or admin can complete this subtask'
+      });
+      return;
+    }
     
     // Validate date range
-    const finalStartDate = startDate !== undefined ? (startDate ? parseToUTCDate(startDate) : null) : existing.startDate;
-    const finalDueDate = dueDate !== undefined ? (dueDate ? parseToUTCDate(dueDate) : null) : existing.dueDate;
+    const finalStartDate = startDate !== undefined
+      ? (startDate ? parseToUTCDate(startDate) : null)
+      : (existing.baselineStartDate || existing.startDate);
+    const finalDueDate = dueDate !== undefined
+      ? (dueDate ? parseToUTCDate(dueDate) : null)
+      : (existing.baselineDueDate || existing.dueDate);
     
     if (finalStartDate && finalDueDate && finalStartDate > finalDueDate) {
       res.status(400).json({ 
@@ -627,17 +996,24 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     if (title !== undefined) updateData.title = title.trim();
     if (description !== undefined) updateData.description = description?.trim() || null;
     if (assigneeId !== undefined) updateData.assigneeId = assigneeId;
-    if (dueDate !== undefined) updateData.dueDate = dueDate ? parseToUTCDate(dueDate) : null;
+    // BASELINE INTEGRITY:
+    // A user editing startDate / dueDate via the form is committing a NEW
+    // baseline (the agreed plan). We update the baseline columns and the
+    // legacy startDate/dueDate (kept for backwards compatibility and reporting),
+    // but we DO NOT touch forecastStartDate / forecastDueDate here.
+    // Forecast is recomputed from baseline + actuals + dependencies by
+    // propagateDependentForecastDates(). That is the only path that writes
+    // forecast columns.
+    if (dueDate !== undefined) {
+      const parsed = dueDate ? parseToUTCDate(dueDate) : null;
+      updateData.dueDate = parsed;
+      updateData.baselineDueDate = parsed;
+    }
     if (estimatedHours !== undefined) updateData.estimatedHours = estimatedHours;
     if (priority !== undefined) updateData.priority = priority;
     
     if (status !== undefined) {
       updateData.status = status;
-      
-      // Auto-set startDate when marking in_progress
-      if (status === 'in_progress' && !existing.startDate) {
-        updateData.startDate = new Date();
-      }
       
       // Auto-set completedAt when marking completed
       if (status === 'completed') {
@@ -647,7 +1023,9 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     }
     
     if (startDate !== undefined) {
-      updateData.startDate = startDate ? parseToUTCDate(startDate) : null;
+      const parsed = startDate ? parseToUTCDate(startDate) : null;
+      updateData.startDate = parsed;
+      updateData.baselineStartDate = parsed;
     }
     
     // Update subtask using Prisma (regular fields only, exclude reviewedAt and submittedForReviewAt)
@@ -664,6 +1042,10 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
         createdById: true,
         startDate: true,
         dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
         estimatedHours: true,
         actualHours: true,
         completedAt: true,
@@ -743,8 +1125,9 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
     if (status && status !== existing.status) {
       // Prepare update data
       const cascadeUpdateData: any = {};
-      if (status === 'in_progress' && !existing.startDate) {
-        cascadeUpdateData.startDate = new Date();
+      if (status === 'in_progress' && existing.status !== 'in_progress') {
+        // Do not mutate baseline start/due on task start.
+        // Actual start is inferred from status/activity history in planning metrics.
       }
       if (status === 'completed') {
         cascadeUpdateData.completedAt = new Date();
@@ -777,6 +1160,15 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       await updateParentTaskStatus(existing.parentTaskId);
     }
     
+    if (
+      status !== undefined ||
+      startDate !== undefined ||
+      dueDate !== undefined ||
+      estimatedHours !== undefined
+    ) {
+      await propagateDependentForecastDates(id, req.user!.organizationId);
+    }
+
     res.json(updated);
   } catch (error) {
     console.error('Error updating subtask:', error);
@@ -946,6 +1338,8 @@ export const addDependency = async (req: AuthRequest, res: Response) => {
       dependsOnTitle: dependsOn.title,
       type
     });
+
+    await propagateDependentForecastDates(id, req.user!.organizationId);
     
     // Warning message if applicable
     const response: any = { dependency };
@@ -1008,6 +1402,8 @@ export const removeDependency = async (req: AuthRequest, res: Response) => {
     }
     
     await logSubtaskActivity(id, userId, 'dependency_removed', { dependencyId });
+
+    await propagateDependentForecastDates(id, req.user!.organizationId);
     
     res.json({ message: 'Dependency removed' });
   } catch (error) {
@@ -1112,6 +1508,10 @@ export const getMySubtasks = async (req: AuthRequest, res: Response) => {
         createdById: true,
         startDate: true,
         dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
         estimatedHours: true,
         actualHours: true,
         orderIndex: true,
@@ -1248,6 +1648,180 @@ export const checkDeadlocks = async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('Error checking for deadlocks:', error);
     res.status(500).json({ error: 'Failed to check for deadlocks' });
+  }
+};
+
+// ============================================
+// REBASELINE SUBTASK
+// ============================================
+//
+// Explicit re-baseline action: takes a NEW committed baseline for a subtask,
+// records the previous baseline in audit history, and recomputes forecast.
+// This is the ONLY supported way to change the baseline after creation.
+//
+// Body:
+//   { startDate?: 'YYYY-MM-DD', dueDate?: 'YYYY-MM-DD', reason?: string }
+// If startDate / dueDate are omitted, the current forecast values are promoted
+// to baseline (a common PM workflow: "lock in what we now think will happen").
+export const rebaselineSubtask = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { startDate, dueDate, reason } = req.body;
+    const userId = req.user!.userId;
+
+    const existing = await prisma.subtask.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
+        startDate: true,
+        dueDate: true,
+        parentTask: { select: { creatorId: true, assigneeId: true, dueDate: true } },
+        assigneeId: true,
+        organizationId: true,
+      },
+    });
+
+    if (!existing) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    const canRebaseline =
+      existing.parentTask.creatorId === userId ||
+      existing.parentTask.assigneeId === userId ||
+      req.user!.role === 'admin';
+    if (!canRebaseline) {
+      res.status(403).json({ error: 'Permission denied. Only task creator, assignee, or admin can re-baseline.' });
+      return;
+    }
+
+    const newStart =
+      startDate !== undefined
+        ? (startDate ? parseToUTCDate(startDate) : null)
+        : (existing.forecastStartDate ?? existing.baselineStartDate ?? existing.startDate ?? null);
+    const newDue =
+      dueDate !== undefined
+        ? (dueDate ? parseToUTCDate(dueDate) : null)
+        : (existing.forecastDueDate ?? existing.baselineDueDate ?? existing.dueDate ?? null);
+
+    if (newStart && newDue && newStart > newDue) {
+      res.status(400).json({ error: 'Start date cannot be later than due date' });
+      return;
+    }
+    if (existing.parentTask.dueDate && newDue && newDue > existing.parentTask.dueDate) {
+      res.status(400).json({ error: 'Subtask due date cannot be later than parent task due date' });
+      return;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.subtaskBaselineHistory.create({
+        data: {
+          subtaskId: id,
+          previousStartDate: existing.baselineStartDate ?? existing.startDate ?? null,
+          previousDueDate: existing.baselineDueDate ?? existing.dueDate ?? null,
+          newStartDate: newStart,
+          newDueDate: newDue,
+          rebaselinedById: userId,
+          reason: reason || null,
+        },
+      });
+      await tx.subtask.update({
+        where: { id },
+        data: {
+          startDate: newStart,
+          dueDate: newDue,
+          baselineStartDate: newStart,
+          baselineDueDate: newDue,
+        },
+      });
+    });
+
+    await logSubtaskActivity(id, userId, 'rebaselined', {
+      previousStartDate: existing.baselineStartDate ?? existing.startDate ?? null,
+      previousDueDate: existing.baselineDueDate ?? existing.dueDate ?? null,
+      newStartDate: newStart,
+      newDueDate: newDue,
+      reason: reason || null,
+    });
+
+    // Forecast recomputes from the new baseline + actual + dependencies.
+    await propagateDependentForecastDates(id, existing.organizationId || req.user!.organizationId);
+
+    const updated = await prisma.subtask.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        startDate: true,
+        dueDate: true,
+        baselineStartDate: true,
+        baselineDueDate: true,
+        forecastStartDate: true,
+        forecastDueDate: true,
+      },
+    });
+    res.json(updated);
+  } catch (error) {
+    console.error('Error re-baselining subtask:', error);
+    res.status(500).json({ error: 'Failed to re-baseline subtask' });
+  }
+};
+
+// ============================================
+// SET SCHEDULE MODE (auto | manual)
+// ============================================
+export const setSubtaskScheduleMode = async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { mode } = req.body;
+    const userId = req.user!.userId;
+    if (mode !== 'auto' && mode !== 'manual') {
+      res.status(400).json({ error: 'mode must be "auto" or "manual"' });
+      return;
+    }
+
+    const existing = await prisma.subtask.findUnique({
+      where: { id },
+      select: {
+        assigneeId: true,
+        parentTask: { select: { creatorId: true, assigneeId: true } },
+        organizationId: true,
+      },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+    const canEdit =
+      existing.assigneeId === userId ||
+      existing.parentTask.creatorId === userId ||
+      existing.parentTask.assigneeId === userId ||
+      req.user!.role === 'admin';
+    if (!canEdit) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    // Use raw MongoDB to support deployments where schema generate hasn't run yet.
+    await prisma.$runCommandRaw({
+      update: 'subtasks',
+      updates: [{ q: { _id: id }, u: { $set: { scheduleMode: mode } } }],
+    });
+
+    await logSubtaskActivity(id, userId, 'schedule_mode_changed', { mode });
+
+    // Switching back to auto should immediately recompute the forecast.
+    if (mode === 'auto') {
+      await propagateDependentForecastDates(id, existing.organizationId || req.user!.organizationId);
+    }
+
+    res.json({ id, scheduleMode: mode });
+  } catch (error) {
+    console.error('Error setting schedule mode:', error);
+    res.status(500).json({ error: 'Failed to set schedule mode' });
   }
 };
 

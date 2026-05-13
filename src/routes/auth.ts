@@ -6,7 +6,9 @@ const router = Router();
 
 router.post('/signup', signup);
 router.post('/login', login);
-router.post('/reset-password', resetPassword);
+// Reset is now an admin-only operation scoped to the admin's own org.
+// Self-service password reset (via emailed token) should be added separately.
+router.post('/reset-password', authenticate, resetPassword);
 router.post('/change-password', authenticate, changePassword);
 router.get('/verify', authenticate, verifyToken);
 

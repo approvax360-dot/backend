@@ -2,7 +2,8 @@ import { Request, Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { getOrganizationUsage } from '../services/userLimitService';
-import { generateSimpleToken } from '../controllers/authController';
+import { signAuthToken } from '../utils/jwt';
+import { hashPassword } from '../utils/password';
 
 // Get current user's organization
 export const getCurrentOrganization = async (
@@ -123,6 +124,11 @@ export const signupOrganization = async (
     // Validation
     if (!organizationName || !organizationSlug || !adminName || !adminEmail || !adminPassword) {
       res.status(400).json({ error: 'All fields are required' });
+      return;
+    }
+
+    if (typeof adminPassword !== 'string' || adminPassword.length < 8) {
+      res.status(400).json({ error: 'Admin password must be at least 8 characters long' });
       return;
     }
 
@@ -259,11 +265,12 @@ export const signupOrganization = async (
     // Create admin user
     let adminUser;
     try {
+      const adminPasswordHash = await hashPassword(adminPassword);
       adminUser = await prisma.user.create({
         data: {
           name: adminName,
           email: adminEmail,
-          password: adminPassword, // TODO: Hash password in production
+          password: adminPasswordHash,
           role: 'admin',
           organizationId: organization.id,
           active: true,
@@ -287,8 +294,11 @@ export const signupOrganization = async (
       throw userError;
     }
 
-    // Generate token
-    const token = generateSimpleToken(adminUser.id);
+    const token = signAuthToken({
+      userId: adminUser.id,
+      role: adminUser.role,
+      organizationId: adminUser.organizationId || undefined,
+    });
 
     res.status(201).json({
       organization: {

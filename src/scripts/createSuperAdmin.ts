@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { hashPassword } from '../utils/password';
 
 const prisma = new PrismaClient();
 
@@ -7,6 +8,11 @@ async function createSuperAdmin() {
   const email = process.argv[2] || 'superadmin@eagleeye360.com';
   const password = process.argv[3] || 'superadmin123';
   const name = process.argv[4] || 'Super Admin';
+
+  if (password.length < 8) {
+    console.error('❌ Password must be at least 8 characters long');
+    process.exit(1);
+  }
 
   console.log('🚀 Creating Super Admin...');
   console.log(`   Email: ${email}`);
@@ -96,13 +102,13 @@ async function createSuperAdmin() {
       console.log(`✅ Using existing organization: ${org.name}`);
     }
 
-    // Create super admin user
     console.log('👤 Creating super admin user...');
+    const passwordHash = await hashPassword(password);
     const superAdmin = await prisma.user.create({
       data: {
         name,
         email,
-        password, // Plaintext for now (as per current system)
+        password: passwordHash,
         role: 'admin',
         isSuperAdmin: true,
         organizationId: org.id,

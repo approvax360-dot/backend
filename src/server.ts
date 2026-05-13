@@ -370,8 +370,6 @@ app.get('/', (req, res) => {
     endpoints: {
       health: 'GET /health',
       routes: 'GET /api/routes',
-      testCors: 'GET /api/test-cors',
-      testSignup: 'POST /api/test-signup',
       auth: {
         login: 'POST /api/auth/login',
         signup: 'POST /api/auth/signup',
@@ -434,90 +432,10 @@ app.get('/api/test-cors', (req, res) => {
   });
 });
 
-// Test signup endpoint - no auth required, creates test account
-app.post('/api/test-signup', async (req, res) => {
-  try {
-    const { name, email, password } = req.body;
-    
-    if (!name || !email || !password) {
-      return res.status(400).json({ error: 'Name, email, and password are required' });
-    }
-
-    // Check if user exists
-    const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing) {
-      return res.status(400).json({ error: 'User already exists', email });
-    }
-
-    // Create test user
-    const user = await prisma.user.create({
-      data: {
-        name,
-        email,
-        password, // Plaintext
-        role: 'assignee',
-        active: true,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-      },
-    });
-
-    res.status(201).json({ 
-      message: 'Test account created successfully',
-      user 
-    });
-  } catch (error: any) {
-    console.error('Test signup error:', error);
-    res.status(500).json({ error: 'Failed to create test account', details: error.message });
-  }
-});
-
-// Seed database endpoint - requires secret key for security
-app.post('/api/seed', async (req, res) => {
-  try {
-    // Require secret key to prevent unauthorized seeding
-    const { secretKey } = req.body;
-    const expectedKey = process.env.SEED_SECRET_KEY || 'seed-me-please-2024';
-    
-    if (secretKey !== expectedKey) {
-      return res.status(401).json({ 
-        error: 'Unauthorized',
-        message: 'Invalid secret key. Set SEED_SECRET_KEY environment variable or use default: "seed-me-please-2024"'
-      });
-    }
-
-    console.log('🌱 Starting database seed via API...');
-    
-    // Dynamically import seed function
-    const seedModule = await import('./scripts/seed');
-    
-    // Return immediately to avoid timeout
-    res.status(202).json({ 
-      message: 'Seed process started',
-      note: 'This may take a few moments. Check server logs for progress.'
-    });
-
-    // Run seed in background (don't await to avoid timeout)
-    seedModule.main()
-      .then(() => {
-        console.log('✅ Seed completed successfully via API');
-      })
-      .catch((error: any) => {
-        console.error('❌ Seed failed:', error);
-      });
-
-  } catch (error: any) {
-    console.error('Seed endpoint error:', error);
-    res.status(500).json({ 
-      error: 'Failed to start seed process',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
+// NOTE: The previous `POST /api/test-signup` (unauthenticated public user
+// creation) and `POST /api/seed` (HTTP-triggered DB seed) endpoints were
+// removed for security reasons. Use `npm run seed` from the host machine
+// for one-off seeding, and the proper `/api/auth/signup` route for users.
 
 // Route verification endpoint (for debugging)
 app.get('/api/routes', (req, res) => {
@@ -532,8 +450,6 @@ app.get('/api/routes', (req, res) => {
       '/api/documents',
       '/api/settings',
       '/api/personal-tasks',
-      '/api/test-cors',
-      '/api/test-signup',
     ],
     timestamp: new Date().toISOString(),
   });
@@ -629,8 +545,6 @@ app.use('*', (req, res) => {
     'GET /',
     'GET /health',
     'GET /api/routes',
-    'GET /api/test-cors',
-    'POST /api/test-signup',
     'POST /api/auth/login',
     'POST /api/auth/signup',
     'GET /api/users',

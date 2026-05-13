@@ -57,6 +57,7 @@ model User {
   // Document Relations
   createdDocuments     Document[]            @relation("DocumentCreator")
   updatedDocuments     Document[]            @relation("DocumentUpdater")
+  chairedDocuments     Document[]            @relation("DocumentChair")
   documentTemplates    DocumentTemplate[]    @relation("TemplateCreator")
   createdFolders       DocumentFolder[]      @relation("FolderCreator")
   actionItems          AgendaItem[]          @relation("ActionItemAssignee")
@@ -111,6 +112,7 @@ model User {
   subtaskChecklistsCreated   SubtaskChecklistItem[] @relation("SubtaskChecklistCreator")
   subtaskChecklistsAssigned  SubtaskChecklistItem[] @relation("SubtaskChecklistAssignee")
   subtaskChecklistsCompleted SubtaskChecklistItem[] @relation("SubtaskChecklistCompleter")
+  subtaskBaselineRebaselines SubtaskBaselineHistory[] @relation("SubtaskRebaselinedBy")
 
   // InfoDesk Relations
   infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
@@ -322,11 +324,22 @@ model Subtask {
   createdBy         User           @relation("SubtaskCreator", fields: [createdById], references: [id])
   
   // Timing & scheduling
-  startDate         DateTime?      // User-defined start date
-  dueDate           DateTime?      // User-defined due date
+  startDate         DateTime?      // Legacy baseline start date (kept for compatibility)
+  dueDate           DateTime?      // Legacy baseline due date (kept for compatibility)
+  baselineStartDate DateTime?      // Planning baseline start (committed). Mutated only via re-baseline action.
+  baselineDueDate   DateTime?      // Planning baseline finish (committed). Mutated only via re-baseline action.
+  forecastStartDate DateTime?      // Cached forecast start (auto-recomputed from baseline + actuals + dependencies)
+  forecastDueDate   DateTime?      // Cached forecast finish (auto-recomputed from baseline + actuals + dependencies)
   completedAt       DateTime?      // Auto-set when status → completed
   estimatedHours    Float?         // Estimated effort
   actualHours       Float?         // Actual time spent (future: time tracking)
+
+  // Schedule mode:
+  //   'auto'   → forecast is auto-recomputed from dependencies + actuals (default)
+  //   'manual' → forecast is frozen to user-entered values; dependency relations
+  //              are still preserved (used for delay/critical-path reporting) but
+  //              do not auto-shift this subtask's forecast.
+  scheduleMode      String         @default("auto")
   
   // Individual Review fields
   reviewStatus         String    @default("not_submitted") // not_submitted, pending_review, approved, revision_needed
@@ -356,7 +369,10 @@ model Subtask {
   
   // Checklist items
   checklistItems    SubtaskChecklistItem[]
-  
+
+  // Baseline change audit
+  baselineHistory   SubtaskBaselineHistory[]
+
   // Metadata
   organizationId    String?
   organization      Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -369,6 +385,8 @@ model Subtask {
   @@index([assigneeId])
   @@index([status])
   @@index([dueDate])
+  @@index([baselineDueDate])
+  @@index([forecastDueDate])
   @@index([organizationId])
   @@index([createdById])
   @@index([orderIndex])
@@ -498,6 +516,35 @@ model SubtaskChecklistItem {
   @@index([createdById])
   @@index([orderIndex])
   @@map("subtask_checklist_items")
+}
+
+// ============================================
+// BASELINE HISTORY (audit trail for re-baseline events)
+// ============================================
+//
+// Each row records one explicit re-baseline action against a subtask, including
+// the previous and new baseline dates, who did it, and an optional reason.
+// This lets PMs prove "what was the committed plan as of date X" months later.
+model SubtaskBaselineHistory {
+  id                  String   @id @default(uuid()) @map("_id")
+  subtaskId           String
+  subtask             Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+
+  // What changed
+  previousStartDate   DateTime?
+  previousDueDate     DateTime?
+  newStartDate        DateTime?
+  newDueDate          DateTime?
+
+  // Who and why
+  rebaselinedById     String
+  rebaselinedBy       User     @relation("SubtaskRebaselinedBy", fields: [rebaselinedById], references: [id])
+  reason              String?
+
+  createdAt           DateTime @default(now())
+
+  @@index([subtaskId, createdAt])
+  @@map("subtask_baseline_history")
 }
 
 model Status {
@@ -1051,6 +1098,25 @@ model Document {
   meetingLocation String?
   meetingDuration String? // "2 hours"
   
+  // === Phase 1: Meeting Identity ===
+  meetingType      String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
+  meetingPriority  String? // 'critical' | 'high' | 'normal'
+  confidentiality  String? // 'open' | 'restricted' | 'leadership'
+  chairUserId      String?
+  chair            User?   @relation("DocumentChair", fields: [chairUserId], references: [id])
+  
+  // === Phase 1: Recurrence / Series ===
+  recurrenceType   String? // 'one_time' | 'weekly' | 'monthly' | 'quarterly' | 'custom'
+  recurrenceRule   String? // JSON: { interval, weekday, monthDay, etc. }
+  meetingSeriesId  String? // Common ID grouping recurring meetings
+  nextMeetingDate  DateTime? // When to plan/create next instance
+  
+  // === Phase 1: Continuation From Previous Meeting ===
+  parentMeetingId  String?
+  parentMeeting    Document?  @relation("MeetingContinuation", fields: [parentMeetingId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  childMeetings    Document[] @relation("MeetingContinuation")
+  continuationType String? // 'follow_up' | 'periodic_review' | 'board_continuation'
+  
   // Content Sections
   summary    String? // Executive summary
   notes      String? // General notes/observations
@@ -1085,6 +1151,8 @@ model Document {
   @@index([projectId, documentTypeId])
   @@index([projectId, departmentId])
   @@index([status])
+  @@index([meetingSeriesId])
+  @@index([parentMeetingId])
   @@map("documents")
 }
 
@@ -1128,6 +1196,11 @@ model AgendaItem {
   followUpRequired Boolean   @default(false)
   followUpDate     DateTime?
   
+  // === Phase 1: Carry-forward traceability ===
+  isCarriedForward       Boolean @default(false)
+  carriedFromAgendaItemId String?
+  carriedFromDocumentId   String?
+  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1137,6 +1210,7 @@ model AgendaItem {
   @@index([documentId, itemNumber])
   @@index([parentAgendaItemId])
   @@index([assignedToId, status])
+  @@index([carriedFromAgendaItemId])
   @@map("agenda_items")
 }
 

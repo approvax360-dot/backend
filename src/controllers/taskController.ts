@@ -703,19 +703,23 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
     // Frontend shows "P" badge if: recurrenceType && recurrenceType !== 'none' && parentTaskId === null
     // We need to ensure recurrenceType is not null AND not 'none'
     if (isQueryParamTrue(showParentRecurringOnly)) {
-      additionalFilters.push({ 
-        parentTaskId: null,
+      additionalFilters.push({
         AND: [
+          // Mongo optional fields can be null OR not set
+          { OR: [{ parentTaskId: null }, { parentTaskId: { isSet: false } }] },
           { recurrenceType: { not: null } },
-          { recurrenceType: { not: 'none' } }
-        ]
+          { recurrenceType: { not: 'none' } },
+        ],
       });
     }
 
     // Handle child tasks filter - filter tasks that have a parentTaskId (are child instances)
     if (isQueryParamTrue(showChildTasksOnly)) {
       additionalFilters.push({
-        parentTaskId: { not: null }
+        AND: [
+          { parentTaskId: { not: null } },
+          { parentTaskId: { isSet: true } },
+        ],
       });
     }
 
@@ -765,22 +769,12 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       filterConditions.push(whereWithoutAnd);
     }
     
-    // Add AND conditions if any - flatten them instead of double-nesting
+    // Add AND conditions if any.
+    // IMPORTANT: keep each condition object intact. Flattening condition.AND can
+    // accidentally drop sibling keys (e.g. parentTaskId), which breaks quick filters.
     if (andConditions.length > 0) {
-      // Flatten: if an AND condition contains another AND, extract its contents
-      const flattenedConditions: any[] = [];
-      andConditions.forEach((condition: any) => {
-        if (condition.AND && Array.isArray(condition.AND)) {
-          // If it's an AND object, extract its contents
-          flattenedConditions.push(...condition.AND);
-        } else {
-          // Otherwise, add it as-is
-          flattenedConditions.push(condition);
-        }
-      });
-      
-      if (flattenedConditions.length > 0) {
-        filterConditions.push({ AND: flattenedConditions });
+      if (andConditions.length > 0) {
+        filterConditions.push({ AND: andConditions });
       }
     }
 
@@ -3333,9 +3327,6 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
 // General task update endpoint
 export const updateTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2201',message:'updateTask entry',data:{taskId:req.params.id,bodyKeys:Object.keys(req.body),projectIdInBody:req.body.projectId,folderIdInBody:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-    // #endregion
     const { id } = req.params;
     const {
       title,
@@ -3357,10 +3348,11 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       reminderRule,
       reminderStartDate,
       reminderEndDate,
+      // Approval workflow (optional; only applied when approvalType is sent — see guard below)
+      approvalType,
+      approvalTemplateId,
+      manualApprovers,
     } = req.body;
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2222',message:'After destructuring req.body',data:{projectIdExtracted:undefined,folderIdExtracted:undefined,projectIdInBody:req.body.projectId,folderIdInBody:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-    // #endregion
 
     const task = await prisma.task.findUnique({
       where: { id },
@@ -3394,9 +3386,6 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       res.status(404).json({ error: 'Task not found' });
       return;
     }
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2265',message:'Old task data loaded',data:{oldProjectId:oldTask.projectId,oldFolderId:oldTask.folderId,reqBodyProjectId:req.body.projectId,reqBodyFolderId:req.body.folderId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
-    // #endregion
 
     // Build update data and track changes
     const updateData: any = {};
@@ -4056,24 +4045,112 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2773',message:'Before database update',data:{updateDataKeys:Object.keys(updateData),updateDataProjectId:updateData.projectId,updateDataFolderId:updateData.folderId,oldProjectId:oldTask.projectId,reqBodyProjectId:req.body.projectId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'C'})}).catch(()=>{});
-    // #endregion
-    // Update task
-    const updatedTask = await prisma.task.update({
-      where: { id },
-      data: updateData,
-      include: {
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
-        department: true,
-        project: { select: { id: true, name: true, color: true } },
-        folder: { select: { id: true, name: true, color: true } },
-      },
+    // --- Approval workflow (task owner / admin only; before first submission for approval) ---
+    if (approvalType !== undefined && approvalType !== null) {
+      if (oldTask.status === 'pending_approval' || oldTask.status === 'completed') {
+        res.status(400).json({
+          error:
+            'Approval workflow cannot be changed after the task has been submitted for approval or completed.',
+        });
+        return;
+      }
+
+      if (!['360', 'specific', 'predefined', 'none'].includes(approvalType)) {
+        res.status(400).json({ error: 'Invalid approvalType. Must be 360, specific, predefined, or none' });
+        return;
+      }
+
+      const incomingAssignee =
+        assigneeId !== undefined
+          ? assigneeId && String(assigneeId).trim() !== ''
+            ? assigneeId
+            : null
+          : undefined;
+      const effectiveAssigneeId =
+        incomingAssignee !== undefined ? incomingAssignee : oldTask.assigneeId;
+
+      if (!effectiveAssigneeId && approvalType !== 'none' && approvalType !== '360') {
+        res.status(400).json({
+          error: 'Assignee is required for tasks with this approval workflow',
+        });
+        return;
+      }
+
+      let validManualApprovers: Array<{ levelOrder: number; approverUserId: string }> = [];
+      if (approvalType === 'specific') {
+        validManualApprovers = Array.isArray(manualApprovers)
+          ? manualApprovers.filter((a: any) => a?.approverUserId)
+          : [];
+        if (validManualApprovers.length === 0) {
+          res.status(400).json({
+            error: 'At least one approver is required when using "Specific Approver" approval type',
+          });
+          return;
+        }
+      }
+
+      if (approvalType === 'predefined') {
+        if (!approvalTemplateId) {
+          res.status(400).json({ error: 'approvalTemplateId is required for predefined approval type' });
+          return;
+        }
+        const tmpl = await prisma.approvalTemplate.findFirst({
+          where: { id: approvalTemplateId, isActive: true },
+          select: { id: true },
+        });
+        if (!tmpl) {
+          res.status(400).json({ error: 'Approval template not found or inactive' });
+          return;
+        }
+      }
+
+      updateData.approvalType = approvalType;
+      updateData.approvalTemplateId = approvalType === 'predefined' ? approvalTemplateId : null;
+
+      const oldType = oldTask.approvalType || '—';
+      const newType = approvalType;
+      activities.push({
+        action: 'approval_workflow_changed',
+        fieldName: 'approvalType',
+        oldValue: String(oldType),
+        newValue: String(newType),
+        description: `Approval workflow changed from ${oldType} to ${newType}`,
+      });
+    }
+
+    // Update task (+ reset/create approvers) atomically to avoid mixed workflow state
+    const updatedTask = await prisma.$transaction(async (tx) => {
+      if (approvalType !== undefined && approvalType !== null) {
+        await tx.taskApprover.deleteMany({ where: { taskId: id } });
+        if (approvalType === 'specific') {
+          const specificApprovers = Array.isArray(manualApprovers)
+            ? manualApprovers.filter((a: any) => a?.approverUserId)
+            : [];
+          for (const approver of specificApprovers) {
+            await tx.taskApprover.create({
+              data: {
+                taskId: id,
+                levelOrder: Number(approver.levelOrder) || 1,
+                approverUserId: approver.approverUserId,
+                status: 'pending',
+              },
+            });
+          }
+        }
+      }
+
+      return tx.task.update({
+        where: { id },
+        data: updateData,
+        include: {
+          creator: { select: { id: true, name: true, email: true } },
+          assignee: { select: { id: true, name: true, email: true } },
+          department: true,
+          project: { select: { id: true, name: true, color: true } },
+          folder: { select: { id: true, name: true, color: true } },
+        },
+      });
     });
-    // #region agent log
-    fetch('http://127.0.0.1:7242/ingest/cd139110-7ae9-4714-9db3-1a053e28a16f',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'taskController.ts:2782',message:'After database update',data:{updatedProjectId:updatedTask.projectId,updatedFolderId:updatedTask.folderId,oldProjectId:oldTask.projectId},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'D'})}).catch(()=>{});
-    // #endregion
 
     // Create activity log entries for all changes
     // Prevent duplicates by checking for recent identical activities

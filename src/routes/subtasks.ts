@@ -11,7 +11,9 @@ import {
   getMySubtasks,
   reorderSubtasks,
   getCriticalPath,
-  checkDeadlocks
+  checkDeadlocks,
+  rebaselineSubtask,
+  setSubtaskScheduleMode
 } from '../controllers/subtaskController';
 import {
   createChecklistItem,
@@ -55,6 +57,10 @@ router.get('/tasks/:parentTaskId/deadlocks', checkDeadlocks);
 router.get('/:id', getSubtask);
 router.put('/:id', updateSubtask);
 router.delete('/:id', deleteSubtask);
+
+// Re-baseline & schedule mode
+router.post('/:id/rebaseline', rebaselineSubtask);
+router.post('/:id/schedule-mode', setSubtaskScheduleMode);
 
 // Review endpoints
 router.post('/:id/submit-for-review', submitSubtaskForReview);

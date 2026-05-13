@@ -90,11 +90,14 @@ export async function uploadFileToCloudinary(
     // Ensure file exists
     await fs.access(localFilePath);
 
-    // Extract file extension to determine resource type
+    // Extract file extension to determine resource type.
+    // PDFs are uploaded as `image` in Cloudinary so browser PDF viewers can render them reliably.
     const fileExtension = localFilePath.split('.').pop()?.toLowerCase() || '';
     const imageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico'];
+    const viewableDocumentExtensions = ['pdf'];
     const isImage = imageExtensions.includes(fileExtension);
-    const resourceType = isImage ? 'image' : 'raw';
+    const isViewableDocument = viewableDocumentExtensions.includes(fileExtension);
+    const resourceType = (isImage || isViewableDocument) ? 'image' : 'raw';
 
     const uploadOptions: any = {
       folder: FOLDER_NAME,
@@ -147,11 +150,11 @@ export async function uploadBufferToCloudinary(
 ): Promise<{ url: string; public_id: string; secure_url: string }> {
   return new Promise((resolve, reject) => {
     try {
-      // Determine resource type based on mime type
-      // Images: use 'image' to allow transformations if needed
-      // Everything else: use 'raw' to preserve original format
+      // Determine resource type based on mime type.
+      // Use Cloudinary image resource type for PDFs to support inline viewing.
       const isImage = mimeType?.startsWith('image/') || false;
-      const resourceType = isImage ? 'image' : 'raw';
+      const isPdf = mimeType === 'application/pdf';
+      const resourceType = (isImage || isPdf) ? 'image' : 'raw';
       
       // Extract file extension for proper handling
       const fileExtension = filename.split('.').pop()?.toLowerCase() || '';

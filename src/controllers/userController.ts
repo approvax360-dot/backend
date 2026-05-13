@@ -3,6 +3,7 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { checkUserLimit } from '../services/userLimitService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
+import { hashPassword } from '../utils/password';
 
 export const getUsers = async (req: AuthRequest, res: Response): Promise<void> => {
   // Set CORS headers before any response
@@ -110,6 +111,11 @@ export const createUser = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    if (typeof password !== 'string' || password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long' });
+      return;
+    }
+
     // Check if user already exists
     const existingUser = await prisma.user.findUnique({
       where: { email },
@@ -167,15 +173,16 @@ export const createUser = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Create user with organizationId
+    const passwordHash = await hashPassword(password);
+
     const user = await prisma.user.create({
       data: {
         name,
         email,
-        password: password, // Store as plaintext
+        password: passwordHash,
         role: role || 'assignee',
         departmentId,
-        organizationId: finalOrganizationId, // ← Assign organization
+        organizationId: finalOrganizationId,
         active: active !== undefined ? active : true,
       },
       select: {
@@ -232,7 +239,11 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
     if (departmentId !== undefined) updateData.departmentId = departmentId;
     if (active !== undefined) updateData.active = active;
     if (password !== undefined) {
-      updateData.password = password; // Store as plaintext
+      if (typeof password !== 'string' || password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters long' });
+        return;
+      }
+      updateData.password = await hashPassword(password);
     }
 
     // Update user and related tasks in a transaction

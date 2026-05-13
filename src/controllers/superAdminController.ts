@@ -3,6 +3,7 @@ import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { getPlanLimits } from '../services/subscriptionPlans';
 import { getOrganizationUsage } from '../services/userLimitService';
+import { hashPassword } from '../utils/password';
 
 // Get all organizations (Super Admin only)
 export const getAllOrganizations = async (
@@ -168,6 +169,11 @@ export const createOrganization = async (
         return;
       }
 
+      if (typeof adminPassword !== 'string' || adminPassword.length < 8) {
+        res.status(400).json({ error: 'Admin password must be at least 8 characters long' });
+        return;
+      }
+
       // Check if admin email already exists
       const existingUser = await prisma.user.findUnique({
         where: { email: adminEmail },
@@ -283,11 +289,12 @@ export const createOrganization = async (
     let adminUser = null;
     if (adminName && adminEmail && adminPassword) {
       try {
+        const adminPasswordHash = await hashPassword(adminPassword);
         adminUser = await prisma.user.create({
           data: {
             name: adminName,
             email: adminEmail,
-            password: adminPassword, // TODO: Hash password properly
+            password: adminPasswordHash,
             role: 'admin',
             organizationId: organization.id,
             active: true,
@@ -568,10 +575,9 @@ export const createOrganizationAdmin = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Validate password length
-    if (password.length < 6) {
-      res.status(400).json({ 
-        error: 'Password must be at least 6 characters long' 
+    if (typeof password !== 'string' || password.length < 8) {
+      res.status(400).json({
+        error: 'Password must be at least 8 characters long',
       });
       return;
     }
@@ -614,12 +620,13 @@ export const createOrganizationAdmin = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Create admin user
+    const passwordHash = await hashPassword(password);
+
     const adminUser = await prisma.user.create({
       data: {
         name,
         email,
-        password, // TODO: Hash password properly
+        password: passwordHash,
         role: 'admin',
         organizationId: id,
         active: true,
@@ -707,11 +714,11 @@ export const updateOrganizationAdmin = async (req: AuthRequest, res: Response): 
       updateData.email = email;
     }
     if (password !== undefined) {
-      if (password.length < 6) {
-        res.status(400).json({ error: 'Password must be at least 6 characters long' });
+      if (typeof password !== 'string' || password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters long' });
         return;
       }
-      updateData.password = password; // TODO: Hash password properly
+      updateData.password = await hashPassword(password);
     }
 
     // Update admin user

@@ -1,19 +1,54 @@
 import { Request, Response } from 'express';
 import prisma from '../database';
+import { signAuthToken, verifyAuthToken } from '../utils/jwt';
+import { hashPassword, verifyPassword } from '../utils/password';
+import type { AuthRequest } from '../middleware/auth';
 
-// Simple token generation - just base64 encode user ID
-export const generateSimpleToken = (userId: string): string => {
-  return Buffer.from(userId).toString('base64');
+// ---------------------------------------------------------------------------
+// Token helpers
+// ---------------------------------------------------------------------------
+//
+// These wrap the JWT utilities so callers in other controllers don't have to
+// know the underlying token format. They also keep the historical export
+// names (`generateSimpleToken` / `verifySimpleToken`) working for any
+// imports we haven't migrated yet — both now back onto signed JWTs.
+// ---------------------------------------------------------------------------
+
+const issueToken = async (userId: string): Promise<string> => {
+  // Embed role + org so middleware can short-circuit common checks without
+  // needing a DB read on every request (it still re-reads to confirm the
+  // user is active, but the embedded claims are useful for auditing).
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, role: true, organizationId: true },
+  });
+  if (!user) {
+    // Should be unreachable — caller just created/loaded the user.
+    throw new Error('Cannot issue token for unknown user');
+  }
+  return signAuthToken({
+    userId: user.id,
+    role: user.role,
+    organizationId: user.organizationId || undefined,
+  });
+};
+
+export const generateSimpleToken = (_userId: string): string => {
+  // Kept as a deprecated synchronous shim. Prefer `issueToken` (async).
+  // This synchronous form cannot embed the user's role/org without a DB
+  // round-trip, so we sign a minimal payload — middleware will re-load
+  // the canonical user record anyway.
+  return signAuthToken({ userId: _userId, role: 'unknown' });
 };
 
 export const verifySimpleToken = (token: string): string | null => {
-  try {
-    return Buffer.from(token, 'base64').toString('utf-8');
-  } catch {
-    return null;
-  }
+  const payload = verifyAuthToken(token);
+  return payload?.userId ?? null;
 };
 
+// ---------------------------------------------------------------------------
+// Signup
+// ---------------------------------------------------------------------------
 export const signup = async (req: Request, res: Response): Promise<void> => {
   try {
     const { name, email, password, role, departmentId, organizationId } = req.body;
@@ -23,26 +58,25 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Check if user already exists
-    const existingUser = await prisma.user.findUnique({
-      where: { email },
-    });
+    if (typeof password !== 'string' || password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long' });
+      return;
+    }
 
+    const existingUser = await prisma.user.findUnique({ where: { email } });
     if (existingUser) {
       res.status(400).json({ error: 'User already exists' });
       return;
     }
 
-    // Organization ID is now REQUIRED - no default assignment
     if (!organizationId) {
-      res.status(400).json({ 
+      res.status(400).json({
         error: 'Organization ID is required',
-        message: 'Please sign up through organization signup or provide an organization ID'
+        message: 'Please sign up through organization signup or provide an organization ID',
       });
       return;
     }
 
-    // Verify organization exists and is active
     const organization = await prisma.organization.findUnique({
       where: { id: organizationId },
     });
@@ -57,27 +91,26 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Check user limit
     const { checkUserLimit } = await import('../services/userLimitService');
     const limitCheck = await checkUserLimit(organizationId);
-    
     if (!limitCheck.canAdd) {
-      res.status(403).json({ 
+      res.status(403).json({
         error: 'User limit reached',
-        message: limitCheck.message 
+        message: limitCheck.message,
       });
       return;
     }
 
-    // Create user with organizationId
+    const passwordHash = await hashPassword(password);
+
     const user = await prisma.user.create({
       data: {
         name,
         email,
-        password: password, // Store as plaintext
+        password: passwordHash,
         role: role || 'assignee',
         departmentId,
-        organizationId: organizationId, // ← Required organization
+        organizationId,
         active: true,
       },
       select: {
@@ -86,104 +119,92 @@ export const signup = async (req: Request, res: Response): Promise<void> => {
         email: true,
         role: true,
         departmentId: true,
-        organizationId: true, // ← Include in response
+        organizationId: true,
         active: true,
       },
     });
 
-    const token = generateSimpleToken(user.id);
-
-    res.status(201).json({
-      user,
-      token,
-    });
+    const token = await issueToken(user.id);
+    res.status(201).json({ user, token });
   } catch (error: any) {
     console.error('Signup error:', error);
     res.status(500).json({ error: 'Failed to create user' });
   }
 };
 
+// ---------------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------------
 export const login = async (req: Request, res: Response): Promise<void> => {
   try {
     const { email, password } = req.body;
-
-    // Set CORS headers before any response
-    const origin = req.headers.origin;
-    if (origin) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, Origin');
-    } else {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-    }
 
     if (!email || !password) {
       res.status(400).json({ error: 'Email and password are required' });
       return;
     }
 
-    // Case-insensitive email lookup with organization
     const user = await prisma.user.findFirst({
       where: {
-        email: {
-          equals: email,
-          mode: 'insensitive', // Case-insensitive for MongoDB
-        },
+        email: { equals: email, mode: 'insensitive' },
       },
       include: {
         organization: {
-          select: {
-            id: true,
-            name: true,
-            status: true,
-            plan: true,
-          },
+          select: { id: true, name: true, status: true, plan: true },
         },
       },
     });
 
-    if (!user) {
-      console.log(`Login attempt failed: User not found for email: ${email}`);
+    // Use a uniform error for any failure so we don't reveal whether the
+    // email exists. We also avoid logging the email itself.
+    const invalidCredentials = () => {
       res.status(401).json({ error: 'Invalid credentials' });
+    };
+
+    if (!user || !user.active) {
+      invalidCredentials();
       return;
     }
 
-    if (!user.active) {
-      console.log(`Login attempt failed: User ${email} is inactive`);
-      res.status(401).json({ error: 'Invalid credentials' });
-      return;
-    }
-
-    // Check organization status
     if (user.organizationId && user.organization) {
       if (user.organization.status === 'suspended') {
-        res.status(403).json({ 
+        res.status(403).json({
           error: 'Organization account is suspended',
-          reason: 'Please contact support to reactivate your account'
+          reason: 'Please contact support to reactivate your account',
         });
         return;
       }
-
       if (user.organization.status === 'cancelled') {
-        res.status(403).json({ 
+        res.status(403).json({
           error: 'Organization account has been cancelled',
-          reason: 'Please contact support to restore your account'
+          reason: 'Please contact support to restore your account',
         });
         return;
       }
     }
 
-    // Simple password comparison (direct comparison)
-    if (user.password !== password) {
-      console.log(`Login attempt failed: Password mismatch for ${email}`);
-      res.status(401).json({ error: 'Invalid credentials' });
+    const { ok, needsRehash } = await verifyPassword(password, user.password);
+    if (!ok) {
+      invalidCredentials();
       return;
     }
 
-    console.log(`Login successful for user: ${user.email}`);
+    // Lazy migration: legacy plaintext passwords get upgraded to bcrypt
+    // on the first successful login post-deploy. Failures here must not
+    // block the user from logging in.
+    if (needsRehash) {
+      try {
+        const newHash = await hashPassword(password);
+        await prisma.user.update({
+          where: { id: user.id },
+          data: { password: newHash },
+        });
+      } catch (rehashErr) {
+        console.warn('Failed to rehash legacy password for user', user.id, rehashErr);
+      }
+    }
 
-    const token = generateSimpleToken(user.id);
+    const token = await issueToken(user.id);
 
     res.json({
       user: {
@@ -195,12 +216,14 @@ export const login = async (req: Request, res: Response): Promise<void> => {
         organizationId: user.organizationId || undefined,
         isSuperAdmin: user.isSuperAdmin || false,
         active: user.active,
-        organization: user.organization ? {
-          id: user.organization.id,
-          name: user.organization.name,
-          status: user.organization.status,
-          plan: user.organization.plan,
-        } : undefined,
+        organization: user.organization
+          ? {
+              id: user.organization.id,
+              name: user.organization.name,
+              status: user.organization.status,
+              plan: user.organization.plan,
+            }
+          : undefined,
       },
       token,
     });
@@ -210,12 +233,19 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   }
 };
 
-// Verify token endpoint - check if token is still valid
-export const verifyToken = async (req: any, res: Response): Promise<void> => {
+// ---------------------------------------------------------------------------
+// Verify token (used by the frontend session bootstrapper)
+// ---------------------------------------------------------------------------
+export const verifyToken = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // If we reach here, token is valid (authenticate middleware passed)
+    const userId = req.user?.userId;
+    if (!userId) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
     const user = await prisma.user.findUnique({
-      where: { id: req.user.userId },
+      where: { id: userId },
       select: {
         id: true,
         name: true,
@@ -247,41 +277,62 @@ export const verifyToken = async (req: any, res: Response): Promise<void> => {
   }
 };
 
-// Reset password (admin only or by email)
-export const resetPassword = async (req: Request, res: Response): Promise<void> => {
+// ---------------------------------------------------------------------------
+// Reset password (admin-initiated, scoped to the admin's own organization)
+// ---------------------------------------------------------------------------
+//
+// This endpoint is now authenticated. The caller must be an admin (or a
+// super admin) and the target user must belong to the same organization.
+// The previous behaviour — anyone on the internet resetting any password
+// by simply omitting `adminPassword` — has been removed.
+// ---------------------------------------------------------------------------
+export const resetPassword = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { email, newPassword, adminPassword } = req.body;
+    const { email, newPassword } = req.body;
 
     if (!email || !newPassword) {
       res.status(400).json({ error: 'Email and new password are required' });
       return;
     }
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long' });
+      return;
+    }
 
-    const user = await prisma.user.findUnique({
+    const actor = req.user;
+    if (!actor) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const isAdmin = actor.role === 'admin' || actor.isSuperAdmin === true;
+    if (!isAdmin) {
+      res.status(403).json({ error: 'Admin access required to reset another user\'s password' });
+      return;
+    }
+
+    const target = await prisma.user.findUnique({
       where: { email },
+      select: { id: true, organizationId: true },
     });
-
-    if (!user) {
+    if (!target) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
 
-    // If adminPassword is provided, verify it's an admin
-    if (adminPassword) {
-      const admin = await prisma.user.findFirst({
-        where: { role: 'admin', password: adminPassword, active: true },
-      });
-
-      if (!admin) {
-        res.status(403).json({ error: 'Invalid admin credentials' });
+    // Org isolation: a regular admin can only reset users in their own org.
+    // Super admins are exempt — they intentionally manage every tenant.
+    if (!actor.isSuperAdmin) {
+      if (!actor.organizationId || target.organizationId !== actor.organizationId) {
+        res.status(403).json({ error: 'Cannot reset users in another organization' });
         return;
       }
     }
 
-    // Update password
+    const passwordHash = await hashPassword(newPassword);
     await prisma.user.update({
-      where: { id: user.id },
-      data: { password: newPassword },
+      where: { id: target.id },
+      data: { password: passwordHash },
     });
 
     res.json({ message: 'Password reset successfully' });
@@ -291,36 +342,43 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
   }
 };
 
-// Change password (for logged-in users)
-export const changePassword = async (req: any, res: Response): Promise<void> => {
+// ---------------------------------------------------------------------------
+// Change own password
+// ---------------------------------------------------------------------------
+export const changePassword = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { currentPassword, newPassword } = req.body;
-    const userId = req.user.userId;
+    const userId = req.user?.userId;
 
+    if (!userId) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
     if (!currentPassword || !newPassword) {
       res.status(400).json({ error: 'Current password and new password are required' });
       return;
     }
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long' });
+      return;
+    }
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-    });
-
+    const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
 
-    // Verify current password
-    if (user.password !== currentPassword) {
+    const { ok } = await verifyPassword(currentPassword, user.password);
+    if (!ok) {
       res.status(401).json({ error: 'Current password is incorrect' });
       return;
     }
 
-    // Update password
+    const newHash = await hashPassword(newPassword);
     await prisma.user.update({
       where: { id: userId },
-      data: { password: newPassword },
+      data: { password: newHash },
     });
 
     res.json({ message: 'Password changed successfully' });
@@ -329,5 +387,3 @@ export const changePassword = async (req: any, res: Response): Promise<void> => 
     res.status(500).json({ error: 'Failed to change password' });
   }
 };
-
-// Both generateSimpleToken and verifySimpleToken are exported above

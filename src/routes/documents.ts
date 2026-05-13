@@ -21,6 +21,13 @@ import {
   acknowledgeAgendaItem,
   generateTasksForDocument,
   bulkGenerateTasks,
+  getMeetingSeries,
+  getCarryForwardCandidates,
+  getPreReadContext,
+  getSeriesMeetings,
+  getDocumentVersions,
+  getDocumentVersionDetail,
+  getMeetingIntelligence,
 } from '../controllers/documentController';
 import {
   getDocumentTypes,
@@ -62,5 +69,18 @@ router.get('/:documentId/invitation', getInvitationDetails);
 router.post('/:documentId/invitation/respond', respondToInvitation);
 router.post('/agenda-items/:itemId/acknowledge', acknowledgeAgendaItem);
 router.post('/bulk-generate-tasks', bulkGenerateTasks);
+
+// === Phase 1: Recurrence / Series / Carry-forward endpoints ===
+router.get('/:id/series', getMeetingSeries);
+router.get('/:documentId/carry-forward-candidates', getCarryForwardCandidates);
+
+// === Phase 2.1: Pre-read, series listing, versioning ===
+router.get('/:id/preread', getPreReadContext);
+router.get('/series/:seriesId/meetings', getSeriesMeetings);
+router.get('/:id/versions', getDocumentVersions);
+router.get('/:id/versions/:versionId', getDocumentVersionDetail);
+
+// === Phase 2.2: Meeting intelligence (rule-based today, pluggable to AI later) ===
+router.get('/:id/intelligence', getMeetingIntelligence);
 
 export default router;
