@@ -41,11 +41,22 @@ export interface AuthTokenPayload {
   userId: string;
   role: string;
   organizationId?: string;
+  /** Session generation; must match User.tokenVersion or the token is rejected. */
+  tv?: number;
 }
 
-export const signAuthToken = (payload: AuthTokenPayload): string => {
-  return jwt.sign(payload, JWT_SECRET, {
-    expiresIn: JWT_EXPIRES_IN,
+export const signAuthToken = (
+  payload: AuthTokenPayload,
+  options?: { expiresIn?: SignOptions['expiresIn'] }
+): string => {
+  const body: Record<string, unknown> = {
+    userId: payload.userId,
+    role: payload.role,
+    ...(payload.organizationId !== undefined && { organizationId: payload.organizationId }),
+    tv: payload.tv ?? 0,
+  };
+  return jwt.sign(body, JWT_SECRET, {
+    expiresIn: options?.expiresIn ?? JWT_EXPIRES_IN,
     issuer: JWT_ISSUER,
     subject: payload.userId,
   });
@@ -65,10 +76,17 @@ export const verifyAuthToken = (token: string): AuthTokenPayload | null => {
       return null;
     }
 
+    const tvRaw = (decoded as { tv?: unknown }).tv;
+    const tv =
+      typeof tvRaw === 'number' && Number.isFinite(tvRaw)
+        ? Math.floor(tvRaw)
+        : 0;
+
     return {
       userId: decoded.userId,
       role: decoded.role,
       organizationId: decoded.organizationId,
+      tv,
     };
   } catch {
     return null;

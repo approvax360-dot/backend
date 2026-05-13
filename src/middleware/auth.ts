@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
-import { verifySimpleToken } from '../controllers/authController';
 import prisma from '../database';
+import { verifyAuthToken } from '../utils/jwt';
+import { parseOrgSessionPolicies } from '../utils/orgSessionSettings';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -15,6 +16,8 @@ export interface AuthRequest extends Request {
   organizationId?: string; // For request scoping
 }
 
+const ACTIVITY_BUMP_MS = 90_000;
+
 export const authenticate = async (
   req: AuthRequest,
   res: Response,
@@ -23,26 +26,27 @@ export const authenticate = async (
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ 
+      res.status(401).json({
         error: 'No token provided',
         message: 'This endpoint requires authentication. Please include a Bearer token in the Authorization header.',
         hint: 'Format: Authorization: Bearer <your-token>',
-        help: 'Get your token by logging in at POST /api/auth/login'
+        help: 'Get your token by logging in at POST /api/auth/login',
       });
       return;
     }
 
     const token = authHeader.substring(7);
-    const userId = verifySimpleToken(token);
+    const jwtPayload = verifyAuthToken(token);
 
-    if (!userId) {
+    if (!jwtPayload) {
       res.status(401).json({ error: 'Invalid token' });
       return;
     }
 
-    // Verify user still exists and is active
+    const jwtTv = jwtPayload.tv ?? 0;
+
     const user = await prisma.user.findUnique({
-      where: { id: userId },
+      where: { id: jwtPayload.userId },
       select: {
         id: true,
         name: true,
@@ -51,6 +55,9 @@ export const authenticate = async (
         organizationId: true,
         isSuperAdmin: true,
         active: true,
+        tokenVersion: true,
+        lastActivityAt: true,
+        organization: { select: { settings: true } },
       },
     });
 
@@ -59,9 +66,41 @@ export const authenticate = async (
       return;
     }
 
+    if (user.tokenVersion !== jwtTv) {
+      res.status(401).json({
+        error: 'Session ended. Please sign in again.',
+        code: 'SESSION_INVALIDATED',
+      });
+      return;
+    }
+
+    const policies = parseOrgSessionPolicies(user.organization?.settings ?? null);
+    if (policies.idleTimeoutMinutes != null && user.lastActivityAt) {
+      const elapsed = Date.now() - user.lastActivityAt.getTime();
+      if (elapsed > policies.idleTimeoutMinutes * 60 * 1000) {
+        res.status(401).json({
+          error: 'You were signed out after a period of inactivity.',
+          code: 'SESSION_IDLE_TIMEOUT',
+        });
+        return;
+      }
+    }
+
+    const shouldBump =
+      !user.lastActivityAt ||
+      Date.now() - user.lastActivityAt.getTime() > ACTIVITY_BUMP_MS;
+    if (shouldBump) {
+      void prisma.user
+        .update({
+          where: { id: user.id },
+          data: { lastActivityAt: new Date() },
+        })
+        .catch(() => undefined);
+    }
+
     req.user = {
       userId: user.id,
-      id: user.id, // alias for userId
+      id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
@@ -69,7 +108,6 @@ export const authenticate = async (
       isSuperAdmin: user.isSuperAdmin || false,
     };
 
-    // Set organizationId on request for easy access
     if (user.organizationId) {
       req.organizationId = user.organizationId;
     }
@@ -92,7 +130,7 @@ export const requireRole = (roles: string[]) => {
 
     const roleArray = Array.isArray(roles) ? roles : [roles];
     if (!roleArray.includes(req.user.role)) {
-      res.status(403).json({ 
+      res.status(403).json({
         error: 'Insufficient permissions',
         required: roleArray,
         current: req.user.role,

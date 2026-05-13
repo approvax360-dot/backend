@@ -95,11 +95,29 @@ export const updateOrganizationSettings = async (
       return;
     }
 
+    const existing = await prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { settings: true },
+    });
+
+    let mergedSettings: Record<string, unknown> = {};
+    if (existing?.settings) {
+      try {
+        mergedSettings = JSON.parse(existing.settings) as Record<string, unknown>;
+      } catch {
+        mergedSettings = {};
+      }
+    }
+
     const updated = await prisma.organization.update({
       where: { id: organizationId },
       data: {
         ...(name && { name }),
-        ...(settings && { settings: JSON.stringify(settings) }),
+        ...(settings &&
+          typeof settings === 'object' &&
+          !Array.isArray(settings) && {
+            settings: JSON.stringify({ ...mergedSettings, ...(settings as Record<string, unknown>) }),
+          }),
       },
     });
 
@@ -307,6 +325,11 @@ export const signupOrganization = async (
       userId: adminUser.id,
       role: adminUser.role,
       organizationId: adminUser.organizationId || undefined,
+      tv: 0,
+    });
+    await prisma.user.update({
+      where: { id: adminUser.id },
+      data: { lastActivityAt: new Date() },
     });
 
     res.status(201).json({

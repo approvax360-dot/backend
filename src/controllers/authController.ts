@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import prisma from '../database';
 import { signAuthToken, verifyAuthToken } from '../utils/jwt';
+import { parseOrgSessionPolicies } from '../utils/orgSessionSettings';
 import { hashPassword, verifyPassword } from '../utils/password';
 import type { AuthRequest } from '../middleware/auth';
 import {
@@ -19,30 +20,46 @@ import {
 // ---------------------------------------------------------------------------
 
 const issueToken = async (userId: string): Promise<string> => {
-  // Embed role + org so middleware can short-circuit common checks without
-  // needing a DB read on every request (it still re-reads to confirm the
-  // user is active, but the embedded claims are useful for auditing).
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, role: true, organizationId: true },
+    select: {
+      id: true,
+      role: true,
+      organizationId: true,
+      tokenVersion: true,
+      organization: { select: { settings: true } },
+    },
   });
   if (!user) {
-    // Should be unreachable — caller just created/loaded the user.
     throw new Error('Cannot issue token for unknown user');
   }
-  return signAuthToken({
-    userId: user.id,
-    role: user.role,
-    organizationId: user.organizationId || undefined,
+
+  const policies = parseOrgSessionPolicies(user.organization?.settings ?? null);
+  const expiresInSeconds =
+    policies.absoluteMaxMinutes != null
+      ? policies.absoluteMaxMinutes * 60
+      : undefined;
+
+  const token = signAuthToken(
+    {
+      userId: user.id,
+      role: user.role,
+      organizationId: user.organizationId || undefined,
+      tv: user.tokenVersion,
+    },
+    expiresInSeconds != null ? { expiresIn: expiresInSeconds } : undefined
+  );
+
+  await prisma.user.update({
+    where: { id: userId },
+    data: { lastActivityAt: new Date() },
   });
+
+  return token;
 };
 
 export const generateSimpleToken = (_userId: string): string => {
-  // Kept as a deprecated synchronous shim. Prefer `issueToken` (async).
-  // This synchronous form cannot embed the user's role/org without a DB
-  // round-trip, so we sign a minimal payload — middleware will re-load
-  // the canonical user record anyway.
-  return signAuthToken({ userId: _userId, role: 'unknown' });
+  return signAuthToken({ userId: _userId, role: 'unknown', tv: 0 });
 };
 
 export const verifySimpleToken = (token: string): string | null => {
@@ -341,7 +358,10 @@ export const resetPassword = async (req: AuthRequest, res: Response): Promise<vo
     const passwordHash = await hashPassword(newPassword);
     await prisma.user.update({
       where: { id: target.id },
-      data: { password: passwordHash },
+      data: {
+        password: passwordHash,
+        tokenVersion: { increment: 1 },
+      },
     });
 
     res.json({ message: 'Password reset successfully' });
@@ -387,10 +407,54 @@ export const changePassword = async (req: AuthRequest, res: Response): Promise<v
     const newHash = await hashPassword(newPassword);
     await prisma.user.update({
       where: { id: userId },
-      data: { password: newHash },
+      data: {
+        password: newHash,
+        tokenVersion: { increment: 1 },
+      },
     });
 
-    res.json({ message: 'Password changed successfully' });
+    const token = await issueToken(userId);
+    const fresh = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        departmentId: true,
+        organizationId: true,
+        isSuperAdmin: true,
+        active: true,
+        organization: {
+          select: { id: true, name: true, status: true, plan: true },
+        },
+      },
+    });
+
+    res.json({
+      message: 'Password changed successfully',
+      token,
+      user: fresh
+        ? {
+            id: fresh.id,
+            name: fresh.name,
+            email: fresh.email,
+            role: fresh.role,
+            departmentId: fresh.departmentId,
+            organizationId: fresh.organizationId || undefined,
+            isSuperAdmin: fresh.isSuperAdmin || false,
+            active: fresh.active,
+            organization: fresh.organization
+              ? {
+                  id: fresh.organization.id,
+                  name: fresh.organization.name,
+                  status: fresh.organization.status,
+                  plan: fresh.organization.plan,
+                }
+              : undefined,
+          }
+        : undefined,
+    });
   } catch (error: any) {
     console.error('Change password error:', error);
     res.status(500).json({ error: 'Failed to change password' });

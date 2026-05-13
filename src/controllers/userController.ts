@@ -244,6 +244,7 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
         return;
       }
       updateData.password = await hashPassword(password);
+      updateData.tokenVersion = { increment: 1 };
     }
 
     // Update user and related tasks in a transaction

@@ -719,9 +719,8 @@ export const updateOrganizationAdmin = async (req: AuthRequest, res: Response): 
         return;
       }
       updateData.password = await hashPassword(password);
+      updateData.tokenVersion = { increment: 1 };
     }
-
-    // Update admin user
     const updatedUser = await prisma.user.update({
       where: { id: adminUser.id },
       data: updateData,
