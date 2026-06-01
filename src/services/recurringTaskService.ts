@@ -1,6 +1,13 @@
 import prisma from '../database';
 import { Task } from '@prisma/client';
-import { addDays, addWeeks, addMonths, isBefore, parseISO, format, getDay, getDate, startOfMonth, subDays, differenceInDays } from 'date-fns';
+import { addDays, addWeeks, addMonths, isBefore, parseISO, format, differenceInDays } from 'date-fns';
+import {
+  addOrganizationWorkingDays,
+  adjustDateForRecurrence,
+  calculateDueDateWithWorkingDays,
+  findNextWorkingDayOnOrAfter,
+  isOrganizationWorkingDay,
+} from '../utils/workingDaysCalculator';
 
 interface RecurrenceRule {
   interval?: number; // e.g., every 2 days, every 3 weeks
@@ -23,144 +30,6 @@ export const parseRecurrenceRule = (ruleString: string | null): RecurrenceRule |
     return null;
   }
 };
-
-/**
- * Check if a date is a working day (not a holiday or non-working Saturday)
- */
-async function isValidWorkingDay(
-  date: Date,
-  organizationId: string | null
-): Promise<boolean> {
-  const dateStr = format(date, 'yyyy-MM-dd');
-  const dayOfWeek = getDay(date); // 0 = Sunday, 6 = Saturday
-
-  // Sunday is always a holiday
-  if (dayOfWeek === 0) return false;
-
-  if (!organizationId) {
-    // If no organization, only check Sunday
-    return true;
-  }
-
-  // Check if it's a holiday
-  const holidays = await prisma.bankHoliday.findMany({
-    where: {
-      OR: [
-        { organizationId: organizationId },
-        { organizationId: null }, // Global holidays
-      ],
-    },
-  });
-
-  // Check exact date match and recurring holidays
-  for (const holiday of holidays) {
-    const holidayDate = new Date(holiday.date);
-    const holidayDateStr = format(holidayDate, 'yyyy-MM-dd');
-    
-    // Check exact match
-    if (holidayDateStr === dateStr) return false;
-    
-    // Check recurring holidays (same month and day)
-    if (holiday.isRecurring) {
-      const holidayMonth = holidayDate.getMonth();
-      const holidayDay = holidayDate.getDate();
-      if (date.getMonth() === holidayMonth && date.getDate() === holidayDay) {
-        return false;
-      }
-    }
-  }
-
-  // Check Saturday configuration
-  if (dayOfWeek === 6) { // Saturday
-    const org = await prisma.organization.findUnique({
-      where: { id: organizationId },
-      select: { settings: true },
-    });
-
-    let saturdayConfig = 'none';
-    if (org?.settings) {
-      try {
-        const settings = JSON.parse(org.settings);
-        saturdayConfig = settings.saturdayWorking || 'none';
-      } catch {
-        // Invalid JSON, use default
-      }
-    }
-
-    // Reversed logic: config specifies NON-WORKING Saturdays
-    if (saturdayConfig === 'none') return true; // All Saturdays are working
-    if (saturdayConfig === 'all') return false; // All Saturdays are non-working
-
-    if (saturdayConfig === 'alternate') {
-      const monthStart = startOfMonth(date);
-      const daysFromStart = Math.floor((date.getTime() - monthStart.getTime()) / (1000 * 60 * 60 * 24));
-      const weekNumber = Math.floor(daysFromStart / 7);
-      return weekNumber % 2 !== 0; // Odd weeks = working, even weeks = non-working
-    }
-
-    if (saturdayConfig === '2nd_4th') {
-      const dayOfMonth = getDate(date);
-      const monthStart = startOfMonth(date);
-      const firstSaturday = 7 - getDay(monthStart);
-      const saturdayNumber = Math.floor((dayOfMonth - firstSaturday) / 7) + 1;
-      return !(saturdayNumber === 2 || saturdayNumber === 4);
-    }
-  }
-
-  // Monday to Friday are always working days (if not holidays)
-  return true;
-}
-
-/**
- * Adjust date to working day based on recurrence type
- * - For daily: skip non-working days (find next working day)
- * - For others: move to one day prior if non-working
- */
-async function adjustToWorkingDay(
-  date: Date,
-  recurrenceType: string,
-  organizationId: string | null
-): Promise<Date> {
-  const isValid = await isValidWorkingDay(date, organizationId);
-  
-  if (isValid) {
-    return date;
-  }
-
-  if (recurrenceType === 'daily') {
-    // For daily: skip to next working day
-    let nextDate = addDays(date, 1);
-    let attempts = 0;
-    const maxAttempts = 14; // Don't search more than 2 weeks ahead
-    
-    while (attempts < maxAttempts) {
-      if (await isValidWorkingDay(nextDate, organizationId)) {
-        return nextDate;
-      }
-      nextDate = addDays(nextDate, 1);
-      attempts++;
-    }
-    
-    // Fallback: return original date if no working day found
-    return date;
-  } else {
-    // For weekly/monthly: move to one day prior
-    let adjustedDate = subDays(date, 1);
-    let attempts = 0;
-    const maxAttempts = 7; // Don't search more than a week back
-    
-    while (attempts < maxAttempts) {
-      if (await isValidWorkingDay(adjustedDate, organizationId)) {
-        return adjustedDate;
-      }
-      adjustedDate = subDays(adjustedDate, 1);
-      attempts++;
-    }
-    
-    // Fallback: return original date if no working day found
-    return date;
-  }
-}
 
 /**
  * Calculate next recurrence date based on type and rule
@@ -187,7 +56,12 @@ export const calculateNextRecurrenceDate = async (
 
   switch (recurrenceType) {
     case 'daily':
-      nextDate = addDays(normalizedCurrent, interval);
+      // Next occurrence = Nth working day after current (not N calendar days)
+      nextDate = await addOrganizationWorkingDays(
+        normalizedCurrent,
+        interval,
+        organizationId
+      );
       break;
 
     case 'weekly':
@@ -354,11 +228,8 @@ export const calculateNextRecurrenceDate = async (
   const nextDay = nextDate.getUTCDate();
   const normalizedNext = new Date(Date.UTC(nextYear, nextMonth, nextDay, 0, 0, 0, 0));
 
-  // Adjust to working day based on recurrence type
-  // Note: We adjust the date but the pattern calculation should use the original calculated date
-  // This adjustment is for display/storage purposes only
   if (organizationId) {
-    return await adjustToWorkingDay(normalizedNext, recurrenceType, organizationId);
+    return await adjustDateForRecurrence(normalizedNext, recurrenceType, organizationId);
   }
 
   return normalizedNext;
@@ -482,16 +353,9 @@ export const createRecurringTaskInstance = async (
     // ✅ Calculate due date based on the new startDate (creation date)
     // Ensure we always have a due date - if durationDays is still not set, default to 1 day as last resort
     const finalDurationDays = durationDays && durationDays > 0 ? durationDays : 1;
-    let newDueDate = addDays(newStartDate, finalDurationDays);
-
-    // Adjust due date if it falls on a non-working day
-    if (newDueDate && organizationId) {
-      newDueDate = await adjustToWorkingDay(
-        newDueDate,
-        parentTask.recurrenceType || 'none',
-        organizationId
-      );
-    }
+    let newDueDate = organizationId
+      ? await calculateDueDateWithWorkingDays(newStartDate, finalDurationDays, organizationId)
+      : addDays(newStartDate, finalDurationDays);
 
     // Create the new task instance
     const newTask = await prisma.task.create({
@@ -812,17 +676,12 @@ export const processRecurringTasks = async (): Promise<number> => {
         // Use scheduled date (maintains pattern even if cron was delayed)
         const targetDate = normalizedScheduled;
         
-        // Check if target date is a working day
         if (organizationId) {
-          const isWorkingDay = await isValidWorkingDay(targetDate, organizationId);
-          
-          if (!isWorkingDay) {
-            // Skip creating instance on non-working day
-            // Update nextRecurrenceDate to the next working day
-            // For daily: move forward, for others: move forward as well (to avoid missing the occurrence)
-            const nextWorkingDate = await adjustToWorkingDay(
-              addDays(targetDate, 1), // Start checking from next day
-              task.recurrenceType || 'none',
+          const scheduledIsWorkingDay = await isOrganizationWorkingDay(targetDate, organizationId);
+
+          if (!scheduledIsWorkingDay) {
+            const nextWorkingDate = await findNextWorkingDayOnOrAfter(
+              addDays(targetDate, 1),
               organizationId
             );
             

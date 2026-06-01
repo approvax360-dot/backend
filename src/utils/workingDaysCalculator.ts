@@ -6,7 +6,9 @@
  */
 
 import prisma from '../database';
-import { addDays } from 'date-fns';
+import { addDays, format, getDate, getDay, startOfMonth, subDays } from 'date-fns';
+
+export type SaturdayWorkingConfig = 'none' | 'all' | 'alternate' | '2nd_4th';
 
 /**
  * Organization working days settings
@@ -205,6 +207,223 @@ export const validateWorkingDaysConfig = (
   settings: OrganizationWorkingDaysSettings
 ): boolean => {
   return settings.workingDays.length > 0;
+};
+
+const normalizeDate = (date: Date): Date => {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  return d;
+};
+
+const toDateString = (date: Date): string => format(date, 'yyyy-MM-dd');
+
+/**
+ * Saturday rules from org settings (Holiday Calendar).
+ * - none: all Saturdays are working
+ * - all: no Saturdays are working
+ * - alternate / 2nd_4th: partial Saturday schedules
+ */
+export const isSaturdayWorkingDate = (
+  date: Date,
+  saturdayConfig: SaturdayWorkingConfig
+): boolean => {
+  if (getDay(date) !== 6) {
+    return true;
+  }
+
+  if (saturdayConfig === 'none') {
+    return true;
+  }
+  if (saturdayConfig === 'all') {
+    return false;
+  }
+
+  if (saturdayConfig === 'alternate') {
+    const monthStart = startOfMonth(date);
+    const daysFromStart = Math.floor(
+      (date.getTime() - monthStart.getTime()) / (1000 * 60 * 60 * 24)
+    );
+    const weekNumber = Math.floor(daysFromStart / 7);
+    return weekNumber % 2 !== 0;
+  }
+
+  if (saturdayConfig === '2nd_4th') {
+    const dayOfMonth = getDate(date);
+    const monthStart = startOfMonth(date);
+    const firstSaturday = 7 - getDay(monthStart);
+    const saturdayNumber = Math.floor((dayOfMonth - firstSaturday) / 7) + 1;
+    return !(saturdayNumber === 2 || saturdayNumber === 4);
+  }
+
+  return false;
+};
+
+export const getSaturdayWorkingConfig = async (
+  organizationId: string
+): Promise<SaturdayWorkingConfig> => {
+  const org = await prisma.organization.findUnique({
+    where: { id: organizationId },
+    select: { settings: true },
+  });
+
+  if (!org?.settings) {
+    return 'all';
+  }
+
+  try {
+    const settings = JSON.parse(org.settings) as { saturdayWorking?: string };
+    const value = settings.saturdayWorking;
+    if (value === 'none' || value === 'all' || value === 'alternate' || value === '2nd_4th') {
+      return value;
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+
+  return 'all';
+};
+
+/**
+ * Bank holidays from DB (org + global), including recurring annual dates.
+ */
+export const isDateBankHoliday = async (
+  date: Date,
+  organizationId: string | null
+): Promise<boolean> => {
+  if (!organizationId) {
+    return false;
+  }
+
+  const dateStr = toDateString(date);
+  const holidays = await prisma.bankHoliday.findMany({
+    where: {
+      OR: [{ organizationId }, { organizationId: null }],
+    },
+  });
+
+  for (const holiday of holidays) {
+    const holidayDate = new Date(holiday.date);
+    if (toDateString(holidayDate) === dateStr) {
+      return true;
+    }
+    if (
+      holiday.isRecurring &&
+      holidayDate.getMonth() === date.getMonth() &&
+      holidayDate.getDate() === date.getDate()
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
+/**
+ * Single source of truth: org workingDays + org holidays + bank holidays + Saturday config.
+ */
+export const isOrganizationWorkingDay = async (
+  date: Date,
+  organizationId: string | null
+): Promise<boolean> => {
+  const normalized = normalizeDate(date);
+
+  if (!organizationId) {
+    const day = getDay(normalized);
+    return day >= 1 && day <= 5;
+  }
+
+  if (await isDateBankHoliday(normalized, organizationId)) {
+    return false;
+  }
+
+  const settings = await getOrganizationSettings(organizationId);
+  const dateString = toDateString(normalized);
+
+  if (settings.holidays.includes(dateString)) {
+    return false;
+  }
+
+  const dayOfWeek = getDay(normalized);
+
+  if (dayOfWeek === 6) {
+    const saturdayConfig = await getSaturdayWorkingConfig(organizationId);
+    return isSaturdayWorkingDate(normalized, saturdayConfig);
+  }
+
+  return settings.workingDays.includes(dayOfWeek);
+};
+
+/**
+ * First working day on or after the given date (scans up to 1 year).
+ */
+export const findNextWorkingDayOnOrAfter = async (
+  date: Date,
+  organizationId: string | null
+): Promise<Date> => {
+  let current = normalizeDate(date);
+  for (let i = 0; i < 366; i++) {
+    if (await isOrganizationWorkingDay(current, organizationId)) {
+      return current;
+    }
+    current = addDays(current, 1);
+  }
+  return normalizeDate(date);
+};
+
+/**
+ * Advance by N organization working days (used for daily recurrence).
+ */
+export const addOrganizationWorkingDays = async (
+  startDate: Date,
+  workingDaysToAdvance: number,
+  organizationId: string | null
+): Promise<Date> => {
+  if (workingDaysToAdvance <= 0) {
+    return normalizeDate(startDate);
+  }
+
+  let current = normalizeDate(startDate);
+  let advanced = 0;
+
+  while (advanced < workingDaysToAdvance) {
+    current = addDays(current, 1);
+    if (await isOrganizationWorkingDay(current, organizationId)) {
+      advanced++;
+    }
+  }
+
+  return current;
+};
+
+/**
+ * Adjust a recurrence date to a valid working day.
+ * - daily: move forward to next working day
+ * - weekly/monthly: move backward to previous working day
+ */
+export const adjustDateForRecurrence = async (
+  date: Date,
+  recurrenceType: string,
+  organizationId: string | null
+): Promise<Date> => {
+  const normalized = normalizeDate(date);
+
+  if (await isOrganizationWorkingDay(normalized, organizationId)) {
+    return normalized;
+  }
+
+  if (recurrenceType === 'daily') {
+    return findNextWorkingDayOnOrAfter(addDays(normalized, 1), organizationId);
+  }
+
+  let adjusted = subDays(normalized, 1);
+  for (let i = 0; i < 7; i++) {
+    if (await isOrganizationWorkingDay(adjusted, organizationId)) {
+      return adjusted;
+    }
+    adjusted = subDays(adjusted, 1);
+  }
+
+  return normalized;
 };
 
 

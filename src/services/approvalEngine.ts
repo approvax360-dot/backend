@@ -88,12 +88,13 @@ export const buildBackwardQueue = async (
     seen.add(task.creatorId);
   }
 
-  // Extract user IDs from forward path nodes in order
-  // Only add toUser (the person task was forwarded TO)
-  // The fromUser is already represented in the previous step
+  // Each forward node records from → to. Include BOTH so intermediate forwarders
+  // (e.g. A assigns B, B forwards to C) appear in the chain — not only creator + last hop.
   for (const node of nodes) {
-    // Only add toUser (the person the task was forwarded to)
-    // fromUser is already in the chain from the previous node
+    if (node.fromUserId !== excludeUserId && !seen.has(node.fromUserId)) {
+      forwardPath.push(node.fromUserId);
+      seen.add(node.fromUserId);
+    }
     if (node.toUserId !== excludeUserId && !seen.has(node.toUserId)) {
       forwardPath.push(node.toUserId);
       seen.add(node.toUserId);
