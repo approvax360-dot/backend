@@ -42,10 +42,16 @@ export const getOrganizationSettings = async (
       }
     });
 
-    // Return organization settings or defaults if not configured
+    // Return organization settings or defaults if not configured.
+    // IMPORTANT: empty arrays are valid JS values, so treat [] as "not configured".
+    const configuredWorkingDays = org?.workingDays;
+    const configuredHolidays = org?.holidays;
     return {
-      workingDays: org?.workingDays || [1, 2, 3, 4, 5],
-      holidays: org?.holidays || []
+      workingDays:
+        Array.isArray(configuredWorkingDays) && configuredWorkingDays.length > 0
+          ? configuredWorkingDays
+          : [1, 2, 3, 4, 5],
+      holidays: Array.isArray(configuredHolidays) ? configuredHolidays : [],
     };
   } catch (error) {
     console.error('Error fetching organization settings:', error);
@@ -68,7 +74,11 @@ export const isWorkingDay = (
   const dateString = date.toISOString().split('T')[0]; // YYYY-MM-DD format
   
   // Check if it's a configured working day and not a holiday
-  const isConfiguredWorkingDay = settings.workingDays.includes(dayOfWeek);
+  const effectiveWorkingDays =
+    Array.isArray(settings.workingDays) && settings.workingDays.length > 0
+      ? settings.workingDays
+      : [1, 2, 3, 4, 5];
+  const isConfiguredWorkingDay = effectiveWorkingDays.includes(dayOfWeek);
   const isHoliday = settings.holidays.includes(dateString);
   
   return isConfiguredWorkingDay && !isHoliday;
@@ -267,7 +277,7 @@ export const getSaturdayWorkingConfig = async (
   });
 
   if (!org?.settings) {
-    return 'all';
+    return 'none';
   }
 
   try {
@@ -280,7 +290,7 @@ export const getSaturdayWorkingConfig = async (
     // ignore invalid JSON
   }
 
-  return 'all';
+  return 'none';
 };
 
 /**
@@ -350,7 +360,11 @@ export const isOrganizationWorkingDay = async (
     return isSaturdayWorkingDate(normalized, saturdayConfig);
   }
 
-  return settings.workingDays.includes(dayOfWeek);
+  const effectiveWorkingDays =
+    Array.isArray(settings.workingDays) && settings.workingDays.length > 0
+      ? settings.workingDays
+      : [1, 2, 3, 4, 5];
+  return effectiveWorkingDays.includes(dayOfWeek);
 };
 
 /**

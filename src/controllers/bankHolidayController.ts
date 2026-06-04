@@ -53,6 +53,7 @@ export const getSaturdayConfig = async (req: AuthRequest, res: Response): Promis
       select: { settings: true },
     });
 
+    // Keep default aligned with workingDaysCalculator fallback.
     let saturdayWorking = 'none';
     if (org?.settings) {
       try {
