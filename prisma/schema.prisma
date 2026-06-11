@@ -1130,6 +1130,14 @@ model Document {
   status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
   meetingPhase    String    @default("prepare") // 'prepare' | 'live' | 'finalized'
   meetingFinishedAt DateTime?
+  /**
+   * Live session: overdue task reviews [{ taskId, reviewedAt, notes? }]
+   */
+  sessionTaskReviews       Json?
+  /**
+   * Topics/actions to pre-select when creating the next MOM in series
+   */
+  pendingCarryForwardItems Json?
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?
@@ -1206,6 +1214,10 @@ model AgendaItem {
   isCarriedForward       Boolean @default(false)
   carriedFromAgendaItemId String?
   carriedFromDocumentId   String?
+  
+  // Live meeting session
+  discussedAt     DateTime?
+  discussionNotes String?
   
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
