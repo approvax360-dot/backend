@@ -17,6 +17,7 @@ import {
   approveDocument,
   addDocumentComment,
   respondToInvitation,
+  getMyInvitations,
   getInvitationDetails,
   acknowledgeAgendaItem,
   generateTasksForDocument,
@@ -65,6 +66,7 @@ router.get('/folders/:folderId/documents', getDocumentsByFolder); // Legacy rout
 router.get('/templates', (req, res) => {
   res.status(404).json({ error: 'Document templates route not found. Use /admin/templates for approval templates.' });
 });
+router.get('/invitations', getMyInvitations);
 router.get('/:id', getDocumentById);
 router.post('/', createDocument);
 router.put('/:id', updateDocument);

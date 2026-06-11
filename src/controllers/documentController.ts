@@ -1929,6 +1929,92 @@ export const addDocumentComment = async (req: AuthRequest, res: Response): Promi
   }
 };
 
+// List meeting invitations for the current user
+export const getMyInvitations = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const status = (req.query.status as string) || 'pending';
+    const validStatuses = ['pending', 'accepted', 'declined', 'all'];
+    if (!validStatuses.includes(status)) {
+      res.status(400).json({ error: 'Invalid status. Must be pending, accepted, declined, or all' });
+      return;
+    }
+
+    const userId = req.user!.userId;
+    const where: { userId: string; invitationStatus?: string } = { userId };
+    if (status !== 'all') {
+      where.invitationStatus = status;
+    }
+
+    const [participants, pendingCount, acceptedCount, declinedCount] = await Promise.all([
+      prisma.documentParticipant.findMany({
+        where,
+        include: {
+          document: {
+            select: {
+              id: true,
+              title: true,
+              meetingDate: true,
+              meetingTime: true,
+              meetingLocation: true,
+              meetingDuration: true,
+              status: true,
+              projectId: true,
+              createdById: true,
+            },
+          },
+        },
+        orderBy: { invitedAt: 'desc' },
+      }),
+      prisma.documentParticipant.count({ where: { userId, invitationStatus: 'pending' } }),
+      prisma.documentParticipant.count({ where: { userId, invitationStatus: 'accepted' } }),
+      prisma.documentParticipant.count({ where: { userId, invitationStatus: 'declined' } }),
+    ]);
+
+    const projectIds = [...new Set(participants.map((p) => p.document.projectId))];
+    const creatorIds = [...new Set(participants.map((p) => p.document.createdById))];
+    const [projects, creators] = await Promise.all([
+      projectIds.length > 0
+        ? prisma.project.findMany({
+            where: { id: { in: projectIds } },
+            select: { id: true, name: true },
+          })
+        : [],
+      creatorIds.length > 0
+        ? prisma.user.findMany({
+            where: { id: { in: creatorIds } },
+            select: { id: true, name: true, email: true },
+          })
+        : [],
+    ]);
+    const projectById = new Map(projects.map((project) => [project.id, project]));
+    const creatorById = new Map(creators.map((creator) => [creator.id, creator]));
+
+    res.json({
+      items: participants.map((p) => {
+        const { projectId, createdById, ...documentFields } = p.document;
+        return {
+          id: p.id,
+          documentId: p.documentId,
+          invitationStatus: p.invitationStatus,
+          invitedAt: p.invitedAt,
+          respondedAt: p.respondedAt,
+          responseComment: p.responseComment,
+          role: p.role,
+          document: {
+            ...documentFields,
+            project: projectById.get(projectId) ?? null,
+            createdBy: creatorById.get(createdById) ?? null,
+          },
+        };
+      }),
+      summary: { pendingCount, acceptedCount, declinedCount },
+    });
+  } catch (error: any) {
+    console.error('Get my invitations error:', error);
+    res.status(500).json({ error: 'Failed to fetch meeting invitations' });
+  }
+};
+
 // Respond to meeting invitation (accept or decline)
 export const respondToInvitation = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
