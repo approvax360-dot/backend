@@ -29,6 +29,7 @@ export interface IntelligenceAgendaItem {
   assignedTo?: IntelligenceUserRef | null;
   reportTo?: IntelligenceUserRef | null;
   decisionMaker?: IntelligenceUserRef | null;
+  isCarriedForward?: boolean;
 }
 
 export interface IntelligenceTaskSnapshot {

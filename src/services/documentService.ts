@@ -1,5 +1,6 @@
 import prisma from '../database';
 import { Document, AgendaItem } from '@prisma/client';
+import { resolveInheritedTaskId } from './carryForwardService';
 
 /**
  * Phase 1: Compute readiness of an action item for task creation.
@@ -80,6 +81,29 @@ export const createTaskFromActionItem = async (
     });
     
     return existingTaskBySource;
+  }
+
+  // Reuse task from carry-forward chain (same canonical action across meetings)
+  if (agendaItem.carriedFromAgendaItemId) {
+    const inheritedTaskId = await resolveInheritedTaskId(agendaItem.carriedFromAgendaItemId);
+    if (inheritedTaskId) {
+      const inheritedTask = await prisma.task.findUnique({
+        where: { id: inheritedTaskId },
+        include: {
+          creator: { select: { id: true, name: true, email: true } },
+          assignee: { select: { id: true, name: true, email: true } },
+          department: true,
+          project: { select: { id: true, name: true, color: true } },
+        },
+      });
+      if (inheritedTask) {
+        await prisma.agendaItem.update({
+          where: { id: agendaItem.id },
+          data: { taskId: inheritedTaskId },
+        });
+        return inheritedTask;
+      }
+    }
   }
 
   // Get document with department info

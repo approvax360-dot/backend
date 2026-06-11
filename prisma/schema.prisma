@@ -1128,6 +1128,8 @@ model Document {
   
   // Status & Workflow
   status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
+  meetingPhase    String    @default("prepare") // 'prepare' | 'live' | 'finalized'
+  meetingFinishedAt DateTime?
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?

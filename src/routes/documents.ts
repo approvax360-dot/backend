@@ -28,6 +28,13 @@ import {
   getDocumentVersions,
   getDocumentVersionDetail,
   getMeetingIntelligence,
+  updateMeetingPhase,
+  patchAgendaItemSession,
+  finishMeeting,
+  createSessionActionItem,
+  createSessionTopic,
+  getSessionContext,
+  patchSessionTaskReviews,
 } from '../controllers/documentController';
 import {
   getDocumentTypes,
@@ -73,6 +80,15 @@ router.post('/bulk-generate-tasks', bulkGenerateTasks);
 // === Phase 1: Recurrence / Series / Carry-forward endpoints ===
 router.get('/:id/series', getMeetingSeries);
 router.get('/:documentId/carry-forward-candidates', getCarryForwardCandidates);
+
+// === Live meeting session ===
+router.patch('/:id/meeting-phase', updateMeetingPhase);
+router.patch('/agenda-items/:itemId/session', patchAgendaItemSession);
+router.post('/:id/session-topics', createSessionTopic);
+router.post('/:id/session-actions', createSessionActionItem);
+router.get('/:id/session-context', getSessionContext);
+router.patch('/:id/session-task-reviews', patchSessionTaskReviews);
+router.post('/:id/finish-meeting', finishMeeting);
 
 // === Phase 2.1: Pre-read, series listing, versioning ===
 router.get('/:id/preread', getPreReadContext);

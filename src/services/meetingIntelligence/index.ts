@@ -71,6 +71,7 @@ export const generateMeetingIntelligence = async (
     assignedTo: a.assignedTo,
     reportTo: a.reportTo,
     decisionMaker: a.decisionMaker,
+    isCarriedForward: Boolean(a.isCarriedForward),
   }));
 
   const linkedTaskIds = agendaItems

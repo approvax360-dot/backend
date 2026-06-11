@@ -157,7 +157,11 @@ const detectRisks = (
   taskMap: Map<string, IntelligenceTaskSnapshot>
 ): DetectedRisk[] => {
   const risks: DetectedRisk[] = [];
-  const actionItems = agendaItems.filter((a) => a.category === 'action_item');
+  // Carried-forward items belong to previous meetings; risks here cover only
+  // items created in this meeting (carried overdue work shows in its own section).
+  const actionItems = agendaItems.filter(
+    (a) => a.category === 'action_item' && !a.isCarriedForward
+  );
   const decisions = agendaItems.filter((a) => a.category === 'decision');
 
   if (actionItems.length === 0 && decisions.length === 0) {
@@ -246,7 +250,10 @@ const suggestCarryForward = (
   agendaItems: IntelligenceAgendaItem[],
   taskMap: Map<string, IntelligenceTaskSnapshot>
 ): CarryForwardSuggestion[] => {
-  const actionItems = agendaItems.filter((a) => a.category === 'action_item');
+  // Only this meeting's own open actions; carried items are already tracked by the series picker
+  const actionItems = agendaItems.filter(
+    (a) => a.category === 'action_item' && !a.isCarriedForward
+  );
   const out: CarryForwardSuggestion[] = [];
 
   for (const a of actionItems) {

@@ -5,6 +5,14 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { createTasksFromMOMActionItems, createDocumentVersionSnapshot } from '../services/documentService';
 import { generateMeetingIntelligence } from '../services/meetingIntelligence';
+import {
+  collectSeriesDocumentIds,
+  fetchAllCarryForwardCandidates,
+  isCarryContainerTitle,
+  parseSessionTaskReviews,
+  resolveInheritedTaskId,
+  type SessionTaskReview,
+} from '../services/carryForwardService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
 import { format } from 'date-fns';
@@ -24,8 +32,18 @@ const computeDisplayNumber = (itemNumber: number, parentItemNumber?: number | nu
 export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { projectId, documentTypeId } = req.params;
-    const { departmentId } = req.query; // Optional department filter
+    const { departmentId, purpose, excludeDocumentId } = req.query as {
+      departmentId?: string;
+      purpose?: string;
+      excludeDocumentId?: string;
+    };
     const userId = req.user!.userId;
+    const isContinuationPicker = purpose === 'continuation';
+
+    if (isContinuationPicker && (!projectId || projectId === 'all')) {
+      res.status(400).json({ error: 'A specific project is required to list previous meetings' });
+      return;
+    }
 
     const where: any = {
       documentTypeId,
@@ -34,6 +52,10 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
     // Only add projectId filter if it's provided and not 'all'
     if (projectId && projectId !== 'all') {
       where.projectId = projectId;
+    }
+
+    if (isContinuationPicker && excludeDocumentId) {
+      where.id = { not: excludeDocumentId };
     }
 
     if (departmentId) {
@@ -274,8 +296,9 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
       }
     }
 
-    // Filter MOM documents based on user access
-    if (isMOMDocumentType) {
+    // Filter MOM documents based on user access (skip for continuation picker — linking
+    // only needs project-scoped meeting list; org access already verified above)
+    if (isMOMDocumentType && !isContinuationPicker) {
       // User can only see MOM documents if they are:
       // 1. Creator
       // 2. Participant (any role: attendee, guest, cc)
@@ -311,6 +334,24 @@ export const getDocumentsByProjectAndType = async (req: AuthRequest, res: Respon
         const { sourceTasks, ...rest } = doc;
         return rest;
       });
+    } else if (isMOMDocumentType && isContinuationPicker) {
+      documents = documents.map((doc: any) => {
+        const { sourceTasks, ...rest } = doc;
+        return rest;
+      });
+    }
+
+    if (isContinuationPicker) {
+      res.json(
+        documents.map((doc: any) => ({
+          id: doc.id,
+          title: doc.title,
+          sequenceNumber: doc.sequenceNumber,
+          meetingDate: doc.meetingDate,
+          status: doc.status,
+        }))
+      );
+      return;
     }
 
     res.json(documents);
@@ -844,43 +885,89 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
       },
     });
 
-    // === Phase 1: Carry-forward action items from previous meeting ===
-    // carryForwardItems: [{ agendaItemId: string, documentId: string }]
-    if (Array.isArray(carryForwardItems) && carryForwardItems.length > 0) {
+    // === Carry-forward open loops from previous meeting(s) ===
+    let effectiveCarryForward = Array.isArray(carryForwardItems) ? carryForwardItems : [];
+    if (effectiveCarryForward.length === 0 && parentMeetingId) {
+      const parentDoc = await prisma.document.findUnique({
+        where: { id: parentMeetingId },
+        select: { pendingCarryForwardItems: true },
+      });
+      if (Array.isArray(parentDoc?.pendingCarryForwardItems)) {
+        effectiveCarryForward = parentDoc!.pendingCarryForwardItems as any[];
+      }
+    }
+
+    if (effectiveCarryForward.length > 0) {
       try {
-        const sourceItemIds = carryForwardItems
-          .map((c: any) => c?.agendaItemId)
-          .filter(Boolean);
+        const sourceItemIds = Array.from(
+          new Set(effectiveCarryForward.map((c: any) => c?.agendaItemId).filter(Boolean))
+        ) as string[];
         if (sourceItemIds.length > 0) {
           const sourceItems = await prisma.agendaItem.findMany({
             where: { id: { in: sourceItemIds } },
           });
 
-          // Append carried-forward items as a new "Carried Forward" agenda block
-          // Group them under one parent for clarity
-          const carryParent = await prisma.agendaItem.create({
-            data: {
-              documentId: document.id,
-              itemNumber: (document.agendaItems?.length || 0) + 1,
-              displayNumber: String((document.agendaItems?.length || 0) + 1),
-              title: 'Carried Forward Items',
-              description: `Pending items from previous meeting${parentMeetingId ? ' (continuation)' : ''}`,
-              category: 'discussion',
-              parentAgendaItemId: null,
-              status: 'open',
-              autoCreateTask: false,
-              followUpRequired: false,
-            },
+          // Dedupe actions by inherited task: the same logical task can be selected
+          // via multiple meetings in the series (original + carried copies).
+          const actionCandidates = await Promise.all(
+            sourceItems
+              .filter((s) => s.category === 'action_item')
+              .map(async (src) => ({
+                src,
+                inheritedTaskId: src.taskId || (await resolveInheritedTaskId(src.id)),
+              }))
+          );
+          const seenActionKeys = new Set<string>();
+          const actionSources = actionCandidates.filter(({ src, inheritedTaskId }) => {
+            const key = inheritedTaskId || src.carriedFromAgendaItemId || src.id;
+            if (seenActionKeys.has(key)) return false;
+            seenActionKeys.add(key);
+            return true;
           });
 
-          await prisma.agendaItem.createMany({
-            data: sourceItems.map((src, idx) => ({
+          // Dedupe topics by their carry-chain root (or own id).
+          const seenTopicKeys = new Set<string>();
+          const topicSources = sourceItems
+            .filter((s) => s.category !== 'action_item')
+            .filter((s) => {
+              const key = s.carriedFromAgendaItemId || s.id;
+              if (seenTopicKeys.has(key)) return false;
+              seenTopicKeys.add(key);
+              return true;
+            });
+
+          let topLevelMax = Math.max(
+            0,
+            ...(document.agendaItems || [])
+              .filter((i) => !i.parentAgendaItemId)
+              .map((i) => i.itemNumber)
+          );
+
+          if (actionSources.length > 0) {
+            const carryParentNumber = topLevelMax + 1;
+            topLevelMax = carryParentNumber;
+            const carryParent = await prisma.agendaItem.create({
+              data: {
+                documentId: document.id,
+                itemNumber: carryParentNumber,
+                displayNumber: String(carryParentNumber),
+                title: 'Carried Forward Items',
+                description: `Open actions from previous meeting${parentMeetingId ? ' (continuation)' : ''}`,
+                category: 'discussion',
+                parentAgendaItemId: null,
+                status: 'open',
+                autoCreateTask: false,
+                followUpRequired: false,
+              },
+            });
+
+            const carryRows = actionSources.map(({ src, inheritedTaskId }, idx) => ({
               documentId: document.id,
               itemNumber: carryParent.itemNumber * 100 + (idx + 1),
               displayNumber: `${carryParent.itemNumber}.${idx + 1}`,
               title: src.title,
               description: src.description,
-              category: 'action_item',
+              category: 'action_item' as const,
               parentAgendaItemId: carryParent.id,
               assignedToId: src.assignedToId,
               reportToId: src.reportToId,
@@ -888,12 +975,36 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
               priority: src.priority,
               status: 'open',
               autoCreateTask: true,
+              taskId: inheritedTaskId,
               followUpRequired: false,
               isCarriedForward: true,
               carriedFromAgendaItemId: src.id,
               carriedFromDocumentId: src.documentId,
-            })),
-          });
+            }));
+            await prisma.agendaItem.createMany({ data: carryRows });
+          }
+
+          for (const src of topicSources) {
+            topLevelMax += 1;
+            const priorNote = src.description ? `${src.description}\n\n` : '';
+            await prisma.agendaItem.create({
+              data: {
+                documentId: document.id,
+                itemNumber: topLevelMax,
+                displayNumber: String(topLevelMax),
+                title: src.title,
+                description: `${priorNote}(Carried forward — not discussed in a prior meeting)`.trim(),
+                category: src.category || 'discussion',
+                parentAgendaItemId: null,
+                status: 'open',
+                autoCreateTask: false,
+                followUpRequired: false,
+                isCarriedForward: true,
+                carriedFromAgendaItemId: src.id,
+                carriedFromDocumentId: src.documentId,
+              },
+            });
+          }
         }
       } catch (carryErr) {
         console.error('Carry-forward import failed (non-fatal):', carryErr);
@@ -2098,6 +2209,7 @@ export const getPreReadContext = async (req: AuthRequest, res: Response): Promis
       where: { id },
       include: {
         participants: { include: { user: { select: { id: true, name: true, email: true } } } },
+        agendaItems: { select: { taskId: true, carriedFromAgendaItemId: true } },
         parentMeeting: {
           select: {
             id: true,
@@ -2116,6 +2228,16 @@ export const getPreReadContext = async (req: AuthRequest, res: Response): Promis
       res.status(404).json({ error: 'Document not found' });
       return;
     }
+
+    // Items already on this meeting's agenda (carried forward) must not repeat in pre-read.
+    const agendaTaskIdSet = new Set(
+      (document.agendaItems || []).map((a) => a.taskId).filter((x): x is string => Boolean(x))
+    );
+    const carriedFromIdSet = new Set(
+      (document.agendaItems || [])
+        .map((a) => a.carriedFromAgendaItemId)
+        .filter((x): x is string => Boolean(x))
+    );
 
     // 1. Last 3 sibling meetings in same series (excluding self)
     let siblings: any[] = [];
@@ -2191,7 +2313,12 @@ export const getPreReadContext = async (req: AuthRequest, res: Response): Promis
             isCompleted: linked?.status === 'completed',
           };
         })
-        .filter((it) => !it.isCompleted);
+        .filter((it) => !it.isCompleted)
+        // Already carried into this meeting's agenda → shown there, not here
+        .filter(
+          (it) =>
+            !(it.taskId && agendaTaskIdSet.has(it.taskId)) && !carriedFromIdSet.has(it.id)
+        );
     }
 
     // 3. Overdue tasks for current participants
@@ -2220,6 +2347,8 @@ export const getPreReadContext = async (req: AuthRequest, res: Response): Promis
         orderBy: { dueDate: 'asc' },
         take: 50,
       });
+      // Tasks already on this agenda (e.g. carried forward) are shown in the agenda, not here
+      overdueTasks = overdueTasks.filter((t) => !agendaTaskIdSet.has(t.id));
     }
 
     // 4. Unresolved comments + changes-requested approvers on parent meeting
@@ -2465,9 +2594,12 @@ export const getMeetingSeries = async (req: AuthRequest, res: Response): Promise
 export const getCarryForwardCandidates = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { documentId } = req.params;
+    const scope = (req.query.scope as string) || 'parent';
+    const excludeDocumentId = req.query.excludeDocumentId as string | undefined;
+
     const document = await prisma.document.findUnique({
       where: { id: documentId },
-      select: { id: true, title: true, meetingDate: true },
+      select: { id: true, title: true, meetingDate: true, meetingSeriesId: true },
     });
 
     if (!document) {
@@ -2475,50 +2607,525 @@ export const getCarryForwardCandidates = async (req: AuthRequest, res: Response)
       return;
     }
 
-    // Pull all action items from this document that are still open
-    const items = await prisma.agendaItem.findMany({
-      where: {
-        documentId,
-        category: 'action_item',
-        status: { in: ['open', 'in_progress'] },
-      },
-      include: {
-        assignedTo: { select: { id: true, name: true, email: true } },
-        reportTo: { select: { id: true, name: true, email: true } },
-        parentAgendaItem: { select: { id: true, title: true, itemNumber: true } },
-      },
-      orderBy: { itemNumber: 'asc' },
+    let sourceDocIds: string[];
+    if (scope === 'series') {
+      sourceDocIds = await collectSeriesDocumentIds(documentId, excludeDocumentId);
+    } else {
+      sourceDocIds = [documentId];
+    }
+
+    const open = await fetchAllCarryForwardCandidates(sourceDocIds, scope === 'series');
+
+    const parentPending = await prisma.document.findUnique({
+      where: { id: documentId },
+      select: { pendingCarryForwardItems: true },
     });
-
-    // Enrich with task status if linked
-    const taskIds = items.map((i) => i.taskId).filter((x): x is string => Boolean(x));
-    const tasks = taskIds.length
-      ? await prisma.task.findMany({
-          where: { id: { in: taskIds } },
-          select: { id: true, status: true, dueDate: true },
-        })
-      : [];
-    const taskMap = new Map(tasks.map((t) => [t.id, t]));
-
-    const enriched = items.map((it) => {
-      const linked = it.taskId ? taskMap.get(it.taskId) : null;
-      return {
-        ...it,
-        linkedTaskStatus: linked?.status || null,
-        isCompleted: linked?.status === 'completed',
-      };
-    });
-
-    // Only return those NOT completed
-    const open = enriched.filter((it) => !it.isCompleted);
 
     res.json({
       sourceDocument: document,
+      scope,
       candidates: open,
+      pendingCarryForwardItems: parentPending?.pendingCarryForwardItems || [],
     });
   } catch (error: any) {
     console.error('Get carry-forward candidates error:', error);
     res.status(500).json({ error: 'Failed to fetch carry-forward candidates' });
+  }
+};
+
+/**
+ * Update meeting lifecycle phase (prepare | live | finalized).
+ */
+export const updateMeetingPhase = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { meetingPhase } = req.body;
+    const allowed = ['prepare', 'live', 'finalized'];
+    if (!allowed.includes(meetingPhase)) {
+      res.status(400).json({ error: 'Invalid meetingPhase. Must be prepare, live, or finalized' });
+      return;
+    }
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const isCreator = document.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isChair = document.chairUserId === req.user!.userId;
+    if (!isCreator && !isAdmin && !isChair) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can change meeting phase' });
+      return;
+    }
+
+    const updated = await prisma.document.update({
+      where: { id },
+      data: {
+        meetingPhase,
+        updatedById: req.user!.userId,
+        ...(meetingPhase === 'finalized' ? { meetingFinishedAt: new Date() } : {}),
+      },
+    });
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update meeting phase error:', error);
+    res.status(500).json({ error: 'Failed to update meeting phase' });
+  }
+};
+
+/**
+ * Patch agenda item fields during live session (discussed flag, notes).
+ */
+export const patchAgendaItemSession = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { itemId } = req.params;
+    const { discussed, discussionNotes } = req.body;
+
+    const item = await prisma.agendaItem.findUnique({
+      where: { id: itemId },
+      include: { document: { select: { id: true, createdById: true, chairUserId: true, meetingPhase: true } } },
+    });
+    if (!item) {
+      res.status(404).json({ error: 'Agenda item not found' });
+      return;
+    }
+
+    const doc = item.document;
+    const isCreator = doc.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isChair = doc.chairUserId === req.user!.userId;
+    if (!isCreator && !isAdmin && !isChair) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can update session notes' });
+      return;
+    }
+
+    const data: { discussedAt?: Date | null; discussionNotes?: string | null } = {};
+    if (discussed !== undefined) {
+      data.discussedAt = discussed ? new Date() : null;
+    }
+    if (discussionNotes !== undefined) {
+      data.discussionNotes = discussionNotes || null;
+    }
+
+    const updated = await prisma.agendaItem.update({
+      where: { id: itemId },
+      data,
+    });
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Patch agenda session error:', error);
+    res.status(500).json({ error: 'Failed to update agenda item' });
+  }
+};
+
+/**
+ * Add a top-level discussion topic during live session.
+ */
+export const createSessionTopic = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { title, description, category = 'discussion' } = req.body;
+
+    if (!title?.trim()) {
+      res.status(400).json({ error: 'title is required' });
+      return;
+    }
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const isCreator = document.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isChair = document.chairUserId === req.user!.userId;
+    if (!isCreator && !isAdmin && !isChair) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can add topics' });
+      return;
+    }
+
+    const topLevel = await prisma.agendaItem.findMany({
+      where: { documentId: id, parentAgendaItemId: null },
+      select: { itemNumber: true },
+    });
+    const nextNumber = topLevel.length > 0 ? Math.max(...topLevel.map((i) => i.itemNumber)) + 1 : 1;
+
+    const allowedCategories = ['discussion', 'decision', 'information'];
+    const itemCategory = allowedCategories.includes(category) ? category : 'discussion';
+
+    const created = await prisma.agendaItem.create({
+      data: {
+        documentId: id,
+        itemNumber: nextNumber,
+        displayNumber: String(nextNumber),
+        title: title.trim(),
+        description: description?.trim() || null,
+        category: itemCategory,
+        parentAgendaItemId: null,
+        status: 'open',
+        autoCreateTask: false,
+        followUpRequired: false,
+      },
+    });
+
+    res.status(201).json(created);
+  } catch (error: any) {
+    console.error('Create session topic error:', error);
+    res.status(500).json({ error: 'Failed to create topic' });
+  }
+};
+
+/**
+ * Live session context: overdue tasks (deduped vs agenda) + saved reviews.
+ */
+export const getSessionContext = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const document = await prisma.document.findUnique({
+      where: { id },
+      include: {
+        participants: { select: { userId: true } },
+        agendaItems: { select: { taskId: true } },
+      },
+    });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const agendaTaskIds = new Set(
+      document.agendaItems.map((a) => a.taskId).filter((x): x is string => Boolean(x))
+    );
+
+    const participantUserIds = document.participants
+      .map((p) => p.userId)
+      .filter((x): x is string => Boolean(x));
+
+    const now = new Date();
+    let overdueTasks: any[] = [];
+    if (participantUserIds.length > 0) {
+      overdueTasks = await prisma.task.findMany({
+        where: {
+          assigneeId: { in: participantUserIds },
+          status: { notIn: ['completed', 'rejected'] },
+          dueDate: { lt: now },
+        },
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          dueDate: true,
+          assignee: { select: { id: true, name: true, email: true } },
+          project: { select: { id: true, name: true } },
+          sourceDocumentId: true,
+        },
+        orderBy: { dueDate: 'asc' },
+        take: 50,
+      });
+    }
+
+    overdueTasks = overdueTasks.filter((t) => !agendaTaskIds.has(t.id));
+
+    const reviews = parseSessionTaskReviews(document.sessionTaskReviews);
+
+    res.json({
+      overdueTasks,
+      sessionTaskReviews: reviews,
+      agendaTaskIds: Array.from(agendaTaskIds),
+    });
+  } catch (error: any) {
+    console.error('Get session context error:', error);
+    res.status(500).json({ error: 'Failed to fetch session context' });
+  }
+};
+
+/**
+ * Save overdue task review checkboxes for this meeting session.
+ */
+export const patchSessionTaskReviews = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { reviews } = req.body as { reviews: SessionTaskReview[] };
+
+    if (!Array.isArray(reviews)) {
+      res.status(400).json({ error: 'reviews array is required' });
+      return;
+    }
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const isCreator = document.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isChair = document.chairUserId === req.user!.userId;
+    if (!isCreator && !isAdmin && !isChair) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can save task reviews' });
+      return;
+    }
+
+    const sanitized: SessionTaskReview[] = reviews
+      .filter((r) => r?.taskId)
+      .map((r) => ({
+        taskId: r.taskId,
+        reviewedAt: r.reviewedAt || new Date().toISOString(),
+        notes: r.notes || null,
+      }));
+
+    const updated = await prisma.document.update({
+      where: { id },
+      data: { sessionTaskReviews: sanitized as any, updatedById: req.user!.userId },
+    });
+
+    res.json({ sessionTaskReviews: parseSessionTaskReviews(updated.sessionTaskReviews) });
+  } catch (error: any) {
+    console.error('Patch session task reviews error:', error);
+    res.status(500).json({
+      error: 'Failed to save task reviews',
+      detail: process.env.NODE_ENV === 'development' ? error?.message : undefined,
+    });
+  }
+};
+
+/**
+ * Add an action item under a discussion block during live session.
+ */
+export const createSessionActionItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { parentAgendaItemId, title, description, assignedToId, reportToId, dueDate, priority } =
+      req.body;
+
+    if (!parentAgendaItemId || !title?.trim()) {
+      res.status(400).json({ error: 'parentAgendaItemId and title are required' });
+      return;
+    }
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const parent = await prisma.agendaItem.findFirst({
+      where: { id: parentAgendaItemId, documentId: id },
+    });
+    if (!parent) {
+      res.status(400).json({ error: 'Parent agenda item not found on this document' });
+      return;
+    }
+
+    const siblings = await prisma.agendaItem.findMany({
+      where: { documentId: id, parentAgendaItemId },
+      select: { itemNumber: true },
+    });
+    const subIndex = siblings.length + 1;
+    const itemNumber = parent.itemNumber * 100 + subIndex;
+
+    const created = await prisma.agendaItem.create({
+      data: {
+        documentId: id,
+        itemNumber,
+        displayNumber: `${parent.itemNumber}.${subIndex}`,
+        title: title.trim(),
+        description: description || null,
+        category: 'action_item',
+        parentAgendaItemId,
+        assignedToId: assignedToId || null,
+        reportToId: reportToId || null,
+        dueDate: dueDate ? new Date(dueDate) : null,
+        priority: priority || null,
+        status: 'open',
+        autoCreateTask: true,
+      },
+      include: {
+        assignedTo: { select: { id: true, name: true, email: true } },
+        reportTo: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    res.status(201).json(created);
+  } catch (error: any) {
+    console.error('Create session action error:', error);
+    res.status(500).json({ error: 'Failed to create action item' });
+  }
+};
+
+export type FinishMeetingWarning = {
+  type: 'undiscussed' | 'empty_notes' | 'incomplete_action' | 'unreviewed_carry';
+  agendaItemId?: string;
+  taskId?: string;
+  title: string;
+  message: string;
+};
+
+function isDiscussableAgendaBlock(item: { category: string; parentAgendaItemId: string | null; title: string }) {
+  return (
+    (item.category === 'discussion' ||
+      item.category === 'decision' ||
+      item.category === 'information') &&
+    !item.parentAgendaItemId &&
+    !isCarryContainerTitle(item.title)
+  );
+}
+
+/**
+ * Finish live meeting: validate, optionally apply AI summary, set phase finalized.
+ */
+export const finishMeeting = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const {
+      force = false,
+      applySummary = true,
+      carryForwardOnFinish,
+    } = req.body || {};
+
+    const document = await prisma.document.findUnique({
+      where: { id },
+      include: {
+        agendaItems: { orderBy: { itemNumber: 'asc' } },
+        participants: { select: { userId: true } },
+      },
+    });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    const isCreator = document.createdById === req.user!.userId;
+    const isAdmin = req.user!.role === 'admin';
+    const isChair = document.chairUserId === req.user!.userId;
+    if (!isCreator && !isAdmin && !isChair) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can finish the meeting' });
+      return;
+    }
+
+    const discussionItems = document.agendaItems.filter(isDiscussableAgendaBlock);
+    const actionItems = document.agendaItems.filter((i) => i.category === 'action_item');
+
+    const warnings: FinishMeetingWarning[] = [];
+    const undiscussedTopics = discussionItems
+      .filter((item) => !item.discussedAt)
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        documentId: item.documentId,
+        candidateType: 'topic' as const,
+      }));
+
+    for (const item of discussionItems) {
+      if (!item.discussedAt) {
+        warnings.push({
+          type: 'undiscussed',
+          agendaItemId: item.id,
+          title: item.title,
+          message: `"${item.title}" was not marked as discussed`,
+        });
+      } else if (!item.discussionNotes?.trim()) {
+        warnings.push({
+          type: 'empty_notes',
+          agendaItemId: item.id,
+          title: item.title,
+          message: `"${item.title}" has no discussion notes`,
+        });
+      }
+    }
+
+    for (const item of actionItems) {
+      if (!item.assignedToId || !item.dueDate || !item.reportToId) {
+        warnings.push({
+          type: 'incomplete_action',
+          agendaItemId: item.id,
+          title: item.title,
+          message: `Action "${item.title}" is missing assignee, due date, or report-to`,
+        });
+      }
+    }
+
+    // Carried-forward action items must be explicitly reviewed (checkbox) in the session.
+    // Carried topics are discussion blocks and already covered by the 'undiscussed' warning.
+    const carriedActions = document.agendaItems.filter(
+      (i) => i.isCarriedForward && i.category === 'action_item'
+    );
+    for (const item of carriedActions) {
+      if (!item.discussedAt) {
+        warnings.push({
+          type: 'unreviewed_carry',
+          agendaItemId: item.id,
+          taskId: item.taskId || undefined,
+          title: item.title,
+          message: `Carried-forward item "${item.title}" was not reviewed in this session`,
+        });
+      }
+    }
+
+    if (warnings.length > 0 && !force) {
+      res.status(409).json({
+        error: 'Meeting has unresolved items',
+        warnings,
+        undiscussedTopics,
+        canForce: true,
+      });
+      return;
+    }
+
+    let pendingCarry: Array<{ agendaItemId: string; documentId: string; candidateType?: string }> | undefined;
+    if (Array.isArray(carryForwardOnFinish)) {
+      pendingCarry = carryForwardOnFinish
+        .filter((c: any) => c?.agendaItemId && c?.documentId)
+        .map((c: any) => ({
+          agendaItemId: c.agendaItemId,
+          documentId: c.documentId,
+          candidateType: c.candidateType || 'topic',
+        }));
+    }
+
+    let intelligence: Awaited<ReturnType<typeof generateMeetingIntelligence>> | null = null;
+    let summaryUpdate: string | undefined;
+    let conclusionUpdate: string | undefined;
+
+    if (applySummary) {
+      intelligence = await generateMeetingIntelligence(id);
+      if (intelligence?.executiveSummary) {
+        const bullets = intelligence.executiveSummary.bullets?.length
+          ? `\n\n${intelligence.executiveSummary.bullets.map((b) => `• ${b}`).join('\n')}`
+          : '';
+        summaryUpdate = `${intelligence.executiveSummary.headline}${bullets}`.trim();
+        if (intelligence.decisions?.length) {
+          conclusionUpdate = `Decisions: ${intelligence.decisions.map((d) => d.decision).join('; ')}`;
+        }
+      }
+    }
+
+    const updated = await prisma.document.update({
+      where: { id },
+      data: {
+        meetingPhase: 'finalized',
+        meetingFinishedAt: new Date(),
+        updatedById: req.user!.userId,
+        ...(summaryUpdate ? { summary: summaryUpdate } : {}),
+        ...(conclusionUpdate ? { conclusion: conclusionUpdate } : {}),
+        ...(pendingCarry !== undefined ? { pendingCarryForwardItems: pendingCarry as any } : {}),
+      },
+    });
+
+    res.json({
+      document: updated,
+      warnings,
+      undiscussedTopics,
+      intelligence,
+    });
+  } catch (error: any) {
+    console.error('Finish meeting error:', error);
+    res.status(500).json({ error: 'Failed to finish meeting' });
   }
 };
 
