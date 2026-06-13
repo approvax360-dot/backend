@@ -243,6 +243,7 @@ model Task {
   recurrenceRule       String? // JSON string with recurrence configuration
   nextRecurrenceDate   DateTime? // When to create the next instance
   parentTaskId         String? // Reference to parent recurring task
+  recurrenceOccurrenceDate DateTime? // Canonical slot date for a recurring child instance
   recurrenceActive     Boolean           @default(true) // Soft delete for recurring tasks
   parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childTasks           Task[]            @relation("RecurringTasks")
@@ -285,6 +286,7 @@ model Task {
 
   @@index([projectId])
   @@index([folderId])
+  @@index([parentTaskId, recurrenceOccurrenceDate])
   @@index([projectId, folderId])
   @@map("tasks")
 }

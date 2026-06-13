@@ -19,6 +19,97 @@ interface RecurrenceRule {
   durationDays?: number; // Task completion duration in days (for recurring tasks)
 }
 
+const WEEKDAY_MAP: Record<string, number> = {
+  MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6, SU: 0,
+};
+
+/** Normalize any date to UTC midnight for consistent comparisons. */
+export const normalizeUtcMidnight = (date: Date): Date => {
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  return new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
+};
+
+/**
+ * Weekly with selected weekdays: advance to the next selected day after current.
+ * - 1 weekday  → once per week (e.g. Mon → next Mon)
+ * - 3 weekdays → each selected day per week (e.g. Mon → Wed → Fri → Mon)
+ */
+const calculateNextWeeklyDate = (
+  normalizedCurrent: Date,
+  interval: number,
+  targetWeekdays: number[]
+): Date => {
+  const sorted = [...new Set(targetWeekdays)].sort((a, b) => a - b);
+
+  for (let i = 1; i <= 7; i++) {
+    const candidate = addDays(normalizedCurrent, i);
+    const dow = candidate.getUTCDay();
+    if (!sorted.includes(dow)) continue;
+
+    if (interval === 1) {
+      return candidate;
+    }
+
+    const weeksDiff = Math.floor(
+      (candidate.getTime() - normalizedCurrent.getTime()) / (7 * 24 * 60 * 60 * 1000)
+    );
+    if (weeksDiff >= interval && weeksDiff % interval === 0) {
+      return candidate;
+    }
+    if (weeksDiff < interval) {
+      return addWeeks(candidate, interval - weeksDiff);
+    }
+  }
+
+  const anchor = addWeeks(normalizedCurrent, interval);
+  for (let i = 0; i < 7; i++) {
+    const candidate = addDays(anchor, i);
+    if (sorted.includes(candidate.getUTCDay())) {
+      return candidate;
+    }
+  }
+
+  return addWeeks(normalizedCurrent, interval);
+};
+
+/**
+ * After processing an occurrence, find the next scheduled date strictly in the future.
+ * Skips missed slots in one step so overdue tasks don't spawn daily instances.
+ */
+export const findNextFutureRecurrenceDate = async (
+  occurrenceDate: Date,
+  recurrenceType: string,
+  rule: RecurrenceRule,
+  organizationId: string | null,
+  afterDate: Date
+): Promise<Date | null> => {
+  const normalizedAfter = normalizeUtcMidnight(afterDate);
+  let candidate = normalizeUtcMidnight(occurrenceDate);
+
+  for (let i = 0; i < 400; i++) {
+    const next = await calculateNextRecurrenceDate(candidate, recurrenceType, rule, organizationId);
+    if (!next) return null;
+
+    const normalizedNext = normalizeUtcMidnight(next);
+    if (normalizedNext > normalizedAfter) {
+      return normalizedNext;
+    }
+
+    if (normalizedNext.getTime() <= candidate.getTime()) {
+      candidate = addDays(candidate, 1);
+    } else {
+      candidate = normalizedNext;
+    }
+  }
+
+  console.warn(
+    `[Recurring Tasks] findNextFutureRecurrenceDate hit iteration limit for ${recurrenceType}`
+  );
+  return null;
+};
+
 /**
  * Parse recurrence rule from JSON string
  */
@@ -48,11 +139,7 @@ export const calculateNextRecurrenceDate = async (
   const interval = rule.interval || 1;
   let nextDate: Date | null = null;
 
-  // Normalize currentDate to UTC midnight for consistency
-  const currentYear = currentDate.getUTCFullYear();
-  const currentMonth = currentDate.getUTCMonth();
-  const currentDay = currentDate.getUTCDate();
-  const normalizedCurrent = new Date(Date.UTC(currentYear, currentMonth, currentDay, 0, 0, 0, 0));
+  const normalizedCurrent = normalizeUtcMidnight(currentDate);
 
   switch (recurrenceType) {
     case 'daily':
@@ -65,153 +152,48 @@ export const calculateNextRecurrenceDate = async (
       break;
 
     case 'weekly':
-      // For weekly, we need to find the next occurrence based on weekdays and interval
       if (rule.weekdays && rule.weekdays.length > 0) {
-        const weekdayMap: { [key: string]: number } = {
-          'MO': 1, 'TU': 2, 'WE': 3, 'TH': 4, 'FR': 5, 'SA': 6, 'SU': 0
-        };
-        
-        // Convert weekday names to numbers
         const targetWeekdays = rule.weekdays
-          .map(w => weekdayMap[w])
-          .filter(w => w !== undefined)
-          .sort((a, b) => a - b);
-        
+          .map((w) => WEEKDAY_MAP[w])
+          .filter((w) => w !== undefined);
+
         if (targetWeekdays.length === 0) {
-          // Fallback if no valid weekdays
           nextDate = addWeeks(normalizedCurrent, interval);
-          break;
-        }
-        
-        // Start searching from the next day
-        let candidateDate = addDays(normalizedCurrent, 1);
-        const currentDayOfWeek = normalizedCurrent.getUTCDay();
-        
-        // Calculate how many weeks we need to advance
-        // Find the first matching weekday in the current week (after today)
-        let firstMatchInCurrentWeek: Date | null = null;
-        for (let i = 1; i <= 7; i++) {
-          const checkDate = addDays(normalizedCurrent, i);
-          const dayOfWeek = checkDate.getUTCDay();
-          if (targetWeekdays.includes(dayOfWeek)) {
-            firstMatchInCurrentWeek = checkDate;
-            break;
-          }
-        }
-        
-        if (firstMatchInCurrentWeek) {
-          // Found a match in current week
-          if (interval === 1) {
-            nextDate = firstMatchInCurrentWeek;
-          } else {
-            // For intervals > 1, we need to find the weekday in the Nth week
-            // Calculate which week we're in relative to a reference point
-            const weeksFromStart = Math.floor(
-              (firstMatchInCurrentWeek.getTime() - normalizedCurrent.getTime()) / (1000 * 60 * 60 * 24 * 7)
-            );
-            
-            if (weeksFromStart < interval) {
-              // Need to advance to the interval-th week
-              const weeksToAdd = interval - weeksFromStart;
-              nextDate = addWeeks(firstMatchInCurrentWeek, weeksToAdd);
-              
-              // Ensure we're on the correct weekday
-              const targetWeekday = targetWeekdays[0]; // Use first weekday as primary
-              const dayOfWeek = nextDate.getUTCDay();
-              const daysToAdjust = (targetWeekday - dayOfWeek + 7) % 7;
-              if (daysToAdjust > 0) {
-                nextDate = addDays(nextDate, daysToAdjust);
-              }
-            } else {
-              nextDate = firstMatchInCurrentWeek;
-            }
-          }
         } else {
-          // No match in current week, search in next interval weeks
-          const maxAttempts = interval * 14; // Enough for any reasonable interval
-          let attempts = 0;
-          
-          while (attempts < maxAttempts) {
-            const dayOfWeek = candidateDate.getUTCDay();
-            
-            if (targetWeekdays.includes(dayOfWeek)) {
-              // Check if this is in the correct interval week
-              const weeksDiff = Math.floor(
-                (candidateDate.getTime() - normalizedCurrent.getTime()) / (1000 * 60 * 60 * 24 * 7)
-              );
-              
-              if (weeksDiff >= interval && weeksDiff % interval === 0) {
-                nextDate = candidateDate;
-                break;
-              }
-            }
-            
-            candidateDate = addDays(candidateDate, 1);
-            attempts++;
-          }
-          
-          // Fallback: if still no match, use interval-based calculation
-          if (!nextDate) {
-            const baseWeek = addWeeks(normalizedCurrent, interval);
-            // Find the first target weekday in that week
-            for (let i = 0; i < 7; i++) {
-              const checkDate = addDays(baseWeek, i);
-              const dayOfWeek = checkDate.getUTCDay();
-              if (targetWeekdays.includes(dayOfWeek)) {
-                nextDate = checkDate;
-                break;
-              }
-            }
-            
-            // Final fallback
-            if (!nextDate) {
-              nextDate = addWeeks(normalizedCurrent, interval);
-            }
-          }
+          nextDate = calculateNextWeeklyDate(normalizedCurrent, interval, targetWeekdays);
         }
       } else {
-        // No weekdays specified, use simple interval-based weekly
         nextDate = addWeeks(normalizedCurrent, interval);
       }
       break;
 
     case 'monthly':
-      // For monthly, we need to handle the day of month correctly
-      
       if (rule.monthlyDay) {
         const targetDay = rule.monthlyDay;
+        const currentYear = normalizedCurrent.getUTCFullYear();
+        const currentMonth = normalizedCurrent.getUTCMonth();
+        const currentDay = normalizedCurrent.getUTCDate();
         let targetYear = currentYear;
         let targetMonth = currentMonth;
-        
-        // Check if target day hasn't passed in current month
-        // If it has passed, advance by interval months
+
         if (currentDay < targetDay) {
-          // Target day is still in current month - use current month if interval is 1
-          // Otherwise, we need to check if we should use current month or advance
           if (interval === 1) {
-            targetMonth = currentMonth; // Use current month
+            targetMonth = currentMonth;
           } else {
-            // For interval > 1, we need to advance by (interval - 1) months
-            // because we're already in the current month
             const advanceDate = addMonths(normalizedCurrent, interval - 1);
             targetYear = advanceDate.getUTCFullYear();
             targetMonth = advanceDate.getUTCMonth();
           }
         } else {
-          // Target day has passed, advance by interval months
           const nextMonthDate = addMonths(normalizedCurrent, interval);
           targetYear = nextMonthDate.getUTCFullYear();
           targetMonth = nextMonthDate.getUTCMonth();
         }
-        
-        // Ensure the day exists in the target month
+
         const daysInMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
         const day = Math.min(targetDay, daysInMonth);
-        
-        // Create date in UTC to avoid timezone issues
         nextDate = new Date(Date.UTC(targetYear, targetMonth, day, 0, 0, 0, 0));
       } else {
-        // No specific day, just add interval months
         nextDate = addMonths(normalizedCurrent, interval);
       }
       break;
@@ -222,13 +204,12 @@ export const calculateNextRecurrenceDate = async (
 
   if (!nextDate) return null;
 
-  // Normalize nextDate to UTC midnight for consistency
-  const nextYear = nextDate.getUTCFullYear();
-  const nextMonth = nextDate.getUTCMonth();
-  const nextDay = nextDate.getUTCDate();
-  const normalizedNext = new Date(Date.UTC(nextYear, nextMonth, nextDay, 0, 0, 0, 0));
+  const normalizedNext = normalizeUtcMidnight(nextDate);
 
-  if (organizationId) {
+  // Only daily recurrence adjusts for working days here.
+  // Weekly/monthly keep canonical calendar dates; processRecurringTasks handles
+  // non-working days at execution time without shifting the stored schedule.
+  if (organizationId && recurrenceType === 'daily') {
     return await adjustDateForRecurrence(normalizedNext, recurrenceType, organizationId);
   }
 
@@ -283,11 +264,11 @@ function getTaskOrganizationId(task: {
  */
 export const createRecurringTaskInstance = async (
   parentTask: Task & {
-    // Creator is optional since we removed it from the include to avoid null errors
     creator?: { id: string; name: string; email: string; organizationId: string | null } | null;
     department?: { organizationId: string | null } | null;
     project?: { organizationId: string | null } | null;
-  }
+  },
+  occurrenceDate: Date
 ): Promise<Task | null> => {
   try {
     // Ensure creatorId exists (should be filtered out before calling this, but double-check)
@@ -304,23 +285,9 @@ export const createRecurringTaskInstance = async (
 
     // Calculate dates for the new instance
     const now = new Date();
-    // Normalize to UTC midnight for consistency
-    const nowYear = now.getUTCFullYear();
-    const nowMonth = now.getUTCMonth();
-    const nowDay = now.getUTCDate();
-    const normalizedNow = new Date(Date.UTC(nowYear, nowMonth, nowDay, 0, 0, 0, 0));
+    const normalizedNow = normalizeUtcMidnight(now);
+    const normalizedOccurrence = normalizeUtcMidnight(occurrenceDate);
 
-    // Keep scheduled date for calculating next recurrence (but don't use as startDate)
-    const scheduledDate = parentTask.nextRecurrenceDate 
-      ? new Date(parentTask.nextRecurrenceDate) 
-      : (parentTask.startDate ? new Date(parentTask.startDate) : normalizedNow);
-    
-    // Normalize scheduledDate to UTC midnight
-    const scheduledYear = scheduledDate.getUTCFullYear();
-    const scheduledMonth = scheduledDate.getUTCMonth();
-    const scheduledDay = scheduledDate.getUTCDate();
-    const normalizedScheduled = new Date(Date.UTC(scheduledYear, scheduledMonth, scheduledDay, 0, 0, 0, 0));
-    
     const baseDueDate = parentTask.dueDate ? new Date(parentTask.dueDate) : null;
 
     // ✅ Use durationDays from recurrence rule if available
@@ -333,8 +300,11 @@ export const createRecurringTaskInstance = async (
     
     // For weekly/monthly/yearly: try to calculate from parent task dates as fallback
     // (Frontend validation should ensure durationDays is provided, but this is a safety net)
-    if (!durationDays && scheduledDate && baseDueDate) {
-      durationDays = Math.ceil((baseDueDate.getTime() - scheduledDate.getTime()) / (1000 * 60 * 60 * 24));
+    if (!durationDays && normalizedOccurrence && baseDueDate && parentTask.startDate) {
+      const parentStart = normalizeUtcMidnight(new Date(parentTask.startDate));
+      durationDays = Math.ceil(
+        (baseDueDate.getTime() - parentStart.getTime()) / (1000 * 60 * 60 * 24)
+      );
     }
     
     // For weekly/monthly/yearly: if still no durationDays, throw error
@@ -375,17 +345,11 @@ export const createRecurringTaskInstance = async (
         folderId: parentTask.folderId,
         startDate: newStartDate,
         dueDate: newDueDate,
-        recurrenceType: parentTask.recurrenceType,
-        recurrenceRule: parentTask.recurrenceRule,
+        recurrenceType: null,
+        recurrenceRule: null,
         parentTaskId: parentTask.id,
-        // Calculate next recurrence date for this new instance (child instances can also recur)
-        // Use scheduled date to calculate next occurrence (not newStartDate)
-        nextRecurrenceDate: await calculateNextRecurrenceDate(
-          normalizedScheduled,
-          parentTask.recurrenceType || 'none',
-          rule,
-          organizationId
-        ),
+        recurrenceOccurrenceDate: normalizedOccurrence,
+        nextRecurrenceDate: null,
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -570,6 +534,63 @@ export const createRecurringTaskInstance = async (
 };
 
 /**
+ * Update parent nextRecurrenceDate while preserving updatedAt.
+ */
+const updateParentSchedule = async (taskId: string, nextRecurrenceDate: Date): Promise<void> => {
+  const currentTask = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { updatedAt: true },
+  });
+
+  await prisma.task.update({
+    where: { id: taskId },
+    data: {
+      nextRecurrenceDate,
+      updatedAt: currentTask?.updatedAt,
+    },
+  });
+};
+
+/**
+ * True if a child instance already exists for this canonical occurrence slot.
+ */
+const instanceExistsForOccurrence = async (
+  parentTaskId: string,
+  occurrenceDate: Date
+): Promise<boolean> => {
+  const normalized = normalizeUtcMidnight(occurrenceDate);
+  const dateEnd = new Date(Date.UTC(
+    normalized.getUTCFullYear(),
+    normalized.getUTCMonth(),
+    normalized.getUTCDate(),
+    23, 59, 59, 999
+  ));
+
+  const existing = await prisma.task.findFirst({
+    where: {
+      parentTaskId,
+      OR: [
+        {
+          recurrenceOccurrenceDate: {
+            gte: normalized,
+            lte: dateEnd,
+          },
+        },
+        {
+          recurrenceOccurrenceDate: null,
+          startDate: {
+            gte: normalized,
+            lte: dateEnd,
+          },
+        },
+      ],
+    },
+  });
+
+  return !!existing;
+};
+
+/**
  * Process all recurring tasks that are due
  * This should be called by a cron job daily
  */
@@ -634,12 +655,7 @@ export const processRecurringTasks = async (): Promise<number> => {
       if (!task.nextRecurrenceDate) {
         return false;
       }
-      const nextDate = new Date(task.nextRecurrenceDate);
-      // Normalize to UTC midnight
-      const nextYear = nextDate.getUTCFullYear();
-      const nextMonth = nextDate.getUTCMonth();
-      const nextDay = nextDate.getUTCDate();
-      const normalizedNext = new Date(Date.UTC(nextYear, nextMonth, nextDay, 0, 0, 0, 0));
+      const normalizedNext = normalizeUtcMidnight(new Date(task.nextRecurrenceDate));
       return normalizedNext <= normalizedNow;
     });
 
@@ -657,187 +673,83 @@ export const processRecurringTasks = async (): Promise<number> => {
           continue;
         }
 
-        // Get organizationId from relations
         const organizationId = getTaskOrganizationId(task as any);
+        const occurrenceDate = normalizeUtcMidnight(
+          task.nextRecurrenceDate ? new Date(task.nextRecurrenceDate) : normalizedNow
+        );
 
-        // ✅ Check if the scheduled date is a working day
-        // Always use the scheduled date (nextRecurrenceDate) to maintain pattern consistency
-        // Even if it's in the past, we should use it (cron should have run earlier)
-        const scheduledDate = task.nextRecurrenceDate 
-          ? new Date(task.nextRecurrenceDate)
-          : normalizedNow;
-        
-        // Normalize to UTC midnight
-        const scheduledYear = scheduledDate.getUTCFullYear();
-        const scheduledMonth = scheduledDate.getUTCMonth();
-        const scheduledDay = scheduledDate.getUTCDate();
-        const normalizedScheduled = new Date(Date.UTC(scheduledYear, scheduledMonth, scheduledDay, 0, 0, 0, 0));
-        
-        // Use scheduled date (maintains pattern even if cron was delayed)
-        const targetDate = normalizedScheduled;
-        
+        // Non-working day: defer creation until the first working day on/after the
+        // canonical occurrence, without mutating the stored schedule date.
+        let readyToCreate = normalizedNow.getTime() >= occurrenceDate.getTime();
         if (organizationId) {
-          const scheduledIsWorkingDay = await isOrganizationWorkingDay(targetDate, organizationId);
-
-          if (!scheduledIsWorkingDay) {
-            const nextWorkingDate = await findNextWorkingDayOnOrAfter(
-              addDays(targetDate, 1),
-              organizationId
-            );
-            
-            if (nextWorkingDate) {
-              const currentTask = await prisma.task.findUnique({
-                where: { id: task.id },
-                select: { updatedAt: true },
-              });
-              
-              await prisma.task.update({
-                where: { id: task.id },
-                data: {
-                  nextRecurrenceDate: nextWorkingDate,
-                  updatedAt: currentTask?.updatedAt, // Preserve original updatedAt
-                },
-              });
-              
-              console.log(`[Recurring Tasks] Task ${task.id} skipped on non-working day ${format(targetDate, 'yyyy-MM-dd')}, rescheduled to ${format(nextWorkingDate, 'yyyy-MM-dd')}`);
-            }
-            
-            skippedCount++;
-            continue; // Skip creating instance on non-working day
-          }
+          const executionDate = (await isOrganizationWorkingDay(occurrenceDate, organizationId))
+            ? occurrenceDate
+            : normalizeUtcMidnight(
+                await findNextWorkingDayOnOrAfter(occurrenceDate, organizationId)
+              );
+          readyToCreate = normalizedNow.getTime() >= executionDate.getTime();
         }
 
-        // Count existing child tasks to check occurrence limit
+        if (!readyToCreate) {
+          skippedCount++;
+          continue;
+        }
+
         const childTasksCount = await prisma.task.count({
           where: { parentTaskId: task.id },
         });
 
         if (!shouldContinueRecurrence(rule, childTasksCount)) {
-          // Recurrence has ended, update parent task
-          // Preserve updatedAt when clearing recurrence
           const currentTask = await prisma.task.findUnique({
             where: { id: task.id },
             select: { updatedAt: true },
           });
-          
+
           await prisma.task.update({
             where: { id: task.id },
             data: {
               recurrenceType: null,
               recurrenceRule: null,
               nextRecurrenceDate: null,
-              updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
+              updatedAt: currentTask?.updatedAt,
             },
           });
           continue;
         }
 
-        // ✅ Check for duplicate instance before creating
-        // Prevent creating multiple instances for the same nextRecurrenceDate
-        const targetDateForDuplicate = task.nextRecurrenceDate || task.startDate;
-        if (targetDateForDuplicate) {
-          const dupDate = new Date(targetDateForDuplicate);
-          // Normalize to UTC midnight
-          const dupYear = dupDate.getUTCFullYear();
-          const dupMonth = dupDate.getUTCMonth();
-          const dupDay = dupDate.getUTCDate();
-          const dateStart = new Date(Date.UTC(dupYear, dupMonth, dupDay, 0, 0, 0, 0));
-          const dateEnd = new Date(Date.UTC(dupYear, dupMonth, dupDay, 23, 59, 59, 999));
-
-          const existingInstance = await prisma.task.findFirst({
-            where: {
-              parentTaskId: task.id,
-              startDate: {
-                gte: dateStart,
-                lte: dateEnd,
-              },
-            },
-          });
-
-          if (existingInstance) {
-            // Get organizationId from relations
-            const organizationId = getTaskOrganizationId(task as any);
-            
-            // Still update nextRecurrenceDate to prevent reprocessing
-            // Use the scheduled date (nextRecurrenceDate) to maintain pattern
-            const baseDate = task.nextRecurrenceDate 
-              ? new Date(task.nextRecurrenceDate)
-              : normalizedNow;
-            
-            // Normalize to UTC midnight
-            const baseYear = baseDate.getUTCFullYear();
-            const baseMonth = baseDate.getUTCMonth();
-            const baseDay = baseDate.getUTCDate();
-            const normalizedBase = new Date(Date.UTC(baseYear, baseMonth, baseDay, 0, 0, 0, 0));
-            
-            const nextDate = await calculateNextRecurrenceDate(
-              normalizedBase,
-              task.recurrenceType || 'none',
-              rule,
-              organizationId
-            );
-            
-            if (nextDate) {
-              const currentTask = await prisma.task.findUnique({
-                where: { id: task.id },
-                select: { updatedAt: true },
-              });
-              
-              await prisma.task.update({
-                where: { id: task.id },
-                data: {
-                  nextRecurrenceDate: nextDate,
-                  updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
-                },
-              });
-            }
-            continue;
+        if (await instanceExistsForOccurrence(task.id, occurrenceDate)) {
+          const futureNext = await findNextFutureRecurrenceDate(
+            occurrenceDate,
+            task.recurrenceType || 'none',
+            rule,
+            organizationId,
+            normalizedNow
+          );
+          if (futureNext) {
+            await updateParentSchedule(task.id, futureNext);
           }
+          continue;
         }
 
-        // Create new instance (only if we reach here, meaning it's a working day)
-        const newTask = await createRecurringTaskInstance(task as any);
+        const newTask = await createRecurringTaskInstance(task as any, occurrenceDate);
 
         if (newTask) {
           createdCount++;
 
-          // Get organizationId from relations
-          const organizationId = getTaskOrganizationId(task as any);
-
-          // Update parent task's next recurrence date
-          // ✅ CRITICAL FIX: Use the scheduledDate (original nextRecurrenceDate) to maintain pattern
-          // Using instanceStartDate (creation date) causes pattern drift
-          const scheduledDate = task.nextRecurrenceDate 
-            ? new Date(task.nextRecurrenceDate)
-            : (task.startDate ? new Date(task.startDate) : new Date());
-          
-          // Normalize to UTC midnight
-          const scheduledYear = scheduledDate.getUTCFullYear();
-          const scheduledMonth = scheduledDate.getUTCMonth();
-          const scheduledDay = scheduledDate.getUTCDate();
-          const normalizedScheduled = new Date(Date.UTC(scheduledYear, scheduledMonth, scheduledDay, 0, 0, 0, 0));
-          
-          const nextDate = await calculateNextRecurrenceDate(
-            normalizedScheduled,
+          const futureNext = await findNextFutureRecurrenceDate(
+            occurrenceDate,
             task.recurrenceType || 'none',
             rule,
-            organizationId
+            organizationId,
+            normalizedNow
           );
 
-          if (nextDate) {
-            // ✅ Preserve original updatedAt when updating system field
-            const currentTask = await prisma.task.findUnique({
-              where: { id: task.id },
-              select: { updatedAt: true },
-            });
-
-            await prisma.task.update({
-              where: { id: task.id },
-              data: {
-                nextRecurrenceDate: nextDate,
-                updatedAt: currentTask?.updatedAt, // ✅ Preserve original updatedAt
-              },
-            });
+          if (futureNext) {
+            await updateParentSchedule(task.id, futureNext);
+          } else {
+            console.warn(
+              `[Recurring Tasks] Could not compute future nextRecurrenceDate for task ${task.id}`
+            );
           }
         }
       } catch (error) {
