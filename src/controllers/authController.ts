@@ -288,6 +288,24 @@ export const login = async (req: Request, res: Response): Promise<void> => {
   }
 };
 
+import { isGoogleAuthEnabled } from '../utils/googleAuth';
+
+// ---------------------------------------------------------------------------
+// Public Google Sign-In config (client ID is public in OAuth flows)
+// ---------------------------------------------------------------------------
+export const googleConfig = async (_req: Request, res: Response): Promise<void> => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const valid =
+    isGoogleAuthEnabled() &&
+    typeof clientId === 'string' &&
+    clientId.endsWith('.apps.googleusercontent.com');
+
+  res.json({
+    enabled: valid,
+    clientId: valid ? clientId : undefined,
+  });
+};
+
 // ---------------------------------------------------------------------------
 // Google login (existing users only)
 // ---------------------------------------------------------------------------
