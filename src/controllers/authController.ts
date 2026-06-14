@@ -8,6 +8,74 @@ import {
   isOpenPublicRegistrationEnabled,
   sendPublicRegistrationDisabled,
 } from '../utils/publicRegistration';
+import { isGoogleAuthEnabled, verifyGoogleIdToken } from '../utils/googleAuth';
+
+type UserWithOrg = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  departmentId: string | null;
+  organizationId: string | null;
+  isSuperAdmin: boolean;
+  active: boolean;
+  googleId: string | null;
+  organization: {
+    id: string;
+    name: string;
+    status: string;
+    plan: string;
+  } | null;
+};
+
+const formatAuthUser = (user: UserWithOrg) => ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  departmentId: user.departmentId,
+  organizationId: user.organizationId || undefined,
+  isSuperAdmin: user.isSuperAdmin || false,
+  active: user.active,
+  organization: user.organization
+    ? {
+        id: user.organization.id,
+        name: user.organization.name,
+        status: user.organization.status,
+        plan: user.organization.plan,
+      }
+    : undefined,
+});
+
+/** Shared org/active checks for password and Google login. Returns an error payload or null. */
+const getLoginBlockReason = (user: UserWithOrg | null): { status: number; body: Record<string, string> } | null => {
+  if (!user || !user.active) {
+    return { status: 401, body: { error: 'Invalid credentials' } };
+  }
+
+  if (user.organizationId && user.organization) {
+    if (user.organization.status === 'suspended') {
+      return {
+        status: 403,
+        body: {
+          error: 'Organization account is suspended',
+          reason: 'Please contact support to reactivate your account',
+        },
+      };
+    }
+    if (user.organization.status === 'cancelled') {
+      return {
+        status: 403,
+        body: {
+          error: 'Organization account has been cancelled',
+          reason: 'Please contact support to restore your account',
+        },
+      };
+    }
+  }
+
+  return null;
+};
 
 // ---------------------------------------------------------------------------
 // Token helpers
@@ -181,37 +249,15 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       },
     });
 
-    // Use a uniform error for any failure so we don't reveal whether the
-    // email exists. We also avoid logging the email itself.
-    const invalidCredentials = () => {
-      res.status(401).json({ error: 'Invalid credentials' });
-    };
-
-    if (!user || !user.active) {
-      invalidCredentials();
+    const blockReason = getLoginBlockReason(user);
+    if (blockReason) {
+      res.status(blockReason.status).json(blockReason.body);
       return;
     }
 
-    if (user.organizationId && user.organization) {
-      if (user.organization.status === 'suspended') {
-        res.status(403).json({
-          error: 'Organization account is suspended',
-          reason: 'Please contact support to reactivate your account',
-        });
-        return;
-      }
-      if (user.organization.status === 'cancelled') {
-        res.status(403).json({
-          error: 'Organization account has been cancelled',
-          reason: 'Please contact support to restore your account',
-        });
-        return;
-      }
-    }
-
-    const { ok, needsRehash } = await verifyPassword(password, user.password);
+    const { ok, needsRehash } = await verifyPassword(password, user!.password);
     if (!ok) {
-      invalidCredentials();
+      res.status(401).json({ error: 'Invalid credentials' });
       return;
     }
 
@@ -222,40 +268,121 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       try {
         const newHash = await hashPassword(password);
         await prisma.user.update({
-          where: { id: user.id },
+          where: { id: user!.id },
           data: { password: newHash },
         });
       } catch (rehashErr) {
-        console.warn('Failed to rehash legacy password for user', user.id, rehashErr);
+        console.warn('Failed to rehash legacy password for user', user!.id, rehashErr);
       }
     }
 
-    const token = await issueToken(user.id);
+    const token = await issueToken(user!.id);
 
     res.json({
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        departmentId: user.departmentId,
-        organizationId: user.organizationId || undefined,
-        isSuperAdmin: user.isSuperAdmin || false,
-        active: user.active,
-        organization: user.organization
-          ? {
-              id: user.organization.id,
-              name: user.organization.name,
-              status: user.organization.status,
-              plan: user.organization.plan,
-            }
-          : undefined,
-      },
+      user: formatAuthUser(user!),
       token,
     });
   } catch (error: any) {
     console.error('Login error:', error);
     res.status(500).json({ error: 'Failed to login' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Google login (existing users only)
+// ---------------------------------------------------------------------------
+export const googleLogin = async (req: Request, res: Response): Promise<void> => {
+  try {
+    if (!isGoogleAuthEnabled()) {
+      res.status(503).json({ error: 'Google sign-in is not configured' });
+      return;
+    }
+
+    const { credential } = req.body;
+    if (!credential || typeof credential !== 'string') {
+      res.status(400).json({ error: 'Google credential is required' });
+      return;
+    }
+
+    let googleUser: Awaited<ReturnType<typeof verifyGoogleIdToken>>;
+    try {
+      googleUser = await verifyGoogleIdToken(credential);
+    } catch (verifyErr) {
+      console.error('Google token verification failed:', verifyErr);
+      res.status(401).json({ error: 'Invalid Google sign-in' });
+      return;
+    }
+
+    if (!googleUser) {
+      res.status(401).json({ error: 'Invalid Google sign-in' });
+      return;
+    }
+
+    if (!googleUser.emailVerified) {
+      res.status(401).json({ error: 'Google email is not verified' });
+      return;
+    }
+
+    const user = await prisma.user.findFirst({
+      where: {
+        email: { equals: googleUser.email, mode: 'insensitive' },
+      },
+      include: {
+        organization: {
+          select: { id: true, name: true, status: true, plan: true },
+        },
+      },
+    });
+
+    if (!user) {
+      res.status(403).json({
+        error: 'No account found for this Google email',
+        message: 'Your administrator must create your account before you can sign in with Google.',
+      });
+      return;
+    }
+
+    const blockReason = getLoginBlockReason(user);
+    if (blockReason) {
+      res.status(blockReason.status).json(blockReason.body);
+      return;
+    }
+
+    if (user.googleId && user.googleId !== googleUser.googleId) {
+      res.status(403).json({ error: 'This account is linked to a different Google account' });
+      return;
+    }
+
+    const existingGoogleUser = await prisma.user.findFirst({
+      where: { googleId: googleUser.googleId },
+      select: { id: true },
+    });
+    if (existingGoogleUser && existingGoogleUser.id !== user.id) {
+      res.status(403).json({ error: 'This Google account is already linked to another user' });
+      return;
+    }
+
+    const linkedUser = user.googleId
+      ? user
+      : await prisma.user.update({
+          where: { id: user.id },
+          data: { googleId: googleUser.googleId },
+          include: {
+            organization: {
+              select: { id: true, name: true, status: true, plan: true },
+            },
+          },
+        });
+
+    const token = await issueToken(linkedUser.id);
+
+    res.json({
+      user: formatAuthUser(linkedUser),
+      token,
+    });
+  } catch (error: any) {
+    console.error('Google login error:', error);
+    res.status(500).json({ error: 'Failed to sign in with Google' });
   }
 };
 
