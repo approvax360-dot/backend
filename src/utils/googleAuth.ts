@@ -7,11 +7,22 @@ export type GoogleTokenPayload = {
   emailVerified: boolean;
 };
 
-export const isGoogleAuthEnabled = (): boolean =>
-  typeof process.env.GOOGLE_CLIENT_ID === 'string' && process.env.GOOGLE_CLIENT_ID.length > 0;
+export const isGoogleAuthEnabled = (): boolean => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  return (
+    typeof clientId === 'string' &&
+    clientId.length > 0 &&
+    clientId.endsWith('.apps.googleusercontent.com')
+  );
+};
+
+export const getGoogleClientId = (): string | undefined => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  return isGoogleAuthEnabled() ? clientId : undefined;
+};
 
 export async function verifyGoogleIdToken(credential: string): Promise<GoogleTokenPayload | null> {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientId = getGoogleClientId();
   if (!clientId) {
     throw new Error('GOOGLE_CLIENT_ID is not configured');
   }

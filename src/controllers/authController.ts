@@ -293,10 +293,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 // ---------------------------------------------------------------------------
 export const googleConfig = async (_req: Request, res: Response): Promise<void> => {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-  const valid =
-    isGoogleAuthEnabled() &&
-    typeof clientId === 'string' &&
-    clientId.endsWith('.apps.googleusercontent.com');
+  const valid = isGoogleAuthEnabled();
 
   res.json({
     enabled: valid,
