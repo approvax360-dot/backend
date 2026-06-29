@@ -1,0 +1,76 @@
+{
+  "runId": "2026-06-29T18-41-28-147Z",
+  "finishedAt": "2026-06-29T18:41:28.622Z",
+  "mode": "fast",
+  "batchSize": 500,
+  "counts": {
+    "total": 6922,
+    "set": 6922,
+    "null": 0
+  },
+  "nullBreakdown": {
+    "cleanPending": 0,
+    "conflict": 0,
+    "orphan": 0
+  },
+  "conflicts": {
+    "creatorVsProject": 0,
+    "sample": []
+  },
+  "checks": [
+    {
+      "name": "Count: total reconciles (set + null === total)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "total=6922 set=6922 null=0"
+    },
+    {
+      "name": "No CLEAN rows left unassigned (backfill complete)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "null breakdown: clean-pending=0 conflict=0 orphan=0"
+    },
+    {
+      "name": "B7 gate: organizationId NULL = 0 (after conflicts+orphans resolved)",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "Integrity scans (#1–#4)",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "SKIPPED — re-run without --fast for full creator/project/parent checks"
+    },
+    {
+      "name": "#5 Task → Reminder (nullOrg count)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#6 Task → Comment (nullOrg count)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#7 Task → Activity (nullOrg count)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    }
+  ],
+  "verdict": "PASS",
+  "readyForB7": true
+}

@@ -26,8 +26,9 @@ import {
   APPROVAL_BUCKET_TTL_MS,
 } from '../services/approvalBucketCount';
 import { cache } from '../utils/cacheProvider';
+import { buildAuthorizedContext } from '../middleware/authorizedContext';
+import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
 import { buildWaitingOnItems } from '../services/waitingOnService';
-import { isNextApprover } from '../utils/approvalUtils';
 import {
   initializeReminder,
 } from '../services/reminderService';
@@ -3746,7 +3747,7 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
 
     const [approvalBucketCount, waitingOnItems, resubmissionCount, remindersCount] =
       await Promise.all([
-        countPendingApprovalBucket(userId),
+        countPendingApprovalBucket(userId, req.user!.organizationId),
         buildWaitingOnItems(userId),
         prisma.task.count({
           where: {
@@ -3779,229 +3780,17 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
 export const getApprovalBucket = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { all } = req.query;
-    const userId = req.user!.userId;
-    const organizationId = req.user!.organizationId;
+    const ctx = buildAuthorizedContext(req);
     const scope = all === 'true' ? 'all' : 'pending';
 
-    // Short-TTL cache: the bucket is an expensive multi-collection aggregation.
-    // Tenant-isolated by org+user; invalidated immediately when the user actions
-    // an item (see invalidateApprovalBucketForUser in approve/reject paths).
-    const cacheKey = approvalBucketListKey(organizationId, userId, scope);
-    const cached = cache.get<any[]>(cacheKey);
+    const cacheKey = approvalBucketListKey(ctx.organizationId, ctx.userId, scope);
+    const cached = cache.get<unknown[]>(cacheKey);
     if (cached !== undefined) {
       res.json(cached);
       return;
     }
 
-    // Build where clause for task approvals
-    const taskWhereClause: any = {
-      approverUserId: userId,
-      task: {
-        // Only show tasks that have been submitted for approval (pending_approval) or completed
-        status: { in: ['pending_approval', 'completed'] },
-      },
-    };
-
-    if (all !== 'true') {
-      taskWhereClause.status = 'pending';
-    }
-
-    // Build where clause for document approvals
-    const documentWhereClause: any = {
-      approverUserId: userId,
-      document: {
-        // Documents in approval workflow (submitted or changes_requested)
-        status: { in: ['submitted', 'changes_requested'] },
-      },
-    };
-
-    if (all !== 'true') {
-      documentWhereClause.status = 'pending';
-    }
-
-    // Build where clause for due date change requests
-    // Only show pending requests where the logged-in user is the task creator (they can approve)
-    const dueDateChangeWhereClause: any = {
-      status: 'pending',
-      task: {
-        creatorId: userId, // Only tasks where user is creator
-      },
-    };
-
-    // Fetch task approvals, document approvals, and due date change requests in parallel
-    const [taskApprovals, documentApprovals, dueDateChangeRequests] = await Promise.all([
-      // Task approvals - include all approvers to check if user is next in line
-      prisma.taskApprover.findMany({
-        where: taskWhereClause,
-      include: {
-        task: {
-          include: {
-            creator: { select: { id: true, name: true, email: true } },
-            assignee: { select: { id: true, name: true, email: true } },
-            department: true,
-              approvers: {
-                orderBy: { levelOrder: 'asc' },
-                select: {
-                  id: true,
-                  levelOrder: true,
-                  status: true,
-                  approverUserId: true,
-                },
-              },
-            _count: {
-              select: {
-                approvers: true,
-                comments: true,
-              },
-            },
-          },
-        },
-        approver: { select: { id: true, name: true, email: true } },
-      },
-      orderBy: { task: { createdAt: 'desc' } },
-      }),
-      // Document approvals - include all approvers to check if user is next in line
-      prisma.documentApprover.findMany({
-        where: documentWhereClause,
-        include: {
-          document: {
-            include: {
-              createdBy: { select: { id: true, name: true, email: true } },
-              department: { select: { id: true, name: true } },
-              approvers: {
-                orderBy: { levelOrder: 'asc' },
-                select: {
-                  id: true,
-                  levelOrder: true,
-                  status: true,
-                  approverUserId: true,
-                },
-              },
-            },
-          },
-          approver: { select: { id: true, name: true, email: true } },
-        },
-        orderBy: { document: { createdAt: 'desc' } },
-      }),
-      // Due date change requests - NEW
-      prisma.dueDateChangeRequest.findMany({
-        where: dueDateChangeWhereClause,
-        include: {
-          task: {
-            include: {
-              creator: { select: { id: true, name: true, email: true } },
-              assignee: { select: { id: true, name: true, email: true } },
-              department: true,
-            },
-          },
-          requestedBy: { select: { id: true, name: true, email: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-    ]);
-
-    // Filter task approvals: only show if user is the next in line (all previous approvers are approved)
-    const filteredTaskApprovals = taskApprovals.filter((approval) => {
-      if (!approval.task || !approval.task.approvers) return false;
-      
-      // Check if user is next in line
-      const isNext = isNextApprover(
-        { levelOrder: approval.levelOrder, status: approval.status },
-        approval.task.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
-      );
-      
-      // Also check if this approval itself is pending (unless 'all' is true)
-      const isPending = all !== 'true' ? approval.status === 'pending' : true;
-      
-      return isNext && isPending;
-    });
-
-    // Filter document approvals: only show if user is the next in line (all previous approvers are approved)
-    const filteredDocumentApprovals = documentApprovals.filter((approval) => {
-      if (!approval.document || !approval.document.approvers) return false;
-      
-      // Check if user is next in line
-      const isNext = isNextApprover(
-        { levelOrder: approval.levelOrder, status: approval.status },
-        approval.document.approvers.map(a => ({ levelOrder: a.levelOrder, status: a.status }))
-      );
-      
-      // Also check if this approval itself is pending (unless 'all' is true)
-      const isPending = all !== 'true' ? approval.status === 'pending' : true;
-      
-      return isNext && isPending;
-    });
-
-    // Transform task approvals
-    const taskItems = filteredTaskApprovals
-      .filter((approval) => approval.task !== null)
-      .map((approval) => ({
-        id: approval.id,
-        type: 'task' as const,
-        status: approval.status,
-        levelOrder: approval.levelOrder,
-        actionAt: approval.actionAt,
-        task: approval.task,
-        approver: approval.approver,
-      }));
-
-    // Transform document approvals
-    const documentItems = filteredDocumentApprovals
-      .filter((approval) => approval.document !== null)
-      .map((approval) => ({
-        id: approval.id,
-        type: 'document' as const,
-        status: approval.status,
-        levelOrder: approval.levelOrder,
-        actionAt: approval.actionAt,
-        document: approval.document,
-        approver: approval.approver,
-      }));
-
-    // Transform due date change requests - NEW
-    const dueDateChangeItems = dueDateChangeRequests
-      .filter((request) => {
-        // Ensure task exists and has required fields
-        if (!request.task || !request.task.id) {
-          console.warn('[ApprovalBucket] Due date change request missing task:', request.id);
-          return false;
-        }
-        return true;
-      })
-      .map((request) => ({
-        id: request.id,
-        type: 'due_date_change' as const,
-        status: request.status,
-        levelOrder: null, // No level order for due date change requests
-        actionAt: request.reviewedAt,
-        task: request.task, // Task should always be present due to filter above
-        dueDateChangeRequest: {
-          id: request.id,
-          newDueDate: request.newDueDate,
-          reason: request.reason,
-          requestedBy: request.requestedBy,
-          requestedDate: request.requestedDate,
-          status: request.status,
-        },
-      }));
-
-    // Combine all approvals and sort by creation date (most recent first)
-    const allApprovals = [...taskItems, ...documentItems, ...dueDateChangeItems].sort((a, b) => {
-      const aDate = a.type === 'task' 
-        ? new Date(a.task?.createdAt || 0).getTime()
-        : a.type === 'document'
-        ? new Date(a.document?.createdAt || 0).getTime()
-        : new Date(a.dueDateChangeRequest?.requestedDate || 0).getTime();
-        
-      const bDate = b.type === 'task'
-        ? new Date(b.task?.createdAt || 0).getTime()
-        : b.type === 'document'
-        ? new Date(b.document?.createdAt || 0).getTime()
-        : new Date(b.dueDateChangeRequest?.requestedDate || 0).getTime();
-        
-      return bDate - aDate; // Descending order
-    });
-
+    const allApprovals = await approvalAttentionProvider.getLegacyBucket(ctx, scope);
     cache.set(cacheKey, allApprovals, APPROVAL_BUCKET_TTL_MS);
     res.json(allApprovals);
   } catch (error: any) {

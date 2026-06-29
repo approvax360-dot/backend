@@ -7,6 +7,7 @@ import {
 } from './organizationFilter';
 import { buildTaskAccessFilter } from './taskAccessFilter';
 import { getQueryMode } from './featureFlags';
+import { utcDayBounds, utcMonthStart } from '../information/utils/dueDateAttention';
 
 export const isQueryParamTrue = (value: unknown): boolean => {
   if (value === true || value === 'true') return true;
@@ -29,6 +30,10 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
     showParentRecurringOnly,
     showChildTasksOnly,
     showPendingRemindersOnly,
+    showNeedsAttentionOnly,
+    showCompletedThisMonthOnly,
+    dueDateFrom,
+    dueDateTo,
     search,
     meMode,
   } = req.query;
@@ -159,6 +164,19 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
     });
   }
 
+  if (dueDateFrom || dueDateTo) {
+    const dueDateFilter: Record<string, unknown> = {};
+    if (dueDateFrom && typeof dueDateFrom === 'string') {
+      dueDateFilter.gte = new Date(`${dueDateFrom}T00:00:00.000Z`);
+    }
+    if (dueDateTo && typeof dueDateTo === 'string') {
+      dueDateFilter.lte = new Date(`${dueDateTo}T23:59:59.999Z`);
+    }
+    if (Object.keys(dueDateFilter).length > 0) {
+      additionalFilters.push({ dueDate: dueDateFilter });
+    }
+  }
+
   if (isQueryParamTrue(showPendingRemindersOnly)) {
     additionalFilters.push({
       AND: [
@@ -166,6 +184,38 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
         { reminderType: { not: null } },
         { lastReminderSentAt: { not: null } },
         { reminderAcknowledgedAt: null },
+      ],
+    });
+  }
+
+  if (isQueryParamTrue(showCompletedThisMonthOnly)) {
+    const monthStart = utcMonthStart();
+    delete where.status;
+    additionalFilters.push({
+      AND: [{ status: 'completed' }, { updatedAt: { gte: monthStart } }],
+    });
+  }
+
+  if (isQueryParamTrue(showNeedsAttentionOnly)) {
+    const { todayStart, todayEnd } = utcDayBounds();
+    const activeNotCompleted = { status: { notIn: ['completed', 'approved'] } };
+    additionalFilters.push({
+      OR: [
+        { status: 'overdue' },
+        { status: 'pending_approval' },
+        {
+          requiresResubmission: true,
+          status: { in: ['changes_requested', 'rejected'] },
+        },
+        {
+          AND: [
+            { dueDate: { gte: todayStart, lte: todayEnd } },
+            activeNotCompleted,
+          ],
+        },
+        {
+          AND: [{ dueDate: { lt: todayStart } }, activeNotCompleted],
+        },
       ],
     });
   }

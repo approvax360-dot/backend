@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
+import { isNextApprover } from '../utils/approvalUtils';
 
 // Helper to build user-specific task filter
 const buildUserTaskFilter = (userId: string) => ({
@@ -10,17 +11,6 @@ const buildUserTaskFilter = (userId: string) => ({
     { creatorId: userId },
   ],
 });
-
-/**
- * Helper function to check if a user is the next approver in line
- * (i.e., all previous approvers with lower levelOrder have status 'approved')
- */
-const isNextApprover = (userApproval: { levelOrder: number; status: string }, allApprovers: Array<{ levelOrder: number; status: string }>): boolean => {
-  const previousApprovers = allApprovers.filter(
-    (a) => a.levelOrder < userApproval.levelOrder
-  );
-  return previousApprovers.every((a) => a.status === 'approved');
-};
 
 /**
  * GET /api/user-dashboard/sla-summary

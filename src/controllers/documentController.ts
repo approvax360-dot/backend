@@ -14,6 +14,7 @@ import {
   type SessionTaskReview,
 } from '../services/carryForwardService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
+import { invalidateApprovalBucketForUser } from '../services/approvalBucketCount';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
 import { format } from 'date-fns';
 
@@ -1878,6 +1879,7 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
       },
     });
 
+    invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
     res.json(updated);
   } catch (error: any) {
     console.error('Approve document error:', error);

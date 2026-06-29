@@ -91,6 +91,82 @@ describe('Approval Flow Integration Tests', () => {
     expect(Array.isArray(response.body)).toBe(true);
   });
 
+  test('GET /api/approvals/count returns numeric count', async () => {
+    const response = await request(app)
+      .get('/api/approvals/count')
+      .set('Authorization', `Bearer ${creatorToken}`);
+
+    expect(response.status).toBe(200);
+    expect(typeof response.body.count).toBe('number');
+  });
+
+  test('GET /api/approvals/pending returns paged DTO', async () => {
+    const response = await request(app)
+      .get('/api/approvals/pending')
+      .query({ limit: 20 })
+      .set('Authorization', `Bearer ${creatorToken}`);
+
+    expect(response.status).toBe(200);
+    expect(Array.isArray(response.body.items)).toBe(true);
+    expect(response.body).toHaveProperty('needsAttention');
+    expect(response.body).toHaveProperty('nextCursor');
+    expect(response.body.items.length).toBeLessThanOrEqual(20);
+  });
+
+  test('GET /api/tasks/summary returns TaskSummary page DTO', async () => {
+    const response = await request(app)
+      .get('/api/tasks/summary')
+      .query({ page: 1, pageSize: 50 })
+      .set('Authorization', `Bearer ${creatorToken}`);
+
+    expect(response.status).toBe(200);
+    expect(Array.isArray(response.body.items)).toBe(true);
+    expect(response.body).toHaveProperty('total');
+    expect(response.body).toHaveProperty('nextCursor');
+    if (response.body.items.length > 0) {
+      const item = response.body.items[0];
+      expect(item).toHaveProperty('dueDateUrgency');
+      expect(item).toHaveProperty('dueDateLabel');
+      expect(item).toHaveProperty('counts');
+      expect(item).not.toHaveProperty('subtasks');
+      expect(item).not.toHaveProperty('description');
+    }
+  });
+
+  test('GET /api/tasks/:id/workspace returns TaskWorkspace P0 DTO', async () => {
+    const response = await request(app)
+      .get(`/api/tasks/${taskId}/workspace`)
+      .set('Authorization', `Bearer ${creatorToken}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toHaveProperty('id', taskId);
+    expect(response.body).toHaveProperty('title');
+    expect(response.body).toHaveProperty('actions');
+    expect(response.body.actions).toHaveProperty('canApprove');
+    expect(response.body.actions).toHaveProperty('primaryAction');
+    expect(response.body).toHaveProperty('workflow');
+    expect(Array.isArray(response.body.workflow.steps)).toBe(true);
+    expect(response.body).toHaveProperty('checklist');
+    expect(response.body.checklist).toHaveProperty('total');
+    expect(response.body.checklist).toHaveProperty('completed');
+    expect(response.body).toHaveProperty('flags');
+    expect(response.body).not.toHaveProperty('description');
+    expect(response.body).not.toHaveProperty('comments');
+  });
+
+  test('GET /api/workspace/focus returns focus counts DTO', async () => {
+    const response = await request(app)
+      .get('/api/workspace/focus')
+      .set('Authorization', `Bearer ${creatorToken}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toHaveProperty('needsAttention');
+    expect(response.body).toHaveProperty('dueToday');
+    expect(response.body).toHaveProperty('overdue');
+    expect(response.body).toHaveProperty('inProgress');
+    expect(response.body).toHaveProperty('completedThisMonth');
+  });
+
   test('Create task with predefined template', async () => {
     // Get Accounts department
     const deptsRes = await request(app)

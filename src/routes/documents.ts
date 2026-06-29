@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
+import { tenantPipeline } from '../middleware/authPipeline';
 import {
   getFoldersByProject,
   getFolderById,
@@ -71,7 +72,7 @@ router.get('/:id', getDocumentById);
 router.post('/', createDocument);
 router.put('/:id', updateDocument);
 router.post('/:id/submit', submitDocument);
-router.post('/:id/approve', approveDocument);
+router.post('/:id/approve', ...tenantPipeline, approveDocument);
 router.post('/:id/generate-tasks', generateTasksForDocument);
 router.post('/:id/comments', addDocumentComment);
 router.get('/:documentId/invitation', getInvitationDetails);

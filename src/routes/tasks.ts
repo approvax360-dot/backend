@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { authenticate } from '../middleware/auth';
 import { requireFeature } from '../middleware/featureAccess';
+import { tenantPipeline } from '../middleware/authPipeline';
 import {
   createTask,
   getTasks,
@@ -49,6 +50,8 @@ import {
   reviewSubtasks,
   cleanupDuplicateInstances,
 } from '../controllers/taskController';
+import { getTaskSummary } from '../controllers/taskSummaryController';
+import { getTaskWorkspace } from '../controllers/taskWorkspaceController';
 import {
   getChecklistItems,
   createChecklistItem,
@@ -124,8 +127,9 @@ const excelUpload = multer({
 });
 
 router.get('/counts', getTaskCounts);
+router.get('/summary', ...tenantPipeline, getTaskSummary);
 router.get('/reminder-diagnostics', getReminderDiagnostics);
-router.get('/approval/bucket', requireFeature('approval_bucket'), getApprovalBucket);
+router.get('/approval/bucket', requireFeature('approval_bucket'), ...tenantPipeline, getApprovalBucket);
 // Approval Management Routes (Admin only)
 router.get('/admin/approval-management', getTasksNeedingApprovalManagement);
 router.post('/admin/replace-user-tasks', replaceUserInTasks);
@@ -146,6 +150,7 @@ router.post('/:id/recurring/soft-delete', softDeleteRecurringTask); // Admin-onl
 router.post('/:id/recurring/restore', restoreRecurringTask); // Admin-only: Restore soft-deleted recurring task
 router.get('/', getTasks);
 // Specific routes must come before /:id route
+router.get('/:id/workspace', ...tenantPipeline, getTaskWorkspace);
 router.get('/:id/timeline', getTaskTimeline);
 router.get('/:id/approvers', getTaskApprovers);
 router.post('/:id/approvers', addOrOverrideApprovers);
@@ -167,8 +172,8 @@ router.patch('/:id', updateTask); // General task update (dates, assignee, etc.)
 router.post('/:id/forward', forwardTask);
 router.post('/:id/complete', completeTask);
 router.post('/:id/review-subtasks', reviewSubtasks);
-router.post('/:id/approve', approveTask);
-router.post('/:id/reject', rejectTask);
+router.post('/:id/approve', ...tenantPipeline, approveTask);
+router.post('/:id/reject', ...tenantPipeline, rejectTask);
 router.post('/:id/resubmit', resubmitTask);
 router.post('/:id/duplicate', duplicateTask);
 router.post('/:id/comments', addComment);
@@ -179,8 +184,8 @@ router.put('/:id/reminder-settings', updateReminderSettings);
 // Due date change request routes
 router.post('/:id/request-due-date-change', requestDueDateChange);
 router.get('/:id/due-date-change-requests', getDueDateChangeRequests);
-router.post('/:id/due-date-change-requests/:requestId/approve', approveDueDateChangeRequest);
-router.post('/:id/due-date-change-requests/:requestId/reject', rejectDueDateChangeRequest);
+router.post('/:id/due-date-change-requests/:requestId/approve', ...tenantPipeline, approveDueDateChangeRequest);
+router.post('/:id/due-date-change-requests/:requestId/reject', ...tenantPipeline, rejectDueDateChangeRequest);
 router.post('/import', excelUpload.single('file'), importTasks);
 router.post('/:id/attachments', upload.single('file'), uploadAttachment);
 router.post('/:taskId/attachments', upload.single('file'), uploadAttachment); // Alternative route format
