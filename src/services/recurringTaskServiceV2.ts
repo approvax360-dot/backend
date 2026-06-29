@@ -348,6 +348,7 @@ export async function createRecurringTaskInstance(
         title: parentTask.title,
         description: parentTask.description,
         creatorId: parentTask.creatorId,
+        organizationId: organizationId, // Track B dual-write (inherit from parent)
         assigneeId: parentTask.assigneeId,
         assigneeType: parentTask.assigneeType,
         departmentId: parentTask.departmentId,

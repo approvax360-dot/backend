@@ -4,6 +4,7 @@ dotenv.config();
 
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import swaggerUi from 'swagger-ui-express';
@@ -274,6 +275,11 @@ app.use(
     crossOriginEmbedderPolicy: false,
   })
 );
+
+// Gzip/deflate response compression. Dramatically shrinks JSON dashboard/list
+// payloads (70-90% smaller) at negligible CPU cost. Socket.IO traffic is
+// excluded above, so this only affects HTTP API responses.
+app.use(compression());
 
 // Rate limiting - More generous limits for task management app
 // Skip rate limiting for OPTIONS requests

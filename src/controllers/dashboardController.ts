@@ -5,10 +5,24 @@ import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/or
 import { buildTaskAccessFilter } from '../utils/taskAccessFilter';
 import { subDays, startOfDay, endOfDay } from 'date-fns';
 import { Task, TaskApprover, Comment, Department } from '@prisma/client';
+import { cache, buildCacheKey } from '../utils/cacheProvider';
+
+// Dashboards recompute many aggregations live; cache the assembled response for
+// a short window (DATA_ACCESS_STANDARDS §8/§9 — dashboards 30-60s). Keyed by
+// org + user (+ role) so tenant isolation and per-user scoping are preserved.
+const DASHBOARD_CACHE_TTL = 30 * 1000;
 
 export const getDashboardStats = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+
+    const cacheKey = buildCacheKey('dashboard-stats', req.user!.organizationId, userId);
+    const cached = cache.get<any>(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
     const orgUserIds = await getOrganizationUserIds(req);
     
     // Build task filter - if user has organization, only show tasks from users in same org
@@ -203,12 +217,15 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
       }),
     };
 
-    res.json({
+    const result = {
       myTasks,
       approvalBucketCount,
       overdueTasks,
       taskCounts,
-    });
+    };
+
+    cache.set(cacheKey, result, DASHBOARD_CACHE_TTL);
+    res.json(result);
   } catch (error: any) {
     console.error('Get dashboard stats error:', error);
     res.status(500).json({ error: 'Failed to fetch dashboard stats' });
@@ -225,7 +242,16 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
       res.status(403).json({ error: 'Access denied: Admin or HOD role required' });
       return;
     }
-    
+
+    // Cache key includes role + userId because HOD results are scoped to the
+    // requester's department/team, while admin results are org-wide.
+    const cacheKey = buildCacheKey('admin-dashboard-stats', req.user!.organizationId, role, userId);
+    const cachedAdmin = cache.get<any>(cacheKey);
+    if (cachedAdmin) {
+      res.json(cachedAdmin);
+      return;
+    }
+
     console.log('[Admin Dashboard] Step 1: Getting org user IDs...');
     const orgUserIds = await getOrganizationUserIds(req);
     console.log('[Admin Dashboard] Step 2: Building org task filter...', { orgUserIdsCount: orgUserIds.length });
@@ -811,7 +837,7 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
       .sort((a, b) => b.rate - a.rate)
       .slice(0, 5);
 
-    res.json({
+    const result = {
       metrics: {
         totalTasks,
         overdueTasks: overdueTasks.length,
@@ -851,7 +877,10 @@ export const getAdminDashboardStats = async (req: AuthRequest, res: Response): P
         },
         topDepartments,
       },
-    });
+    };
+
+    cache.set(cacheKey, result, DASHBOARD_CACHE_TTL);
+    res.json(result);
   } catch (error: any) {
     console.error('[Admin Dashboard] FATAL ERROR:', error);
     console.error('[Admin Dashboard] Error name:', error?.name);

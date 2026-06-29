@@ -109,8 +109,25 @@ export const createTaskFromActionItem = async (
   // Get document with department info
   const docWithDept = await prisma.document.findUnique({
     where: { id: document.id },
-    select: { departmentId: true, projectId: true },
+    select: {
+      departmentId: true,
+      projectId: true,
+      // Track B dual-write: derive tenant scope (project org preferred, per blueprint).
+      project: { select: { organizationId: true } },
+      department: { select: { organizationId: true } },
+    },
   });
+
+  // Resolve org: project → department → creating user (fallback).
+  let resolvedOrganizationId: string | null =
+    docWithDept?.project?.organizationId ?? docWithDept?.department?.organizationId ?? null;
+  if (!resolvedOrganizationId) {
+    const creator = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { organizationId: true },
+    });
+    resolvedOrganizationId = creator?.organizationId ?? null;
+  }
 
   // Parse due date
   let parsedDueDate: Date | null = null;
@@ -127,6 +144,7 @@ export const createTaskFromActionItem = async (
       title: agendaItem.title,
       description: `Action item from MOM: ${document.title}\n\n${agendaItem.description || ''}`,
       creatorId: userId,
+      organizationId: resolvedOrganizationId, // Track B dual-write
       assigneeId: agendaItem.assignedToId,
       dueDate: parsedDueDate,
       startDate: document.meetingDate || new Date(),
@@ -154,6 +172,7 @@ export const createTaskFromActionItem = async (
       await prisma.taskApprover.create({
         data: {
           taskId: task.id,
+          organizationId: resolvedOrganizationId, // Track B dual-write
           levelOrder: 1,
           approverUserId: agendaItem.reportToId,
           status: 'pending',

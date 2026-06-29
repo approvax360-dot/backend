@@ -19,7 +19,13 @@ import {
   parseRecurrenceRule,
   processRecurringTasks,
 } from '../services/recurringTaskService';
-import { countPendingApprovalBucket } from '../services/approvalBucketCount';
+import {
+  countPendingApprovalBucket,
+  approvalBucketListKey,
+  invalidateApprovalBucketForUser,
+  APPROVAL_BUCKET_TTL_MS,
+} from '../services/approvalBucketCount';
+import { cache } from '../utils/cacheProvider';
 import { buildWaitingOnItems } from '../services/waitingOnService';
 import { isNextApprover } from '../utils/approvalUtils';
 import {
@@ -43,6 +49,8 @@ import fs from 'fs/promises';
 import ExcelJS from 'exceljs';
 import { uploadBufferToCloudinary } from '../utils/cloudinary';
 import { sheetToJson } from '../utils/excelUtils';
+import { buildTaskListWhere } from '../utils/taskListQuery';
+import { generateTasksExport } from '../services/taskExportService';
 
 // Helper function to safely convert query parameter to boolean
 const isQueryParamTrue = (value: any): boolean => {
@@ -393,6 +401,8 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         title,
         description,
         creatorId: req.user!.userId,
+        // Track B dual-write: stamp tenant scope at creation (from the creator's org).
+        organizationId: req.user!.organizationId ?? null,
         assigneeId,
         assigneeType,
         departmentId,
@@ -554,247 +564,14 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { status, assigneeId, creatorId, projectId, folderId, departmentId, page, pageSize, showOverdueOnly, showParentRecurringOnly, showChildTasksOnly, showPendingRemindersOnly, search, meMode } = req.query;
+    const { page, pageSize } = req.query;
 
     // Parse pagination params
     const pageNum = parseInt(page as string, 10) || 1;
     const pageSizeNum = Math.min(parseInt(pageSize as string, 10) || 50, 100); // Default 50, max 100
     const skip = (pageNum - 1) * pageSizeNum;
 
-    // Build role-based access filter
-    const accessFilter = await buildTaskAccessFilter(req);
-
-    const where: any = {};
-    
-    // Handle status filter - exclude 'completed' by default unless explicitly requested
-    // This ensures pagination shows full 50 tasks when completed are hidden
-    if (status) {
-      if (Array.isArray(status)) {
-        // Convert to string array and filter
-        const statusArray = status.map(s => String(s)).filter(s => s !== '');
-        // If array includes 'completed', use as-is; otherwise filter it out
-        if (statusArray.includes('completed')) {
-          where.status = { in: statusArray };
-        } else {
-          // Filter out 'completed' from the array
-          const filteredStatus = statusArray.filter((s: string) => s !== 'completed');
-          where.status = filteredStatus.length > 0 ? { in: filteredStatus } : { not: 'completed' };
-        }
-      } else {
-        // Single status value - convert to string
-        const statusStr = String(status);
-        if (statusStr === 'completed') {
-          where.status = statusStr;
-        } else {
-          // Use the status as-is (it's not 'completed')
-          where.status = statusStr;
-        }
-      }
-    } else {
-      // No status filter - exclude completed by default
-      where.status = { not: 'completed' };
-    }
-    
-    if (assigneeId) {
-      if (Array.isArray(assigneeId)) {
-        const ids = assigneeId.map(String).filter(Boolean);
-        if (ids.length > 0) where.assigneeId = { in: ids };
-      } else {
-        where.assigneeId = assigneeId;
-      }
-    }
-    if (creatorId) where.creatorId = creatorId;
-    if (projectId) where.projectId = projectId;
-    if (folderId) where.folderId = folderId;
-    if (departmentId) {
-      if (Array.isArray(departmentId)) {
-        const ids = departmentId.map(String).filter(Boolean);
-        if (ids.length > 0) where.departmentId = { in: ids };
-      } else {
-        where.departmentId = departmentId;
-      }
-    }
-
-    // Initialize AND array for complex filters
-    const additionalFilters: any[] = [];
-
-    // Me Mode: only tasks assigned to the current user (assigneeId === me).
-    // Intentionally excludes tasks you created but assigned to someone else — those are "theirs", not "mine".
-    if (isQueryParamTrue(meMode) && req.user?.userId) {
-      const myId = req.user.userId;
-
-      let requestedAssigneeIds: string[] = [];
-      if (assigneeId) {
-        if (Array.isArray(assigneeId)) {
-          requestedAssigneeIds = assigneeId.map((a) => String(a)).filter(Boolean);
-        } else {
-          requestedAssigneeIds = [String(assigneeId)];
-        }
-      }
-      const requestedCreatorId = creatorId ? String(creatorId) : null;
-
-      const viewingSomeoneElseAsAssignee =
-        requestedAssigneeIds.length > 0 && !requestedAssigneeIds.every((id) => id === myId);
-      const viewingSomeoneElseAsCreator =
-        requestedCreatorId !== null && requestedCreatorId !== myId;
-
-      if (!viewingSomeoneElseAsAssignee && !viewingSomeoneElseAsCreator) {
-        delete where.creatorId;
-        where.assigneeId = myId;
-      }
-      // If the client explicitly filters by another user's assignee/creator, keep that filter and ignore meMode.
-    }
-
-    // Handle search query - search in title, description, and assignee name
-    if (search && typeof search === 'string' && search.trim().length > 0) {
-      const searchTerm = search.trim();
-      // Get user IDs that match the search term (by name or email)
-      const matchingUsers = await prisma.user.findMany({
-        where: {
-          organizationId: req.user?.organizationId || undefined,
-          OR: [
-            { name: { contains: searchTerm, mode: 'insensitive' } },
-            { email: { contains: searchTerm, mode: 'insensitive' } },
-          ],
-        },
-        select: { id: true },
-      });
-      const matchingUserIds = matchingUsers.map(u => u.id);
-
-      // Add search filter - search in title, description, or assignee
-      additionalFilters.push({
-        OR: [
-          { title: { contains: searchTerm, mode: 'insensitive' } },
-          { description: { contains: searchTerm, mode: 'insensitive' } },
-          ...(matchingUserIds.length > 0 ? [{ assigneeId: { in: matchingUserIds } }] : []),
-        ],
-      });
-    }
-
-    // Handle overdue filter - include tasks that are overdue OR have overdue subtasks
-    if (isQueryParamTrue(showOverdueOnly)) {
-      const now = new Date();
-      const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
-      additionalFilters.push({
-        OR: [
-          { status: 'overdue' },
-          // Include parent tasks that have at least one overdue subtask (due date passed, not completed)
-          {
-            subtasks: {
-              some: {
-                dueDate: { lt: todayStart },
-                status: { not: 'completed' }
-              }
-            }
-          }
-        ]
-      });
-    }
-
-    // Handle parent recurring tasks filter - simple database filter
-    // Frontend shows "P" badge if: recurrenceType && recurrenceType !== 'none' && parentTaskId === null
-    // We need to ensure recurrenceType is not null AND not 'none'
-    if (isQueryParamTrue(showParentRecurringOnly)) {
-      additionalFilters.push({
-        AND: [
-          // Mongo optional fields can be null OR not set
-          { OR: [{ parentTaskId: null }, { parentTaskId: { isSet: false } }] },
-          { recurrenceType: { not: null } },
-          { recurrenceType: { not: 'none' } },
-        ],
-      });
-    }
-
-    // Handle child tasks filter - filter tasks that have a parentTaskId (are child instances)
-    if (isQueryParamTrue(showChildTasksOnly)) {
-      additionalFilters.push({
-        AND: [
-          { parentTaskId: { not: null } },
-          { parentTaskId: { isSet: true } },
-        ],
-      });
-    }
-
-    // Handle pending reminders filter - show tasks with pending reminders (bell icon)
-    // A reminder is pending if: reminderType is not 'none', lastReminderSentAt exists, and reminderAcknowledgedAt is null
-    if (isQueryParamTrue(showPendingRemindersOnly)) {
-      additionalFilters.push({
-        AND: [
-          { reminderType: { not: 'none' } },
-          { reminderType: { not: null } },
-          { lastReminderSentAt: { not: null } },
-          { reminderAcknowledgedAt: null }
-        ]
-      });
-    }
-
-    // Add additional filters to where clause if any
-    // Always use AND to avoid conflicts with existing where conditions
-    if (additionalFilters.length > 0) {
-      where.AND = where.AND || [];
-      where.AND.push(...additionalFilters);
-    }
-
-    // Add organization filtering
-    const orgTaskFilter = await buildTaskOrganizationFilter(req);
-    
-    // Combine all filters: access filter, organization filter, and query filters
-    const filterConditions: any[] = [];
-    
-    // Add access filter (role-based)
-    if (Object.keys(accessFilter).length > 0) {
-      filterConditions.push(accessFilter);
-    }
-    
-    // Add organization filter
-    if (Object.keys(orgTaskFilter).length > 0) {
-      filterConditions.push(orgTaskFilter);
-    }
-    
-    // Add query filters (status, assigneeId, etc.)
-    // Handle AND conditions separately to avoid conflicts
-    const whereWithoutAnd = { ...where };
-    const andConditions = whereWithoutAnd.AND || [];
-    delete whereWithoutAnd.AND;
-    
-    if (Object.keys(whereWithoutAnd).length > 0) {
-      filterConditions.push(whereWithoutAnd);
-    }
-    
-    // Add AND conditions if any.
-    // IMPORTANT: keep each condition object intact. Flattening condition.AND can
-    // accidentally drop sibling keys (e.g. parentTaskId), which breaks quick filters.
-    if (andConditions.length > 0) {
-      if (andConditions.length > 0) {
-        filterConditions.push({ AND: andConditions });
-      }
-    }
-
-    // Get all user IDs that exist to filter out orphaned tasks
-    // If user has organization, only get users from same org
-    const orgUserIds = await getOrganizationUserIds(req);
-    const existingUserIds = orgUserIds.length > 0
-      ? await prisma.user.findMany({
-          where: { id: { in: orgUserIds } },
-          select: { id: true },
-        })
-      : await prisma.user.findMany({
-          select: { id: true },
-        });
-    const userIdSet = new Set(existingUserIds.map(u => u.id));
-
-    // Build final where clause
-    const whereWithValidCreator: any = {
-      AND: [
-        ...filterConditions,
-        // Ensure creator exists
-        {
-          creatorId: {
-            in: Array.from(userIdSet),
-          },
-        },
-      ],
-    };
+    const whereWithValidCreator = await buildTaskListWhere(req);
 
     // Get total count for pagination
     const totalCount = await prisma.task.count({
@@ -969,24 +746,25 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
       };
     });
 
-    // OPTIMIZATION: Batch fetch all latest comments in ONE query instead of N+1
+    // Fetch ONLY the latest comment per task (DATA_ACCESS_STANDARDS §6 — never
+    // "fetch all to pick one"). `distinct: ['taskId']` + `orderBy desc` returns
+    // the single newest comment for each task instead of every comment on the page.
     const taskIds = filteredTasks.map(t => t.id);
-    const allComments = taskIds.length > 0 ? await prisma.comment.findMany({
+    const latestComments = taskIds.length > 0 ? await prisma.comment.findMany({
       where: {
         taskId: { in: taskIds },
       },
+      distinct: ['taskId'],
       include: {
         user: { select: { id: true, name: true, email: true } },
       },
       orderBy: { createdAt: 'desc' },
     }) : [];
 
-    // Group comments by taskId and get the latest one for each task
-    const latestCommentsMap = new Map<string, typeof allComments[0]>();
-    allComments.forEach(comment => {
-      if (!latestCommentsMap.has(comment.taskId)) {
-        latestCommentsMap.set(comment.taskId, comment);
-      }
+    // Each row is already the latest comment for its task.
+    const latestCommentsMap = new Map<string, typeof latestComments[0]>();
+    latestComments.forEach(comment => {
+      latestCommentsMap.set(comment.taskId, comment);
     });
 
     // OPTIMIZATION: Batch fetch all pending approvers and count in JavaScript
@@ -1070,6 +848,38 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
   try {
     const { id } = req.params;
 
+    // Progressive loading (DATA_ACCESS_STANDARDS §9): `?view=overview` returns the
+    // P0 task header + bounded relations only, omitting the unbounded comments /
+    // attachments / checklistItems arrays. The detail screen loads those lazily via
+    // their dedicated endpoints (/timeline, /attachments, /checklist), so shipping
+    // them here is pure over-fetch. Default (no flag) keeps the full payload for
+    // legacy consumers (TaskDetail, TaskEdit, subtask pages).
+    const overviewOnly = req.query.view === 'overview';
+
+    // These three are the only unbounded includes; everything else is bounded.
+    const heavyIncludes = overviewOnly
+      ? {}
+      : {
+          comments: {
+            include: {
+              user: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { createdAt: 'desc' as const },
+          },
+          attachments: {
+            include: {
+              user: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { createdAt: 'desc' as const },
+          },
+          checklistItems: {
+            include: {
+              user: { select: { id: true, name: true, email: true } },
+            },
+            orderBy: { createdAt: 'asc' as const },
+          },
+        };
+
     // Fetch task with select to exclude subtasksReviewedAt (stored as string in MongoDB)
     const task = await prisma.task.findUnique({
       where: { id },
@@ -1135,24 +945,10 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
           },
           orderBy: { levelOrder: 'asc' },
         },
-        comments: {
-          include: {
-            user: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { createdAt: 'desc' },
-        },
-        attachments: {
-          include: {
-            user: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { createdAt: 'desc' },
-        },
-        checklistItems: {
-          include: {
-            user: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { createdAt: 'asc' },
-        },
+        // Cheap aggregate so the detail screen can show a subtask badge without
+        // loading the (potentially large) subtask tree up front.
+        _count: { select: { subtasks: true } },
+        ...heavyIncludes,
       },
     });
 
@@ -2535,6 +2331,9 @@ export const approveTask = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // The acting approver expects this item to leave their bucket immediately.
+    invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+
     const task = await prisma.task.findUnique({
       where: { id },
       include: {
@@ -2622,6 +2421,9 @@ export const rejectTask = async (req: AuthRequest, res: Response): Promise<void>
       res.status(400).json({ error: result.error });
       return;
     }
+
+    // The acting approver expects this item to leave their bucket immediately.
+    invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
 
     const task = await prisma.task.findUnique({
       where: { id },
@@ -3978,6 +3780,18 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
   try {
     const { all } = req.query;
     const userId = req.user!.userId;
+    const organizationId = req.user!.organizationId;
+    const scope = all === 'true' ? 'all' : 'pending';
+
+    // Short-TTL cache: the bucket is an expensive multi-collection aggregation.
+    // Tenant-isolated by org+user; invalidated immediately when the user actions
+    // an item (see invalidateApprovalBucketForUser in approve/reject paths).
+    const cacheKey = approvalBucketListKey(organizationId, userId, scope);
+    const cached = cache.get<any[]>(cacheKey);
+    if (cached !== undefined) {
+      res.json(cached);
+      return;
+    }
 
     // Build where clause for task approvals
     const taskWhereClause: any = {
@@ -4188,6 +4002,7 @@ export const getApprovalBucket = async (req: AuthRequest, res: Response): Promis
       return bDate - aDate; // Descending order
     });
 
+    cache.set(cacheKey, allApprovals, APPROVAL_BUCKET_TTL_MS);
     res.json(allApprovals);
   } catch (error: any) {
     console.error('Get approval bucket error:', error);
@@ -4380,83 +4195,14 @@ export const notifyMentions = async (req: AuthRequest, res: Response): Promise<v
 
 export const exportTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // Build role-based access filter
-    const accessFilter = await buildTaskAccessFilter(req);
-    const orgFilter = await buildTaskOrganizationFilter(req);
+    const { buffer, filename, taskCount, rowCount } = await generateTasksExport(req);
 
-    // Combine filters
-    const filterConditions: any[] = [];
-    if (Object.keys(accessFilter).length > 0) {
-      filterConditions.push(accessFilter);
-    }
-    if (Object.keys(orgFilter).length > 0) {
-      filterConditions.push(orgFilter);
-    }
-
-    const whereClause = filterConditions.length > 0
-      ? { AND: filterConditions }
-      : {};
-
-    // Fetch tasks with all necessary relations
-    const tasks = await prisma.task.findMany({
-      where: whereClause,
-      include: {
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
-        department: { select: { id: true, name: true } },
-        project: { select: { id: true, name: true, color: true } },
-        folder: { select: { id: true, name: true } },
-        flag: { select: { id: true, name: true } },
-        taskStatus: { select: { id: true, name: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    // Prepare data for Excel
-    const excelData = tasks.map((task: any) => ({
-      'Task ID': task.id,
-      'Title': task.title,
-      'Description': task.description || '',
-      'Status': task.taskStatus?.name || task.status,
-      'Approval Type': task.approvalType,
-      'Priority Flag': task.flag?.name || 'None',
-      'Creator': task.creator?.name || task.creator?.email || '',
-      'Creator Email': task.creator?.email || '',
-      'Assignee': task.assignee?.name || task.assignee?.email || '',
-      'Assignee Email': task.assignee?.email || '',
-      'Assignee Type': task.assigneeType || '',
-      'Department': task.department?.name || '',
-      'Project': task.project?.name || '',
-      'Folder': task.folder?.name || '',
-      'Amount': task.amount || '',
-      'Start Date': task.startDate ? new Date(task.startDate).toISOString().split('T')[0] : '',
-      'Due Date': task.dueDate ? new Date(task.dueDate).toISOString().split('T')[0] : '',
-      'Recurrence Type': task.recurrenceType || '',
-      'Recurrence Rule': task.recurrenceRule || '',
-      'Requires Resubmission': task.requiresResubmission ? 'Yes' : 'No',
-      'Rejection Reason': task.rejectionReason || '',
-      'Created At': task.createdAt ? new Date(task.createdAt).toISOString() : '',
-      'Updated At': task.updatedAt ? new Date(task.updatedAt).toISOString() : '',
-    }));
-
-    // Create workbook and worksheet
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet('Tasks');
-    const keys = excelData.length > 0 ? Object.keys(excelData[0]) : [];
-    worksheet.columns = keys.map((k) => ({ header: k, key: k }));
-    worksheet.addRows(excelData);
-
-    const columnWidths = [36, 40, 50, 15, 15, 15, 25, 30, 25, 30, 15, 20, 20, 20, 12, 12, 12, 15, 30, 20, 40, 20, 20];
-    columnWidths.forEach((w, i) => { worksheet.getColumn(i + 1).width = w; });
-
-    const excelBuffer = await workbook.xlsx.writeBuffer();
-
-    // Set response headers
-    const filename = `tasks_export_${new Date().toISOString().split('T')[0]}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('X-Export-Task-Count', String(taskCount));
+    res.setHeader('X-Export-Row-Count', String(rowCount));
 
-    res.send(excelBuffer);
+    res.send(buffer);
   } catch (error: any) {
     console.error('Export tasks error:', error);
     res.status(500).json({ error: 'Failed to export tasks', details: error.message });
@@ -4569,6 +4315,8 @@ export const importTasks = async (req: AuthRequest, res: Response): Promise<void
             title: row['Title'],
             description: row['Description'] || null,
             creatorId: req.user!.id,
+            // Track B dual-write: stamp tenant scope from the importing user's org.
+            organizationId: req.user!.organizationId ?? null,
             assigneeId: assigneeId || null,
             assigneeType: row['Assignee Type'] || (assigneeId ? 'user' : null),
             departmentId: departmentId || null,
@@ -4582,7 +4330,6 @@ export const importTasks = async (req: AuthRequest, res: Response): Promise<void
             recurrenceRule: row['Recurrence Rule'] || null,
             requiresResubmission: row['Requires Resubmission'] === 'Yes',
             rejectionReason: row['Rejection Reason'] || null,
-            // organizationId is inferred from creator's organization
           },
         });
 
@@ -5205,6 +4952,10 @@ export const recoverDeletedRecurringParents = async (req: AuthRequest, res: Resp
           title: mostRecentChild.title,
           description: mostRecentChild.description,
           creatorId: mostRecentChild.creatorId,
+          // Track B dual-write: inherit tenant scope from the child instance.
+          organizationId: mostRecentChild.organizationId
+            ?? mostRecentChild.creator?.organizationId
+            ?? null,
           assigneeId: mostRecentChild.assigneeId,
           assigneeType: mostRecentChild.assigneeType,
           departmentId: mostRecentChild.departmentId,
@@ -5956,6 +5707,9 @@ export const approveDueDateChangeRequest = async (req: AuthRequest, res: Respons
       metadata: { taskId: id, requestId: request.id },
     }, io);
 
+    // Due-date requests show in the creator's bucket; drop it now that it's actioned.
+    invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+
     res.json({ message: 'Due date change request approved', task: await prisma.task.findUnique({ where: { id } }) });
   } catch (error: any) {
     console.error('Approve due date change request error:', error);
@@ -6040,6 +5794,9 @@ export const rejectDueDateChangeRequest = async (req: AuthRequest, res: Response
       link: `/tasks/${id}`,
       metadata: { taskId: id, requestId: request.id },
     }, io);
+
+    // Due-date requests show in the creator's bucket; drop it now that it's actioned.
+    invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
 
     res.json({ message: 'Due date change request rejected' });
   } catch (error: any) {
@@ -6835,6 +6592,8 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
         title: `${originalTask.title} (Copy)`,
         description: originalTask.description,
         creatorId: userId,
+        // Track B dual-write: the copy stays in the original task's tenant.
+        organizationId: originalTask.organizationId ?? organizationId ?? null,
         approvalType: originalTask.approvalType,
         status: resetStatus ? 'open' : originalTask.status,
         recurrenceActive: false,
@@ -6869,6 +6628,7 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
         await tx.taskApprover.createMany({
           data: originalTask.approvers.map((approver) => ({
             taskId: newTask.id,
+            organizationId: newTask.organizationId, // Track B dual-write
             levelOrder: approver.levelOrder,
             approverUserId: approver.approverUserId,
             status: 'pending',
@@ -6882,6 +6642,7 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
         await tx.checklistItem.createMany({
           data: originalTask.checklistItems.map((item) => ({
             taskId: newTask.id,
+            organizationId: newTask.organizationId, // Track B dual-write
             userId: userId, // Current user becomes the creator
             assigneeId: item.assigneeId,
             title: item.title,

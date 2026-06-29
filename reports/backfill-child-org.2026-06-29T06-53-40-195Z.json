@@ -1,0 +1,12 @@
+{
+  "runId": "2026-06-29T06-53-40-195Z",
+  "mode": "execute",
+  "results": [
+    {
+      "model": "TaskActivity",
+      "scanned": 74,
+      "updated": 6,
+      "parentNull": 68
+    }
+  ]
+}

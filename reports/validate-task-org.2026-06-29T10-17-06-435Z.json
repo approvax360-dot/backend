@@ -1,0 +1,92 @@
+{
+  "runId": "2026-06-29T10-17-06-435Z",
+  "finishedAt": "2026-06-29T10:17:07.336Z",
+  "mode": "fast",
+  "batchSize": 500,
+  "counts": {
+    "total": 6918,
+    "set": 6914,
+    "null": 4
+  },
+  "nullBreakdown": {
+    "cleanPending": 4,
+    "conflict": 0,
+    "orphan": 0
+  },
+  "conflicts": {
+    "creatorVsProject": 0,
+    "sample": []
+  },
+  "checks": [
+    {
+      "name": "Count: total reconciles (set + null === total)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "total=6918 set=6914 null=4"
+    },
+    {
+      "name": "No CLEAN rows left unassigned (backfill complete)",
+      "mandatory": true,
+      "passed": false,
+      "mismatchCount": 4,
+      "sampleMismatches": [
+        {
+          "id": "137a80b7-8fcb-4313-ae13-9622cb8883ec"
+        },
+        {
+          "id": "1b865d09-95b9-4f59-a57d-8a9b14019683"
+        },
+        {
+          "id": "21164111-325f-4149-9082-136d65712667"
+        },
+        {
+          "id": "69e1dc88-9b62-4ef9-878e-ae0cdd03b570"
+        }
+      ],
+      "note": "null breakdown: clean-pending=4 conflict=0 orphan=0"
+    },
+    {
+      "name": "B7 gate: organizationId NULL = 0 (after conflicts+orphans resolved)",
+      "mandatory": false,
+      "passed": false,
+      "mismatchCount": 4,
+      "sampleMismatches": [],
+      "note": "0 conflicts + 0 orphans must be manually resolved before B7"
+    },
+    {
+      "name": "Integrity scans (#1–#4)",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "SKIPPED — re-run without --fast for full creator/project/parent checks"
+    },
+    {
+      "name": "#5 Task → Reminder (nullOrg count)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#6 Task → Comment (nullOrg count)",
+      "mandatory": true,
+      "passed": false,
+      "mismatchCount": 14,
+      "sampleMismatches": [],
+      "note": "14 rows still missing organizationId — run backfill:child-org"
+    },
+    {
+      "name": "#7 Task → Activity (nullOrg count)",
+      "mandatory": true,
+      "passed": false,
+      "mismatchCount": 84,
+      "sampleMismatches": [],
+      "note": "84 rows still missing organizationId — run backfill:child-org"
+    }
+  ],
+  "verdict": "FAIL",
+  "readyForB7": false
+}

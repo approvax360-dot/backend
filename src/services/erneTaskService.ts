@@ -79,6 +79,7 @@ export async function createTaskFromERNESlots(
     title: slots.title.trim(),
     description: slots.description?.trim() || null,
     creatorId,
+    organizationId: organizationId ?? null, // Track B dual-write
     assigneeId: slots.assigneeId,
     dueDate: adjustedDueDate,
     approvalType: slots.approvalType || '360',
@@ -136,6 +137,7 @@ export async function createTaskFromERNESlots(
       const checklistItem = await prisma.checklistItem.create({
         data: {
           taskId: task.id,
+          organizationId: organizationId ?? null, // Track B dual-write
           userId: creatorId, // FIXED: Added userId
           title: item.title,
           assigneeId: item.assigneeId || slots.assigneeId,
@@ -151,6 +153,7 @@ export async function createTaskFromERNESlots(
   await prisma.taskActivity.create({
     data: {
       taskId: task.id,
+      organizationId: organizationId ?? null, // Track B dual-write
       userId: creatorId,
       action: 'created',
       description: `Task created via ERNE: ${task.title}`, // FIXED: Changed from details to description

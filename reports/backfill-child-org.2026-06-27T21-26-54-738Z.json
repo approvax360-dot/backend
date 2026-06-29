@@ -1,0 +1,12 @@
+{
+  "runId": "2026-06-27T21-26-54-738Z",
+  "mode": "dry-run",
+  "results": [
+    {
+      "model": "Comment",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    }
+  ]
+}

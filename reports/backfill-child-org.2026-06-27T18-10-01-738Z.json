@@ -1,0 +1,48 @@
+{
+  "runId": "2026-06-27T18-10-01-738Z",
+  "mode": "execute",
+  "results": [
+    {
+      "model": "Comment",
+      "scanned": 1,
+      "updated": 0,
+      "parentNull": 1
+    },
+    {
+      "model": "TaskActivity",
+      "scanned": 8,
+      "updated": 0,
+      "parentNull": 8
+    },
+    {
+      "model": "TaskApprover",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    },
+    {
+      "model": "Attachment",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    },
+    {
+      "model": "ChecklistItem",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    },
+    {
+      "model": "ReminderInstance",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    },
+    {
+      "model": "ReminderAcknowledgment",
+      "scanned": 0,
+      "updated": 0,
+      "parentNull": 0
+    }
+  ]
+}

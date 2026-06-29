@@ -72,6 +72,25 @@ export const buildTaskOrganizationFilter = async (req: AuthRequest): Promise<any
 };
 
 /**
+ * NEW (Track B) task org filter — direct equality on Task.organizationId.
+ *
+ * Replaces the legacy OR-across-relations filter (buildTaskOrganizationFilter)
+ * once the column is backfilled, validated and the flag is flipped.
+ *
+ * CRITICAL (release note #3): this MUST preserve the super-admin bypass. The
+ * legacy filter returns {} (no filter) when getUserOrganizationId is null —
+ * which is true for super admins AND for users with no org. The new path keeps
+ * exactly that behavior so cross-org admin views don't break.
+ */
+export const buildTaskOrganizationFilterV2 = (req: AuthRequest): { organizationId?: string } => {
+  const orgId = getUserOrganizationId(req);
+  if (!orgId) {
+    return {}; // super admin (or no org) → no filter, same as legacy
+  }
+  return { organizationId: orgId };
+};
+
+/**
  * Verify that a resource belongs to the user's organization
  * Returns true if user is super admin or resource belongs to user's org
  */

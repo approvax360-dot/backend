@@ -1,0 +1,52 @@
+{
+  "at": "2026-06-29T11:56:06.956Z",
+  "tasks": {
+    "total": 6918,
+    "migrated": 6918,
+    "pending": 0,
+    "cleanPending": 0,
+    "conflict": 0,
+    "orphan": 0
+  },
+  "children": {
+    "Comment": {
+      "total": 8266,
+      "nullOrg": 1
+    },
+    "TaskActivity": {
+      "total": 48744,
+      "nullOrg": 1
+    },
+    "TaskApprover": {
+      "total": 7408,
+      "nullOrg": 11
+    },
+    "Attachment": {
+      "total": 2287,
+      "nullOrg": 6
+    },
+    "ChecklistItem": {
+      "total": 4611,
+      "nullOrg": 0
+    },
+    "ReminderInstance": {
+      "total": 287,
+      "nullOrg": 0
+    },
+    "ReminderAcknowledgment": {
+      "total": 500,
+      "nullOrg": 3
+    }
+  },
+  "flags": {
+    "task": "v2",
+    "document": "legacy",
+    "chat": "legacy",
+    "reminder": "legacy",
+    "approval": "legacy"
+  },
+  "validationVerdict": "PASS",
+  "shadowReadPct": "75.00",
+  "readPath": "V2 (org equality)",
+  "readyForB7": false
+}

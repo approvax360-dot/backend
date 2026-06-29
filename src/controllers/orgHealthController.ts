@@ -3,18 +3,12 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { getUserOrganizationId } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInHours } from 'date-fns';
+import { cache } from '../utils/cacheProvider';
 
 const CACHE_TTL = 60 * 1000;
-const cache = new Map<string, { data: any; timestamp: number }>();
 
-const getCached = (key: string) => {
-  const cached = cache.get(key);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
-  return null;
-};
-const setCached = (key: string, data: any) => {
-  cache.set(key, { data, timestamp: Date.now() });
-};
+const getCached = (key: string) => cache.get<any>(key) ?? null;
+const setCached = (key: string, data: any) => cache.set(key, data, CACHE_TTL);
 
 /**
  * Compute OMI (Organizational Momentum Index) 0-100

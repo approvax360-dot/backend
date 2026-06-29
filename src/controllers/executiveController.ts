@@ -3,22 +3,15 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
+import { cache } from '../utils/cacheProvider';
 
-// Cache for 60 seconds
-const cache = new Map<string, { data: any; timestamp: number }>();
+// Executive KPIs are cached for 60s (DATA_ACCESS_STANDARDS §8). Keys already
+// include organizationId, so the shared CacheProvider keeps tenant isolation.
 const CACHE_TTL = 60 * 1000; // 60 seconds
 
-const getCached = (key: string) => {
-  const cached = cache.get(key);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-    return cached.data;
-  }
-  return null;
-};
+const getCached = (key: string) => cache.get<any>(key) ?? null;
 
-const setCached = (key: string, data: any) => {
-  cache.set(key, { data, timestamp: Date.now() });
-};
+const setCached = (key: string, data: any) => cache.set(key, data, CACHE_TTL);
 
 // Get SLA configuration from organization settings
 const getSlaConfig = async (organizationId: string | null | undefined) => {

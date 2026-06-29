@@ -459,63 +459,69 @@ export const processApproval = async (
       data: { status: 'completed' },
     });
 
-    await recordMomentumSignal({
-      userId: approverUserId,
-      signalType: MomentumSignalTypes.TASK_COMPLETED,
-      sourceType: 'task',
-      sourceId: taskId,
-    });
+    // Momentum signal + creator notification are fire-and-forget: they are not
+    // needed for the API response, and the socket emit/notification writes are
+    // the bulk of the latency. Run them after the response is sent.
+    setImmediate(async () => {
+      try {
+        await recordMomentumSignal({
+          userId: approverUserId,
+          signalType: MomentumSignalTypes.TASK_COMPLETED,
+          sourceType: 'task',
+          sourceId: taskId,
+        });
 
-    // Send notification to creator
-    try {
-      const taskData = await prisma.task.findUnique({
-        where: { id: taskId },
-        include: {
-          creator: { select: { id: true, name: true } },
-        },
-      });
-      
-      const approver = await prisma.user.findUnique({
-        where: { id: approverUserId },
-        select: { name: true },
-      });
-
-      if (taskData && taskData.creator) {
-        await notifyTaskCompleted(
-          taskData.creatorId,
-          taskId,
-          taskData.title,
-          approver?.name || 'Approver',
-          io
-        );
-      }
-    } catch (error) {
-      console.error('Failed to send completion notification:', error);
-    }
-  } else {
-    // Notify next approver if exists
-    try {
-      const nextApprover = task.approvers.find(
-        (a) => a.status === 'pending' && a.levelOrder > currentApprover.levelOrder
-      );
-      
-      if (nextApprover) {
         const taskData = await prisma.task.findUnique({
           where: { id: taskId },
-          select: { title: true, amount: true },
+          include: {
+            creator: { select: { id: true, name: true } },
+          },
         });
-        
-        await notifyApprovalRequired(
-          nextApprover.approverUserId,
-          taskId,
-          taskData?.title || 'Task',
-          taskData?.amount || undefined,
-          io
-        );
+
+        const approver = await prisma.user.findUnique({
+          where: { id: approverUserId },
+          select: { name: true },
+        });
+
+        if (taskData && taskData.creator) {
+          await notifyTaskCompleted(
+            taskData.creatorId,
+            taskId,
+            taskData.title,
+            approver?.name || 'Approver',
+            io
+          );
+        }
+      } catch (error) {
+        console.error('Failed to send completion notification:', error);
       }
-    } catch (error) {
-      console.error('Failed to send next approver notification:', error);
-    }
+    });
+  } else {
+    // Notify next approver — fire-and-forget, deferred off the response path.
+    setImmediate(async () => {
+      try {
+        const nextApprover = task.approvers.find(
+          (a) => a.status === 'pending' && a.levelOrder > currentApprover.levelOrder
+        );
+
+        if (nextApprover) {
+          const taskData = await prisma.task.findUnique({
+            where: { id: taskId },
+            select: { title: true, amount: true },
+          });
+
+          await notifyApprovalRequired(
+            nextApprover.approverUserId,
+            taskId,
+            taskData?.title || 'Task',
+            taskData?.amount || undefined,
+            io
+          );
+        }
+      } catch (error) {
+        console.error('Failed to send next approver notification:', error);
+      }
+    });
   }
 
   return { success: true, isComplete };

@@ -271,7 +271,12 @@ model Task {
   duplicatedFromTaskId String? // Reference to original task if this is a duplicate
   duplicatedFromTask    Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   duplicatedTasks      Task[]  @relation("TaskDuplication")
-  
+
+  // Multi-tenant scope (Track B — Expand phase). Nullable during migration;
+  // backfilled, validated, then made required. See ARCHITECTURE_BLUEPRINT §4.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -290,6 +295,11 @@ model Task {
   @@index([folderId])
   @@index([parentTaskId, recurrenceOccurrenceDate])
   @@index([projectId, folderId])
+  // Tenant-scoped access paths (ARCHITECTURE_BLUEPRINT §4.5)
+  @@index([organizationId, status, createdAt])
+  @@index([organizationId, assigneeId, status])
+  @@index([organizationId, dueDate])
+  @@index([organizationId, departmentId, status])
   @@map("tasks")
 }
 
@@ -604,8 +614,14 @@ model TaskApprover {
   status         String    @default("pending") // 'pending' | 'approved' | 'rejected'
   actionAt       DateTime?
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task via the
+  // dual-write extension; backfilled and validated alongside Task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
   // Note: Unique constraint removed due to existing duplicate data
   // Uniqueness should be enforced at application level
+  @@index([organizationId, status])
   @@map("task_approvers")
 }
 
@@ -646,6 +662,11 @@ model Comment {
   mentionedUserIds String?
   createdAt        DateTime @default(now())
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, taskId])
   @@map("comments")
 }
 
@@ -662,6 +683,11 @@ model TaskActivity {
   description String // Human-readable description
   createdAt   DateTime @default(now())
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, taskId])
   @@map("task_activities")
 }
 
@@ -676,8 +702,13 @@ model ReminderAcknowledgment {
   comment        String? // Optional comment from assignee
   createdAt      DateTime @default(now())
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
   @@index([taskId])
   @@index([userId])
+  @@index([organizationId])
   @@map("reminder_acknowledgments")
 }
 
@@ -697,8 +728,13 @@ model ReminderInstance {
   commentId        String?   // Link to the Comment created on acknowledgment
   createdAt        DateTime  @default(now())
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
   @@index([taskId, status])
   @@index([sentToUserId, status])
+  @@index([organizationId, status])
   @@map("reminder_instances")
 }
 
@@ -714,6 +750,11 @@ model Attachment {
   mimeType  String?
   createdAt DateTime @default(now())
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
   @@map("attachments")
 }
 
@@ -734,6 +775,11 @@ model ChecklistItem {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
   @@map("checklist_items")
 }
 
@@ -1449,7 +1495,7 @@ model Organization {
   maxProjects         Int               @default(10)
   maxStorageGB        Int               @default(1)
   features            String? // JSON: enabled features
-  settings            String? // JSON: organization settings
+  settings            String? // JSON: organization settingsḍkddkdkddddddddd
   defaultApprovalType String?           @default("360") // '360' | 'specific' | 'predefined' | 'none'
   workingDays         Int[]             @default([1, 2, 3, 4, 5]) // Working days of week (0=Sun, 1=Mon, ..., 6=Sat)
   holidays            String[]          @default([]) // Array of holiday dates in ISO format (YYYY-MM-DD)
@@ -1463,6 +1509,15 @@ model Organization {
   departments          Department[]
   organizationFeatures OrganizationFeature[]
   bankHolidays         BankHoliday[]
+  // Track B — task family tenant scope (opposite sides of the org relations)
+  tasks                   Task[]
+  comments                Comment[]
+  taskActivities          TaskActivity[]
+  taskApprovers           TaskApprover[]
+  attachments             Attachment[]
+  checklistItems          ChecklistItem[]
+  reminderInstances       ReminderInstance[]
+  reminderAcknowledgments ReminderAcknowledgment[]
   cheques              Cheque[]              @relation("ChequeOrganization")
   chequeBatches        ChequeBatch[]         @relation("ChequeBatchOrganization")
   vendors              Vendor[]              @relation("VendorOrganization")

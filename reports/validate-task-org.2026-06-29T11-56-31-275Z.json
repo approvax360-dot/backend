@@ -1,0 +1,99 @@
+{
+  "runId": "2026-06-29T11-56-31-275Z",
+  "finishedAt": "2026-06-29T11:57:06.842Z",
+  "mode": "full",
+  "batchSize": 500,
+  "counts": {
+    "total": 6918,
+    "set": 6918,
+    "null": 0
+  },
+  "nullBreakdown": {
+    "cleanPending": 0,
+    "conflict": 0,
+    "orphan": 0
+  },
+  "conflicts": {
+    "creatorVsProject": 0,
+    "sample": []
+  },
+  "checks": [
+    {
+      "name": "Count: total reconciles (set + null === total)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "total=6918 set=6918 null=0"
+    },
+    {
+      "name": "No CLEAN rows left unassigned (backfill complete)",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "null breakdown: clean-pending=0 conflict=0 orphan=0"
+    },
+    {
+      "name": "B7 gate: organizationId NULL = 0 (after conflicts+orphans resolved)",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#1 Task → Creator",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#2 Task → Project (creator≠project surfaced as conflict)",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": [],
+      "note": "mismatches here are expected for conflict rows; see conflict report"
+    },
+    {
+      "name": "#3 Task → Department",
+      "mandatory": false,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#4 Task → Recurring Parent",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#5 Task → Reminder",
+      "mandatory": true,
+      "passed": true,
+      "mismatchCount": 0,
+      "sampleMismatches": []
+    },
+    {
+      "name": "#6 Task → Comment",
+      "mandatory": true,
+      "passed": false,
+      "mismatchCount": 2,
+      "sampleMismatches": [],
+      "note": "2 rows missing organizationId — run backfill:child-org first"
+    },
+    {
+      "name": "#7 Task → Activity",
+      "mandatory": true,
+      "passed": false,
+      "mismatchCount": 3,
+      "sampleMismatches": [],
+      "note": "3 rows missing organizationId — run backfill:child-org first"
+    }
+  ],
+  "verdict": "FAIL",
+  "readyForB7": false
+}

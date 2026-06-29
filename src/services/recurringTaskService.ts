@@ -333,6 +333,10 @@ export const createRecurringTaskInstance = async (
         title: parentTask.title,
         description: parentTask.description,
         creatorId: parentTask.creatorId,
+        // Track B dual-write: persist the org we already derived from the parent.
+        // Previously computed but never stored — the one place that would silently
+        // manufacture null-org rows after backfill (ARCHITECTURE_BLUEPRINT §5.1).
+        organizationId: organizationId,
         assigneeId: parentTask.assigneeId,
         assigneeType: parentTask.assigneeType,
         departmentId: parentTask.departmentId,
@@ -367,6 +371,7 @@ export const createRecurringTaskInstance = async (
       await prisma.taskApprover.create({
         data: {
           taskId: newTask.id,
+          organizationId: organizationId, // Track B dual-write
           levelOrder: approver.levelOrder,
           approverUserId: approver.approverUserId,
           status: 'pending',
@@ -431,6 +436,7 @@ export const createRecurringTaskInstance = async (
       await prisma.checklistItem.create({
         data: {
           taskId: newTask.id,
+          organizationId: organizationId, // Track B dual-write
           userId: resolveRequiredUserId(item.userId), // Keep creator when valid; fallback to parent creator
           title: item.title,
           description: item.description,
@@ -517,6 +523,7 @@ export const createRecurringTaskInstance = async (
     await prisma.taskActivity.create({
       data: {
         taskId: newTask.id,
+        organizationId: organizationId, // Track B dual-write
         userId: parentTask.creatorId,
         action: 'created',
         fieldName: 'recurrence',
