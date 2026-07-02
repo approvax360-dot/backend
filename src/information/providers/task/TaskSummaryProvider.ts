@@ -34,6 +34,10 @@ function summaryCacheKey(
 
 function filterFingerprint(req: AuthRequest): string {
   const q = req.query;
+  // IMPORTANT: every query param that changes buildTaskListWhere()'s output must be
+  // listed here. Omitting one causes different filters (e.g. "Due Today" vs
+  // "Needs Attention" vs "This Month") to collide on the same cache key and return
+  // each other's stale page-1 results/totals.
   const parts = [
     q.status,
     q.assigneeId,
@@ -45,6 +49,10 @@ function filterFingerprint(req: AuthRequest): string {
     q.showParentRecurringOnly,
     q.showChildTasksOnly,
     q.showPendingRemindersOnly,
+    q.showNeedsAttentionOnly,
+    q.showCompletedThisMonthOnly,
+    q.dueDateFrom,
+    q.dueDateTo,
     q.search,
     q.meMode,
   ];

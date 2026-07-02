@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireExecutiveView } from '../middleware/executiveAuth';
 import {
+  getControlTowerSnapshot,
   getSlaSummary,
   getOpenBeyondSla,
   getOverdue,
@@ -24,6 +25,7 @@ const router = Router();
 router.use(authenticate);
 router.use(requireExecutiveView);
 
+router.get('/snapshot', getControlTowerSnapshot);
 router.get('/sla-summary', getSlaSummary);
 router.get('/org-health-summary', getOrgHealthSummary);
 router.get('/execution-flow', getExecutionFlow);

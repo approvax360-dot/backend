@@ -1,4 +1,5 @@
 import { DueDateUrgency } from '../dtos/taskSummary.dto';
+import { OVERDUE_EXEMPT_STATUSES } from './overdueStatus';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -31,9 +32,13 @@ export function computeDueDateAttention(
   const parsed = parseDueDate(dueDate);
 
   const isOverdueStatus = status === 'overdue';
-  const isCompleted = status === 'completed';
+  const isCompleted = status === 'completed' || status === 'approved';
+  // Same exempt set the Overdue focus-card bucket and showOverdueOnly list filter
+  // use — keeps the status pill in sync with the numbers everywhere else.
+  const isDueOverdueExempt = OVERDUE_EXEMPT_STATUSES.includes(status);
 
   if (!parsed) {
+    // No due date to show — fall back to the word since there's nothing to render in red.
     if (isOverdueStatus && !isCompleted) {
       return { urgency: 'overdue', label: 'Overdue', sortPriority: 0 };
     }
@@ -43,8 +48,11 @@ export function computeDueDateAttention(
   const due = startOfDayUtc(parsed);
   const diffDays = Math.round((due.getTime() - today.getTime()) / (24 * 60 * 60 * 1000));
 
-  if (isOverdueStatus || (!isCompleted && diffDays < 0)) {
-    return { urgency: 'overdue', label: 'Overdue', sortPriority: 0 };
+  if (isOverdueStatus || (!isCompleted && !isDueOverdueExempt && diffDays < 0)) {
+    // Show the actual due date (styled bold red on the client) instead of the word
+    // "Overdue" — the date itself is more useful at a glance than a generic label.
+    const label = `${MONTHS[due.getUTCMonth()]} ${due.getUTCDate()}, ${due.getUTCFullYear()}`;
+    return { urgency: 'overdue', label, sortPriority: 0 };
   }
   if (diffDays === 0) {
     return { urgency: 'today', label: 'Today', sortPriority: 1 };

@@ -5,6 +5,7 @@ import {
   buildWorkspaceScopeWhere,
   buildWorkspaceScopeWhereWithStatus,
 } from '../../utils/workspaceScopeQuery';
+import { buildActiveNotOverdueExemptWhere } from '../../utils/overdueStatus';
 import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
 
 function andWhere(
@@ -20,6 +21,10 @@ export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFo
   const monthStart = utcMonthStart();
 
   const activeNotCompleted = { status: { notIn: ['completed', 'approved'] } };
+  // Workflow-held statuses (e.g. pending_approval) must never count as "overdue"
+  // by date alone — keep this identical to the list-view showOverdueOnly filter
+  // and the Overdue status badge logic so the card total always matches the table.
+  const activeNotOverdueExempt = buildActiveNotOverdueExemptWhere();
 
   const completedBase = await buildWorkspaceScopeWhereWithStatus(req, 'completed');
 
@@ -46,7 +51,7 @@ export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFo
             ],
           },
           {
-            AND: [{ dueDate: { lt: todayStart } }, activeNotCompleted],
+            AND: [{ dueDate: { lt: todayStart } }, activeNotOverdueExempt],
           },
         ],
       }),
@@ -62,7 +67,7 @@ export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFo
         OR: [
           { status: 'overdue' },
           {
-            AND: [{ dueDate: { lt: todayStart } }, activeNotCompleted],
+            AND: [{ dueDate: { lt: todayStart } }, activeNotOverdueExempt],
           },
         ],
       }),

@@ -5,6 +5,10 @@ import { buildTaskListWhere } from '../../utils/taskListQuery';
 const FOCUS_CARD_PARAMS = new Set([
   'showNeedsAttentionOnly',
   'showCompletedThisMonthOnly',
+  'showOverdueOnly',
+  'dueDateFrom',
+  'dueDateTo',
+  'status',
 ]);
 
 export async function buildWorkspaceScopeWhere(

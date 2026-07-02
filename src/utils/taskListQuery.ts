@@ -8,6 +8,7 @@ import {
 import { buildTaskAccessFilter } from './taskAccessFilter';
 import { getQueryMode } from './featureFlags';
 import { utcDayBounds, utcMonthStart } from '../information/utils/dueDateAttention';
+import { buildActiveNotOverdueExemptWhere } from '../information/utils/overdueStatus';
 
 export const isQueryParamTrue = (value: unknown): boolean => {
   if (value === true || value === 'true') return true;
@@ -128,18 +129,16 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
   }
 
   if (isQueryParamTrue(showOverdueOnly)) {
-    const now = new Date();
-    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
+    const { todayStart } = utcDayBounds();
+    // Must mirror the "Overdue" focus-card bucket (workspaceFocusRepository) exactly —
+    // checks the task's OWN due date/status only, so the card count and the filtered
+    // list total always agree. Workflow-held statuses (pending_approval, on_hold, etc.)
+    // are exempt, same as the Overdue status badge.
     additionalFilters.push({
       OR: [
         { status: 'overdue' },
         {
-          subtasks: {
-            some: {
-              dueDate: { lt: todayStart },
-              status: { not: 'completed' },
-            },
-          },
+          AND: [{ dueDate: { lt: todayStart } }, buildActiveNotOverdueExemptWhere()],
         },
       ],
     });
@@ -214,7 +213,7 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
           ],
         },
         {
-          AND: [{ dueDate: { lt: todayStart } }, activeNotCompleted],
+          AND: [{ dueDate: { lt: todayStart } }, buildActiveNotOverdueExemptWhere()],
         },
       ],
     });

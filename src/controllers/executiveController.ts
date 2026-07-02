@@ -1,9 +1,17 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
+import { getOrganizationUserIds } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
 import { cache } from '../utils/cacheProvider';
+import {
+  buildExecutiveTaskFilter,
+  buildExecutiveTaskNestedFilter,
+} from '../services/executiveQueryService';
+import {
+  buildControlTowerSnapshot,
+  buildDepartmentHealthSummary,
+} from '../services/controlTowerSnapshotService';
 
 // Executive KPIs are cached for 60s (DATA_ACCESS_STANDARDS §8). Keys already
 // include organizationId, so the shared CacheProvider keeps tenant isolation.
@@ -60,33 +68,29 @@ const getSlaConfig = async (organizationId: string | null | undefined) => {
   return defaultSla;
 };
 
-// Build organization task filter
-const buildOrgTaskFilter = async (req: AuthRequest) => {
-  const orgUserIds = await getOrganizationUserIds(req);
-  let orgTaskFilter: any = {};
-  
+// Indexed Task.organizationId filter (see executiveQueryService)
+const buildOrgTaskFilter = buildExecutiveTaskFilter;
+
+/**
+ * GET /api/executive/snapshot
+ * Fast KPI counts — one round-trip, parallel counts on the server.
+ */
+export const getControlTowerSnapshot = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    orgTaskFilter = await buildTaskOrganizationFilter(req);
-  } catch (error) {
-    console.error('Error building org task filter:', error);
-    orgTaskFilter = {};
-  }
+    const cacheKey = `control-tower-snapshot-${req.user!.organizationId || 'none'}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
 
-  if (orgUserIds.length > 0) {
-    return {
-      AND: [
-        {
-          OR: [
-            { creatorId: { in: orgUserIds } },
-            { assigneeId: { in: orgUserIds } },
-          ],
-        },
-        ...(Object.keys(orgTaskFilter).length > 0 ? [orgTaskFilter] : []),
-      ],
-    };
+    const snapshot = await buildControlTowerSnapshot(req);
+    setCached(cacheKey, snapshot);
+    res.json(snapshot);
+  } catch (error: any) {
+    console.error('Error fetching control tower snapshot:', error);
+    res.status(500).json({ error: 'Failed to fetch control tower snapshot' });
   }
-
-  return orgTaskFilter;
 };
 
 /**
@@ -447,20 +451,15 @@ export const getPendingApprovals = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    const orgUserIds = await getOrganizationUserIds(req);
+    const taskNested = buildExecutiveTaskNestedFilter(req);
     const now = new Date();
-    const oneDayAgo = subDays(now, 1);
-    const threeDaysAgo = subDays(now, 3);
 
     const allPending = await prisma.taskApprover.findMany({
       where: {
         status: 'pending',
-          task: {
-          // Only count tasks that are actually submitted for approval
+        task: {
           status: { in: ['pending_approval', 'completed'] },
-          ...(orgUserIds.length > 0 && {
-            creatorId: { in: orgUserIds },
-        }),
+          ...taskNested,
         },
       },
       include: {
@@ -564,15 +563,13 @@ export const getPendingDocs = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const orgUserIds = await getOrganizationUserIds(req);
-    const orgTaskFilter = await buildTaskOrganizationFilter(req);
-
+    const orgId = req.user?.organizationId;
     const pendingApprovers = await prisma.documentApprover.findMany({
       where: {
         status: 'pending',
-        ...(orgUserIds.length > 0 && {
+        ...(orgId && !req.user?.isSuperAdmin && {
           document: {
-            createdById: { in: orgUserIds },
+            project: { organizationId: orgId },
           },
         }),
       },
@@ -760,200 +757,7 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    const taskFilter = await buildOrgTaskFilter(req);
-    const slaConfig = await getSlaConfig(req.user!.organizationId);
-    const now = new Date();
-    const isSuperAdmin = req.user?.isSuperAdmin || false;
-    
-    // Use startOfDay for accurate date-only comparisons (ignores time component)
-    // This ensures consistent comparisons regardless of time of day
-    const openSlaThreshold = startOfDay(subDays(now, slaConfig.openSlaDays));
-    const overdueSlaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
-
-    // Configurable status thresholds (can be overridden by organization settings)
-    const statusThresholds = {
-      critical: {
-        openBeyondSla: slaConfig.criticalOpenThreshold || 5,
-        overdueBeyondSla: slaConfig.criticalOverdueThreshold || 5,
-        pendingApprovals: slaConfig.criticalPendingThreshold || 10,
-      },
-      warning: {
-        openBeyondSla: slaConfig.warningOpenThreshold || 2,
-        overdueBeyondSla: slaConfig.warningOverdueThreshold || 2,
-        pendingApprovals: slaConfig.warningPendingThreshold || 5,
-      },
-    };
-
-    // Get all departments
-    // Super admins see all departments, others see only their organization's
-    const departments = await prisma.department.findMany({
-      where: {
-        // Only filter by organization if not super admin
-        ...(!isSuperAdmin && req.user!.organizationId && {
-          organizationId: req.user!.organizationId,
-        }),
-      },
-      include: {
-        _count: {
-          select: { tasks: true },
-        },
-      },
-    });
-
-    const healthData = await Promise.all(
-      departments.map(async (dept) => {
-        const deptTaskFilter = {
-          ...taskFilter,
-          departmentId: dept.id,
-        };
-
-        // Get total tasks for this department (for percentage calculations)
-        const totalTasks = await prisma.task.count({
-          where: deptTaskFilter,
-        });
-
-        // Open tasks beyond SLA (created before threshold date)
-        const openBeyondSla = await prisma.task.count({
-          where: {
-            ...deptTaskFilter,
-            status: 'open',
-            createdAt: { lt: openSlaThreshold },
-          },
-        });
-
-        // Overdue tasks beyond SLA (due date or creation date before threshold)
-        // First, get tasks that match the criteria
-        const overdueTasks = await prisma.task.findMany({
-          where: {
-            ...deptTaskFilter,
-            OR: [
-              // Include tasks explicitly marked as overdue, BUT only if they're overdue by more than 3 days
-              {
-                status: 'overdue',
-                OR: [
-                  {
-                    AND: [
-                      { dueDate: { not: null } },
-                      { dueDate: { lt: overdueSlaThreshold } }, // Must be overdue by more than 3 days
-                    ],
-                  },
-                  {
-                    dueDate: null,
-                    createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
-                  },
-                ],
-              },
-              // Include tasks past their due date (beyond SLA threshold) with active statuses
-              // Exclude 'pending_approval' - those should only appear in Pending Approvals section
-              {
-                status: { in: ['open', 'in_progress'] },
-                OR: [
-                  {
-                    AND: [
-                      { dueDate: { not: null } },
-                      { dueDate: { lt: overdueSlaThreshold } },
-                    ],
-                  },
-                  {
-                    dueDate: null,
-                    createdAt: { lt: overdueSlaThreshold },
-                  },
-                ],
-              },
-            ],
-          },
-          select: {
-            id: true,
-            dueDate: true,
-            createdAt: true,
-          },
-        });
-
-        // Filter to only include tasks overdue by MORE than 3 days
-        const overdueBeyondSla = overdueTasks.filter((task) => {
-          const dueDate = task.dueDate || task.createdAt;
-          const overdueBy = differenceInDays(now, dueDate);
-          return overdueBy > slaConfig.overdueSlaDays;
-        }).length;
-
-        // Pending approvals - only count tasks actually submitted for approval
-        const pendingApprovals = await prisma.taskApprover.count({
-          where: {
-            status: 'pending',
-            task: {
-              departmentId: dept.id,
-              // Only count tasks that are actually submitted for approval
-              status: { in: ['pending_approval', 'completed'] },
-              ...taskFilter, // Always apply, even if empty object
-            },
-          },
-        });
-
-        // Calculate percentages for better insights
-        const openBeyondSlaPercent = totalTasks > 0 
-          ? Math.round((openBeyondSla / totalTasks) * 100) 
-          : 0;
-        const overdueBeyondSlaPercent = totalTasks > 0 
-          ? Math.round((overdueBeyondSla / totalTasks) * 100) 
-          : 0;
-
-        // Calculate status using configurable thresholds
-        let status: 'good' | 'warning' | 'critical' = 'good';
-        if (
-          openBeyondSla > statusThresholds.critical.openBeyondSla || 
-          overdueBeyondSla > statusThresholds.critical.overdueBeyondSla || 
-          pendingApprovals > statusThresholds.critical.pendingApprovals
-        ) {
-          status = 'critical';
-        } else if (
-          openBeyondSla > statusThresholds.warning.openBeyondSla || 
-          overdueBeyondSla > statusThresholds.warning.overdueBeyondSla || 
-          pendingApprovals > statusThresholds.warning.pendingApprovals
-        ) {
-          status = 'warning';
-        }
-
-        return {
-          id: dept.id,
-          name: dept.name,
-          totalTasks,
-          openBeyondSla,
-          overdueBeyondSla,
-          pendingApprovals,
-          openBeyondSlaPercent,
-          overdueBeyondSlaPercent,
-          status,
-          statusLabel: status === 'critical' ? 'Critical' : status === 'warning' ? 'Warning' : 'Good',
-        };
-      })
-    );
-
-    // Sort by status severity (critical first), then by total issues
-    const statusOrder = { critical: 0, warning: 1, good: 2 };
-    healthData.sort((a, b) => {
-      const statusDiff = statusOrder[a.status] - statusOrder[b.status];
-      if (statusDiff !== 0) return statusDiff;
-      // If same status, sort by total issues (open + overdue + pending)
-      const aTotal = a.openBeyondSla + a.overdueBeyondSla + a.pendingApprovals;
-      const bTotal = b.openBeyondSla + b.overdueBeyondSla + b.pendingApprovals;
-      return bTotal - aTotal;
-    });
-
-    const result = {
-      departments: healthData,
-      summary: {
-        total: healthData.length,
-        good: healthData.filter((d) => d.status === 'good').length,
-        warning: healthData.filter((d) => d.status === 'warning').length,
-        critical: healthData.filter((d) => d.status === 'critical').length,
-      },
-      slaConfig: {
-        openSlaDays: slaConfig.openSlaDays,
-        overdueSlaDays: slaConfig.overdueSlaDays,
-        thresholds: statusThresholds,
-      },
-    };
-
+    const result = await buildDepartmentHealthSummary(req);
     setCached(cacheKey, result);
     res.json(result);
   } catch (error: any) {
