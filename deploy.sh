@@ -27,6 +27,7 @@ echo -e "${YELLOW}🔧 Generating Prisma client...${NC}"
 npx prisma generate
 
 echo -e "${YELLOW}🏗️  Building application...${NC}"
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=4096}"
 npm run build
 
 # Create logs directory if it doesn't exist

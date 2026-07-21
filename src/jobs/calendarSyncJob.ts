@@ -1,3 +1,4 @@
+import cron from 'node-cron';
 import {
   incrementalSync,
   pollActiveConnections,
@@ -7,7 +8,7 @@ import {
 import { isCalendarSyncConfigured } from '../services/calendarSync/config';
 
 /** Register calendar sync cron jobs (in-process, same pattern as snapshot jobs). */
-export const registerCalendarSyncCrons = (cron: typeof import('node-cron')): void => {
+export const registerCalendarSyncCrons = (): void => {
   if (!isCalendarSyncConfigured()) {
     console.log('[calendarSync] Skipping cron registration — not configured');
     return;

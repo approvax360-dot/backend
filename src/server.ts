@@ -649,7 +649,7 @@ cron.schedule('15 0 * * *', async () => {
   timezone: 'UTC'
 });
 
-registerCalendarSyncCrons(cron);
+registerCalendarSyncCrons();
 
 // ❌ DISABLED: Dev mode initialization removed
 // Recurring tasks should only be created by the cron job (runs daily at 2:00 AM UTC)

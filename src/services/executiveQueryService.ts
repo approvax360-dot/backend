@@ -1,3 +1,4 @@
+import { Prisma, SubtaskStatus } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import {
@@ -99,53 +100,61 @@ export async function getExecutiveSlaConfig(
 }
 
 const openBeyondSlaWhere = (
-  taskFilter: Record<string, unknown>,
+  taskFilter: Prisma.TaskWhereInput,
   slaThreshold: Date
-) => ({
-  ...taskFilter,
-  OR: [
-    { status: 'open', createdAt: { lt: slaThreshold } },
+): Prisma.TaskWhereInput => ({
+  AND: [
+    taskFilter,
     {
-      subtasks: {
-        some: {
-          status: 'pending',
-          createdAt: { lt: slaThreshold },
+      OR: [
+        { status: 'open', createdAt: { lt: slaThreshold } },
+        {
+          subtasks: {
+            some: {
+              status: SubtaskStatus.pending,
+              createdAt: { lt: slaThreshold },
+            },
+          },
         },
-      },
+      ],
     },
   ],
 });
 
 const overdueWhere = (
-  taskFilter: Record<string, unknown>,
+  taskFilter: Prisma.TaskWhereInput,
   slaThreshold: Date
-) => ({
-  ...taskFilter,
-  OR: [
+): Prisma.TaskWhereInput => ({
+  AND: [
+    taskFilter,
     {
-      status: 'overdue',
       OR: [
-        { AND: [{ dueDate: { not: null } }, { dueDate: { lt: slaThreshold } }] },
-        { dueDate: null, createdAt: { lt: slaThreshold } },
-      ],
-    },
-    {
-      status: { in: ['open', 'in_progress'] },
-      OR: [
-        { AND: [{ dueDate: { not: null } }, { dueDate: { lt: slaThreshold } }] },
-        { dueDate: null, createdAt: { lt: slaThreshold } },
-      ],
-    },
-    {
-      subtasks: {
-        some: {
-          AND: [
-            { dueDate: { not: null } },
-            { dueDate: { lt: slaThreshold } },
-            { status: { not: 'completed' } },
+        {
+          status: 'overdue',
+          OR: [
+            { AND: [{ dueDate: { not: null } }, { dueDate: { lt: slaThreshold } }] },
+            { dueDate: null, createdAt: { lt: slaThreshold } },
           ],
         },
-      },
+        {
+          status: { in: ['open', 'in_progress'] },
+          OR: [
+            { AND: [{ dueDate: { not: null } }, { dueDate: { lt: slaThreshold } }] },
+            { dueDate: null, createdAt: { lt: slaThreshold } },
+          ],
+        },
+        {
+          subtasks: {
+            some: {
+              AND: [
+                { dueDate: { not: null } },
+                { dueDate: { lt: slaThreshold } },
+                { status: { not: SubtaskStatus.completed } },
+              ],
+            },
+          },
+        },
+      ],
     },
   ],
 });
@@ -157,8 +166,16 @@ export async function countOpenBeyondSla(
 ): Promise<number> {
   const slaThreshold = startOfDay(subDays(new Date(), slaConfig.openSlaDays));
   const rows = await prisma.task.findMany({
-    where: openBeyondSlaWhere(taskFilter, slaThreshold),
-    select: { id: true, status: true, createdAt: true, subtasks: { where: { status: 'pending', createdAt: { lt: slaThreshold } }, select: { id: true } } },
+    where: openBeyondSlaWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold),
+    select: {
+      id: true,
+      status: true,
+      createdAt: true,
+      subtasks: {
+        where: { status: SubtaskStatus.pending, createdAt: { lt: slaThreshold } },
+        select: { id: true },
+      },
+    },
   });
 
   const now = new Date();
@@ -178,7 +195,7 @@ export async function countOverdueBeyondSla(
   const slaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
 
   const rows = await prisma.task.findMany({
-    where: overdueWhere(taskFilter, slaThreshold),
+    where: overdueWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold),
     select: {
       id: true,
       dueDate: true,
@@ -188,7 +205,7 @@ export async function countOverdueBeyondSla(
           AND: [
             { dueDate: { not: null } },
             { dueDate: { lt: slaThreshold } },
-            { status: { not: 'completed' } },
+            { status: { not: SubtaskStatus.completed } },
           ],
         },
         select: { dueDate: true },
@@ -204,7 +221,8 @@ export async function countOverdueBeyondSla(
     const worstSubtaskDue =
       overdueSubtasks.length > 0
         ? overdueSubtasks.reduce(
-            (min: Date | null, s) => (!min || s.dueDate < min ? s.dueDate : min),
+            (min: Date | null, s: { dueDate: Date | null }) =>
+              !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min,
             null as Date | null
           )
         : null;
