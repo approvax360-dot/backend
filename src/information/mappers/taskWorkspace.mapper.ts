@@ -138,7 +138,7 @@ export function computeTaskWorkspaceActions(
     checklist.total > 0 && checklist.completed < checklist.total;
   const canSubmitForApproval =
     canActOnTask &&
-    (row.status === 'in_progress' || row.status === 'overdue') &&
+    (row.status === 'in_progress' || row.status === 'overdue' || row.status === 'at_risk') &&
     !incompleteChecklist;
 
   let primaryAction: TaskWorkspaceActionsDto['primaryAction'] = null;

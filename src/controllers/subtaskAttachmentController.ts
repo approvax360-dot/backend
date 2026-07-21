@@ -3,7 +3,14 @@ import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import path from 'path';
 import fs from 'fs/promises';
-import { uploadBufferToCloudinary } from '../utils/cloudinary';
+import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
+import {
+  getCloudinaryDeliveryUrl,
+  getMimeTypeForFilename,
+  isCloudinaryUrl,
+  localUploadExists,
+  resolveLocalUploadPath,
+} from '../utils/attachmentDelivery';
 
 // ============================================
 // GET SUBTASK ATTACHMENTS
@@ -59,6 +66,87 @@ export const getSubtaskAttachments = async (req: AuthRequest, res: Response) => 
   } catch (error: any) {
     console.error('Error fetching subtask attachments:', error);
     res.status(500).json({ error: 'Failed to fetch attachments', details: error.message });
+  }
+};
+
+// ============================================
+// SERVE SUBTASK ATTACHMENT FILE
+// ============================================
+export const serveSubtaskAttachmentFile = async (req: AuthRequest, res: Response) => {
+  try {
+    const { subtaskId, attachmentId } = req.params;
+    const userId = req.user!.userId;
+    const disposition = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
+
+    const subtask = await prisma.subtask.findUnique({
+      where: { id: subtaskId },
+      select: {
+        id: true,
+        createdById: true,
+        assigneeId: true,
+        parentTask: {
+          select: {
+            id: true,
+            creatorId: true,
+            assigneeId: true,
+          },
+        },
+      },
+    });
+
+    if (!subtask) {
+      res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    const canView =
+      subtask.createdById === userId ||
+      subtask.assigneeId === userId ||
+      subtask.parentTask.creatorId === userId ||
+      subtask.parentTask.assigneeId === userId ||
+      req.user!.role === 'admin';
+
+    if (!canView) {
+      res.status(403).json({ error: 'You do not have permission to view attachments for this subtask' });
+      return;
+    }
+
+    const attachment = await prisma.subtaskAttachment.findUnique({
+      where: { id: attachmentId },
+    });
+
+    if (!attachment || attachment.subtaskId !== subtaskId) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    const { fileUrl, fileName } = attachment;
+    const mimeType = attachment.mimeType || getMimeTypeForFilename(fileName);
+
+    if (isCloudinaryUrl(fileUrl)) {
+      res.redirect(getCloudinaryDeliveryUrl(fileUrl, fileName, disposition));
+      return;
+    }
+
+    const uploadsRoot = path.join(__dirname, '../../uploads');
+    if (!localUploadExists(fileUrl, uploadsRoot)) {
+      res.status(404).json({
+        error: 'Attachment file not found',
+        message: 'The file is no longer available on the server. Please re-upload the attachment.',
+      });
+      return;
+    }
+
+    const fullPath = resolveLocalUploadPath(fileUrl, uploadsRoot);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="${fileName.replace(/"/g, '')}"`
+    );
+    res.sendFile(path.resolve(fullPath));
+  } catch (error: any) {
+    console.error('Error serving subtask attachment:', error);
+    res.status(500).json({ error: 'Failed to serve attachment', details: error.message });
   }
 };
 
@@ -216,12 +304,20 @@ export const deleteSubtaskAttachment = async (req: AuthRequest, res: Response) =
       return;
     }
 
-    // Delete file from filesystem
     if (attachment.fileUrl) {
-      const absolutePath = path.join(__dirname, '../..', attachment.fileUrl);
-      await fs.unlink(absolutePath).catch(() => {
-        console.warn(`Failed to delete file: ${absolutePath}`);
-      });
+      if (isCloudinaryUrl(attachment.fileUrl)) {
+        const publicId = extractPublicIdFromUrl(attachment.fileUrl);
+        if (publicId) {
+          await deleteFileFromCloudinary(publicId).catch((err) => {
+            console.warn(`Failed to delete Cloudinary file: ${publicId}`, err);
+          });
+        }
+      } else {
+        const absolutePath = path.join(__dirname, '../..', attachment.fileUrl);
+        await fs.unlink(absolutePath).catch(() => {
+          console.warn(`Failed to delete file: ${absolutePath}`);
+        });
+      }
     }
 
     await prisma.subtaskAttachment.delete({

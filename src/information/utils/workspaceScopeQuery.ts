@@ -27,15 +27,20 @@ export async function buildWorkspaceScopeWhere(
   }
 }
 
-export async function buildWorkspaceScopeWhereWithStatus(
+/**
+ * Build the same Prisma where-clause the task list uses for a focus-card preset
+ * (project/folder/meMode scope only — no other toolbar filters).
+ */
+export async function buildWorkspaceScopeWhereWithFocusPreset(
   req: AuthRequest,
-  status: string,
+  preset: 'showCompletedThisMonthOnly' | 'showNeedsAttentionOnly' | 'showOverdueOnly',
 ): Promise<Record<string, unknown>> {
   const savedQuery = { ...req.query };
-  const scopedQuery: Record<string, unknown> = { ...req.query, status };
+  const scopedQuery: Record<string, unknown> = { ...req.query };
   for (const key of FOCUS_CARD_PARAMS) {
     delete scopedQuery[key];
   }
+  scopedQuery[preset] = 'true';
   req.query = scopedQuery as AuthRequest['query'];
   try {
     return await buildTaskListWhere(req);

@@ -82,6 +82,7 @@ export const NotificationTypes = {
   DUE_DATE_CHANGE_REJECTED: 'due_date_change_rejected',
   MEETING_INVITATION: 'meeting_invitation',
   MEETING_INVITATION_RESPONSE: 'meeting_invitation_response',
+  CALENDAR_SYNC: 'calendar_sync',
   AGENDA_ITEM_ACKNOWLEDGED: 'agenda_item_acknowledged',
   INFO_DESK_PUBLISHED: 'info_desk_published',
   INFO_DESK_REMINDER: 'info_desk_reminder',

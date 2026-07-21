@@ -1,7 +1,7 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { logSubtaskActivity } from '../utils/subtaskHelpers';
+import { logSubtaskActivity, updateParentTaskStatus } from '../utils/subtaskHelpers';
 
 // ============================================
 // SUBMIT SUBTASK FOR REVIEW
@@ -349,6 +349,9 @@ export const approveSubtask = async (req: AuthRequest, res: Response) => {
         });
         console.log(`[SubtaskReview] All subtasks approved for task ${subtask.parentTask.id} — marked subtasksReviewed=true`);
       }
+
+      // Recalculate parent status (e.g. at_risk → in_progress when all subtasks are done)
+      await updateParentTaskStatus(subtask.parentTask.id);
     } catch (autoSetErr) {
       console.error('Failed to auto-set subtasksReviewed on parent task:', autoSetErr);
       // Don't fail the approval — just log the error

@@ -15,6 +15,9 @@ import {
   CarryForwardSuggestion,
   IntelligenceUserRef,
 } from './types';
+import { OVERDUE_EXEMPT_STATUSES } from '../../information/utils/overdueStatus';
+
+const OVERDUE_EXEMPT_STATUS_SET = new Set(OVERDUE_EXEMPT_STATUSES);
 
 const toIso = (d?: Date | string | null): string | null => {
   if (!d) return null;
@@ -34,7 +37,8 @@ const isOverdue = (d?: Date | string | null): boolean => {
   }
 };
 
-const isCompletedTaskStatus = (s?: string | null) => s === 'completed';
+/** True for statuses where a past due date should not be surfaced as "overdue" — resolved or workflow-held work. */
+const isCompletedTaskStatus = (s?: string | null) => Boolean(s && OVERDUE_EXEMPT_STATUS_SET.has(s));
 
 const buildExecutiveSummary = (
   document: IntelligenceDocument,

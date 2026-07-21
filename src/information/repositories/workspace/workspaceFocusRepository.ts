@@ -1,9 +1,9 @@
 import prisma from '../../../database';
 import { AuthRequest } from '../../../middleware/auth';
-import { utcDayBounds, utcMonthStart } from '../../utils/dueDateAttention';
+import { utcDayBounds } from '../../utils/dueDateAttention';
 import {
   buildWorkspaceScopeWhere,
-  buildWorkspaceScopeWhereWithStatus,
+  buildWorkspaceScopeWhereWithFocusPreset,
 } from '../../utils/workspaceScopeQuery';
 import { buildActiveNotOverdueExemptWhere } from '../../utils/overdueStatus';
 import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
@@ -18,7 +18,6 @@ function andWhere(
 export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFocusDto> {
   const base = await buildWorkspaceScopeWhere(req);
   const { todayStart, todayEnd } = utcDayBounds();
-  const monthStart = utcMonthStart();
 
   const activeNotCompleted = { status: { notIn: ['completed', 'approved'] } };
   // Workflow-held statuses (e.g. pending_approval) must never count as "overdue"
@@ -26,14 +25,12 @@ export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFo
   // and the Overdue status badge logic so the card total always matches the table.
   const activeNotOverdueExempt = buildActiveNotOverdueExemptWhere();
 
-  const completedBase = await buildWorkspaceScopeWhereWithStatus(req, 'completed');
-
   const [
     needsAttention,
     dueToday,
     overdue,
     inProgress,
-    completedThisMonth,
+    completedThisMonthWhere,
   ] = await Promise.all([
     prisma.task.count({
       where: andWhere(base, {
@@ -75,12 +72,12 @@ export async function countWorkspaceFocus(req: AuthRequest): Promise<WorkspaceFo
     prisma.task.count({
       where: andWhere(base, { status: 'in_progress' }),
     }),
-    prisma.task.count({
-      where: andWhere(completedBase, {
-        updatedAt: { gte: monthStart },
-      }),
-    }),
+    buildWorkspaceScopeWhereWithFocusPreset(req, 'showCompletedThisMonthOnly'),
   ]);
+
+  const completedThisMonth = await prisma.task.count({
+    where: completedThisMonthWhere,
+  });
 
   return {
     needsAttention,

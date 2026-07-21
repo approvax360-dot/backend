@@ -25,6 +25,7 @@ import {
   getTaskAttachments,
   uploadAttachment,
   deleteAttachment,
+  serveTaskAttachmentFile,
   getWaitingOnTasks,
   exportTasks,
   importTasks,
@@ -156,6 +157,8 @@ router.get('/:id/approvers', getTaskApprovers);
 router.post('/:id/approvers', addOrOverrideApprovers);
 router.post('/:id/approvers/override', adminOverrideApproval);
 router.get('/:id/attachments', getTaskAttachments);
+router.get('/:id/attachments/:attachmentId/file', serveTaskAttachmentFile);
+router.get('/:taskId/attachments/:attachmentId/file', serveTaskAttachmentFile);
 router.get('/:id/reminder-history', getReminderHistory);
 // Checklist routes - MUST come before /:id to avoid route conflicts
 // Bulk update route must come before individual item routes to avoid route conflicts

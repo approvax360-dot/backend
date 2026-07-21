@@ -26,7 +26,8 @@ import {
 import {
   getSubtaskAttachments,
   uploadSubtaskAttachment,
-  deleteSubtaskAttachment
+  deleteSubtaskAttachment,
+  serveSubtaskAttachmentFile,
 } from '../controllers/subtaskAttachmentController';
 import {
   submitSubtaskForReview,
@@ -84,6 +85,7 @@ router.put('/:subtaskId/checklist/reorder', reorderChecklistItems);
 
 // Attachments
 router.get('/:subtaskId/attachments', getSubtaskAttachments);
+router.get('/:subtaskId/attachments/:attachmentId/file', serveSubtaskAttachmentFile);
 router.post('/:subtaskId/attachments', upload.single('file'), uploadSubtaskAttachment);
 router.delete('/:subtaskId/attachments/:attachmentId', deleteSubtaskAttachment);
 

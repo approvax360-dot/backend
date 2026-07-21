@@ -1,6 +1,8 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
+import { resolveEventWindow } from '../utils/eventTime';
+import { schedulePlannerSync, deletePlannerSync } from '../services/calendarSync/syncEngine';
 
 // Get all personal tasks for the logged-in user
 export const getPersonalTasks = async (req: AuthRequest, res: Response) => {
@@ -22,7 +24,7 @@ export const createPersonalTask = async (req: AuthRequest, res: Response) => {
       body: req.body,
       userId: req.user?.userId,
     });
-    const { title, content, dueDate, reminderAt, category, priority } = req.body;
+    const { title, content, dueDate, reminderAt, category, priority, startAt, endAt } = req.body;
     if (!title) {
       console.log('[createPersonalTask] Validation failed: title is required');
       return res.status(400).json({ error: 'Title is required' });
@@ -63,20 +65,34 @@ export const createPersonalTask = async (req: AuthRequest, res: Response) => {
       }
     };
 
+    const cat = category || 'task';
+    let parsedStartAt = startAt ? new Date(startAt) : null;
+    let parsedEndAt = endAt ? new Date(endAt) : null;
+    const normalizedDue = normalizeDate(dueDate);
+    if (!parsedStartAt && normalizedDue && cat === 'meeting') {
+      const w = resolveEventWindow(normalizedDue, '09:00', '1 hour', null);
+      if (w) {
+        parsedStartAt = w.startAt;
+        parsedEndAt = w.endAt;
+      }
+    }
+
     const newTask = await prisma.personalTask.create({
       data: {
         title,
         content,
-        dueDate: normalizeDate(dueDate),
-        // reminderAt should preserve time, so use original date
+        dueDate: normalizedDue,
         reminderAt: reminderAt ? new Date(reminderAt) : null,
-        category: category || 'task',
+        startAt: parsedStartAt,
+        endAt: parsedEndAt,
+        category: cat,
         priority: priority || 'medium',
         userId: req.user!.userId,
       },
     });
     console.log('[createPersonalTask] Task created successfully:', newTask.id);
     res.status(201).json(newTask);
+    setImmediate(() => schedulePlannerSync(newTask.id));
   } catch (error) {
     console.error('[createPersonalTask] Error:', error);
     res.status(500).json({ error: 'Failed to create personal task' });
@@ -87,7 +103,8 @@ export const createPersonalTask = async (req: AuthRequest, res: Response) => {
 export const updatePersonalTask = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const { title, content, dueDate, reminderAt, category, priority, completed } = req.body;
+    const { title, content, dueDate, reminderAt, category, priority, completed, startAt, endAt } =
+      req.body;
 
     const task = await prisma.personalTask.findUnique({ where: { id } });
     if (!task || task.userId !== req.user!.userId) {
@@ -130,20 +147,35 @@ export const updatePersonalTask = async (req: AuthRequest, res: Response) => {
       }
     };
 
+    const normalizedDue = normalizeDate(dueDate);
+    const cat = category ?? task.category;
+    let parsedStartAt =
+      startAt !== undefined ? (startAt ? new Date(startAt) : null) : task.startAt;
+    let parsedEndAt = endAt !== undefined ? (endAt ? new Date(endAt) : null) : task.endAt;
+    if (startAt === undefined && endAt === undefined && normalizedDue && cat === 'meeting' && !parsedStartAt) {
+      const w = resolveEventWindow(normalizedDue, '09:00', '1 hour', null);
+      if (w) {
+        parsedStartAt = w.startAt;
+        parsedEndAt = w.endAt;
+      }
+    }
+
     const updatedTask = await prisma.personalTask.update({
       where: { id },
       data: {
         title,
         content,
-        dueDate: normalizeDate(dueDate),
-        // reminderAt should preserve time, so use original date
+        dueDate: normalizedDue,
         reminderAt: reminderAt ? new Date(reminderAt) : null,
+        startAt: parsedStartAt,
+        endAt: parsedEndAt,
         category,
         priority,
         completed,
       },
     });
     res.json(updatedTask);
+    setImmediate(() => schedulePlannerSync(id));
   } catch (error) {
     res.status(500).json({ error: 'Failed to update personal task' });
   }
@@ -159,6 +191,7 @@ export const deletePersonalTask = async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ error: 'Task not found or access denied' });
     }
 
+    await deletePlannerSync(id);
     await prisma.personalTask.delete({ where: { id } });
     res.status(204).send();
   } catch (error) {

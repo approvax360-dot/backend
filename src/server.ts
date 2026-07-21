@@ -29,6 +29,8 @@ import dashboardRoutes from './routes/dashboard';
 import executiveRoutes from './routes/executive';
 import userDashboardRoutes from './routes/userDashboard';
 import documentRoutes from './routes/documents';
+import meetingRoutes from './routes/meetings';
+import calendarSyncRoutes from './routes/calendarSync';
 import settingsRoutes from './routes/settings';
 import personalTaskRoutes from './routes/personalTasks';
 import projectRoutes from './routes/projects';
@@ -48,6 +50,7 @@ import workflowTemplateRoutes from './routes/workflowTemplates';
 import vendorRoutes from './routes/vendors';
 import uploadRoutes from './routes/upload';
 import broadcastRoutes from './routes/broadcasts';
+import { legacyUploadFallback } from './middleware/legacyUploadFallback';
 import infodeskRoutes from './routes/infodesk';
 import erneRoutes from './routes/erne';
 import momentumRoutes from './routes/momentum';
@@ -60,6 +63,7 @@ import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
+import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -346,18 +350,19 @@ if (fs.existsSync(publicPath)) {
 // Serve uploads directory for attachments
 const uploadsPath = path.join(__dirname, '../uploads');
 const uploadsPathAlt = path.join(__dirname, '../../uploads');
-if (fs.existsSync(uploadsPath)) {
-  app.use('/uploads', express.static(uploadsPath));
-  console.log(`[Server] Serving uploads from: ${uploadsPath}`);
-} else if (fs.existsSync(uploadsPathAlt)) {
-  app.use('/uploads', express.static(uploadsPathAlt));
-  console.log(`[Server] Serving uploads from: ${uploadsPathAlt}`);
-} else {
-  // Create uploads directory if it doesn't exist
-  fs.mkdirSync(uploadsPathAlt, { recursive: true });
-  app.use('/uploads', express.static(uploadsPathAlt));
-  console.log(`[Server] Created and serving uploads from: ${uploadsPathAlt}`);
-}
+const activeUploadsPath = fs.existsSync(uploadsPath)
+  ? uploadsPath
+  : fs.existsSync(uploadsPathAlt)
+    ? uploadsPathAlt
+    : (fs.mkdirSync(uploadsPathAlt, { recursive: true }), uploadsPathAlt);
+
+app.use('/uploads', (req, _res, next) => {
+  (req as any).uploadsRoot = activeUploadsPath;
+  next();
+});
+app.use('/uploads', express.static(activeUploadsPath));
+app.use('/uploads', legacyUploadFallback);
+console.log(`[Server] Serving uploads from: ${activeUploadsPath}`);
 
 // API Documentation
 try {
@@ -479,6 +484,8 @@ app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/executive', executiveRoutes);
 app.use('/api/user-dashboard', userDashboardRoutes);
 app.use('/api/documents', documentRoutes);
+app.use('/api/meetings', meetingRoutes);
+app.use('/api/calendar-sync', calendarSyncRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/projects', projectPermissionRoutes); // Project permissions routes
@@ -642,7 +649,9 @@ cron.schedule('15 0 * * *', async () => {
   timezone: 'UTC'
 });
 
-// ❌ DISABLED: Dev mode initialization removed to prevent duplicate task instances on server restart
+registerCalendarSyncCrons(cron);
+
+// ❌ DISABLED: Dev mode initialization removed
 // Recurring tasks should only be created by the cron job (runs daily at 2:00 AM UTC)
 // If you need to test recurring tasks in development, use the manual trigger endpoint:
 // POST /api/tasks/dev/trigger-recurring-tasks

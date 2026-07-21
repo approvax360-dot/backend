@@ -346,3 +346,37 @@ export async function createDocumentVersionSnapshot(
   });
   return created;
 }
+
+/**
+ * Series title consistency: instances of a meeting series get auto-generated titles
+ * "{base title} #{n} — {date}". Base title = first meeting in the series with any
+ * "#N …" suffix stripped. The series root may be the parent document itself (its own
+ * meetingSeriesId is null), so match on meetingSeriesId OR id.
+ */
+export async function buildSeriesInstanceTitle(
+  seriesId: string,
+  meetingDate?: Date | null
+): Promise<string | null> {
+  const siblings = await prisma.document.findMany({
+    where: { OR: [{ meetingSeriesId: seriesId }, { id: seriesId }] },
+    select: { title: true, createdAt: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (siblings.length === 0) return null;
+
+  const first = siblings[0].title || 'Meeting';
+  const base = first.replace(/\s*#\d+.*$/, '').trim() || first;
+  const instanceNumber = siblings.length + 1;
+
+  let dateSuffix = '';
+  if (meetingDate && !isNaN(meetingDate.getTime())) {
+    dateSuffix = ` — ${meetingDate.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      timeZone: 'UTC',
+    })}`;
+  }
+
+  return `${base} #${instanceNumber}${dateSuffix}`;
+}

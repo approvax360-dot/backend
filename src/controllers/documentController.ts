@@ -3,7 +3,7 @@ import { Response } from 'express';
 
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { createTasksFromMOMActionItems, createDocumentVersionSnapshot } from '../services/documentService';
+import { createTasksFromMOMActionItems, createDocumentVersionSnapshot, buildSeriesInstanceTitle } from '../services/documentService';
 import { generateMeetingIntelligence } from '../services/meetingIntelligence';
 import {
   collectSeriesDocumentIds,
@@ -16,6 +16,7 @@ import {
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { invalidateApprovalBucketForUser } from '../services/approvalBucketCount';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
+import { scheduleMeetingSync } from '../services/calendarSync/syncEngine';
 import { format } from 'date-fns';
 
 // Helper function to compute displayNumber from itemNumber and parent
@@ -736,7 +737,8 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
       carryForwardItems, // Array of { agendaItemId, documentId } from previous MOM
     } = req.body;
 
-    if (!projectId || !documentTypeId || !title) {
+    // Title may be omitted for series instances — it is auto-generated below.
+    if (!projectId || !documentTypeId || (!title && !parentMeetingId && !meetingSeriesId)) {
       res.status(400).json({ error: 'Project ID, document type ID, and title are required' });
       return;
     }
@@ -811,6 +813,22 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
       }
     }
 
+    // Series instances get an auto-generated title for naming consistency:
+    // "{base title} #{n} — {date}". User-typed titles are ignored for instances.
+    let finalTitle: string = title;
+    if (resolvedSeriesId && parentMeetingId) {
+      try {
+        const generated = await buildSeriesInstanceTitle(resolvedSeriesId, parsedMeetingDate);
+        if (generated) finalTitle = generated;
+      } catch (titleError: any) {
+        console.warn('Series title generation failed, using provided title:', titleError?.message);
+      }
+    }
+    if (!finalTitle) {
+      res.status(400).json({ error: 'Title is required' });
+      return;
+    }
+
     // Create document with main agenda items and participants first
     const document = await prisma.document.create({
       data: {
@@ -819,7 +837,7 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
         departmentId: departmentId || null,
         folderId: folderId || null,
         templateId: templateId || null,
-        title,
+        title: finalTitle,
         sequenceNumber,
         meetingDate: parsedMeetingDate,
         meetingTime: meetingTime || null,
@@ -1126,51 +1144,73 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
     }
 
     res.status(201).json(documentWithAllItems);
+    if (documentWithAllItems?.id && documentWithAllItems.meetingDate) {
+      setImmediate(() => scheduleMeetingSync(documentWithAllItems!.id));
+    }
   } catch (error: any) {
     console.error('Create document error:', error);
     res.status(500).json({ error: 'Failed to create document' });
   }
 };
 
+// Roles that participate in the meeting and must RSVP. CC is informational only.
+const RSVP_PARTICIPANT_ROLES = ['attendee', 'decision_maker', 'contributor'];
+
 // Helper function to send meeting invitations
 const sendMeetingInvitations = async (documentId: string, participants: any[]) => {
   try {
-    const internalUsers = participants.filter(p => p.userId && p.role === 'attendee');
-    const userIds = internalUsers.map(p => p.userId!);
-    
-    if (userIds.length > 0) {
-      const document = await prisma.document.findUnique({
-        where: { id: documentId },
-        select: { 
-          title: true, 
-          meetingDate: true, 
-          meetingTime: true, 
-          meetingLocation: true,
-          createdBy: {
-            select: { name: true }
-          }
+    const rsvpUserIds = participants
+      .filter(p => p.userId && RSVP_PARTICIPANT_ROLES.includes(p.role || 'attendee'))
+      .map(p => p.userId!);
+    const ccUserIds = participants
+      .filter(p => p.userId && p.role === 'cc')
+      .map(p => p.userId!);
+
+    if (rsvpUserIds.length === 0 && ccUserIds.length === 0) return;
+
+    const document = await prisma.document.findUnique({
+      where: { id: documentId },
+      select: {
+        title: true,
+        meetingDate: true,
+        meetingTime: true,
+        meetingLocation: true,
+        createdBy: {
+          select: { name: true }
         }
-      });
-      
-      if (document) {
-        const meetingDateStr = document.meetingDate 
-          ? format(new Date(document.meetingDate), 'PPP')
-          : 'TBD';
-        const meetingTimeStr = document.meetingTime || '';
-        const locationStr = document.meetingLocation || '';
-        
-        const dateTimeLocation = [meetingDateStr, meetingTimeStr, locationStr]
-          .filter(Boolean)
-          .join(' • ');
-        
-        await createNotificationsForUsers(userIds, {
-          type: NotificationTypes.MEETING_INVITATION,
-          title: 'Meeting Invitation',
-          message: `You've been invited to "${document.title}"${dateTimeLocation ? ` on ${dateTimeLocation}` : ''}`,
-          link: `/documents/${documentId}/invitation`,
-          metadata: { documentId, invitationType: 'meeting' }
-        });
       }
+    });
+    if (!document) return;
+
+    const meetingDateStr = document.meetingDate
+      ? format(new Date(document.meetingDate), 'PPP')
+      : 'TBD';
+    const meetingTimeStr = document.meetingTime || '';
+    const locationStr = document.meetingLocation || '';
+
+    const dateTimeLocation = [meetingDateStr, meetingTimeStr, locationStr]
+      .filter(Boolean)
+      .join(' • ');
+
+    if (rsvpUserIds.length > 0) {
+      await createNotificationsForUsers(rsvpUserIds, {
+        type: NotificationTypes.MEETING_INVITATION,
+        title: 'Meeting Invitation',
+        message: `You've been invited to "${document.title}"${dateTimeLocation ? ` on ${dateTimeLocation}` : ''}`,
+        link: `/documents/${documentId}/invitation`,
+        metadata: { documentId, invitationType: 'meeting' }
+      });
+    }
+
+    // CC recipients get a plain informational notification without an RSVP link.
+    if (ccUserIds.length > 0) {
+      await createNotificationsForUsers(ccUserIds, {
+        type: NotificationTypes.MEETING_INVITATION,
+        title: 'Meeting shared with you (FYI)',
+        message: `"${document.title}"${dateTimeLocation ? ` on ${dateTimeLocation}` : ''} was shared with you for information. No response needed.`,
+        link: `/documents/${documentId}`,
+        metadata: { documentId, invitationType: 'cc' }
+      });
     }
   } catch (error) {
     console.error('Error sending meeting invitations:', error);
@@ -1556,6 +1596,9 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
     }
 
     res.json(documentWithRelations);
+    if (documentWithRelations?.id) {
+      setImmediate(() => scheduleMeetingSync(documentWithRelations!.id));
+    }
   } catch (error: any) {
     console.error('Update document error:', error);
     res.status(500).json({ error: 'Failed to update document' });
@@ -1570,10 +1613,9 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
     const document = await prisma.document.findUnique({
       where: { id },
       include: {
+        // All participants: invitations go to attendee/decision_maker/contributor,
+        // CC gets an informational notification. Approvers stay attendees-only below.
         participants: {
-          where: {
-            role: 'attendee',
-          },
           include: {
             user: true,
           },
@@ -1625,7 +1667,7 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       // Only create approvers if this is a new submission (draft status)
       // Create approvers from attendees (only internal users with userId)
       const approvers = document.participants
-        .filter((p) => p.userId)
+        .filter((p) => p.userId && p.role === 'attendee')
         .map((p, index) => ({
           // documentId is automatically set by Prisma in nested create
           levelOrder: index + 1,
@@ -1706,12 +1748,13 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
         errors: momTaskErrors.length > 0 ? momTaskErrors : undefined,
       },
     });
+    setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {
     console.error('Submit document error:', error);
     console.error('Error details:', error.message, error.stack);
-    res.status(500).json({ 
+    res.status(500).json({
       error: 'Failed to submit document',
-      details: error.message 
+      details: error.message,
     });
   }
 };
@@ -1881,6 +1924,7 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
 
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
     res.json(updated);
+    setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {
     console.error('Approve document error:', error);
     res.status(500).json({ error: 'Failed to process approval' });
@@ -2758,6 +2802,7 @@ export const updateMeetingPhase = async (req: AuthRequest, res: Response): Promi
     });
 
     res.json(updated);
+    setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {
     console.error('Update meeting phase error:', error);
     res.status(500).json({ error: 'Failed to update meeting phase' });
@@ -3211,6 +3256,7 @@ export const finishMeeting = async (req: AuthRequest, res: Response): Promise<vo
       undiscussedTopics,
       intelligence,
     });
+    setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {
     console.error('Finish meeting error:', error);
     res.status(500).json({ error: 'Failed to finish meeting' });

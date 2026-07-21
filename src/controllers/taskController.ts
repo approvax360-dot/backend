@@ -48,7 +48,14 @@ import {
 import { createTaskMentionMessage } from '../services/chatService';
 import fs from 'fs/promises';
 import ExcelJS from 'exceljs';
-import { uploadBufferToCloudinary } from '../utils/cloudinary';
+import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
+import {
+  getCloudinaryDeliveryUrl,
+  getMimeTypeForFilename,
+  isCloudinaryUrl,
+  localUploadExists,
+  resolveLocalUploadPath,
+} from '../utils/attachmentDelivery';
 import { sheetToJson } from '../utils/excelUtils';
 import { buildTaskListWhere } from '../utils/taskListQuery';
 import { generateTasksExport } from '../services/taskExportService';
@@ -1583,6 +1590,58 @@ export const getTaskAttachments = async (req: AuthRequest, res: Response): Promi
   }
 };
 
+// Serve attachment file (view or download)
+export const serveTaskAttachmentFile = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, taskId, attachmentId } = req.params;
+    const actualTaskId = taskId || id;
+    const disposition = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
+
+    const accessCheck = await checkTaskAccess(req, actualTaskId);
+    if (!accessCheck.hasAccess) {
+      res.status(403).json({ error: accessCheck.reason || 'Access denied' });
+      return;
+    }
+
+    const attachment = await prisma.attachment.findUnique({
+      where: { id: attachmentId },
+    });
+
+    if (!attachment || attachment.taskId !== actualTaskId) {
+      res.status(404).json({ error: 'Attachment not found' });
+      return;
+    }
+
+    const { filepath, filename } = attachment;
+    const mimeType = attachment.mimeType || getMimeTypeForFilename(filename);
+
+    if (isCloudinaryUrl(filepath)) {
+      res.redirect(getCloudinaryDeliveryUrl(filepath, filename, disposition));
+      return;
+    }
+
+    const uploadsRoot = path.join(__dirname, '../../uploads');
+    if (!localUploadExists(filepath, uploadsRoot)) {
+      res.status(404).json({
+        error: 'Attachment file not found',
+        message: 'The file is no longer available on the server. Please re-upload the attachment.',
+      });
+      return;
+    }
+
+    const fullPath = resolveLocalUploadPath(filepath, uploadsRoot);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="${filename.replace(/"/g, '')}"`
+    );
+    res.sendFile(path.resolve(fullPath));
+  } catch (error: any) {
+    console.error('Serve attachment error:', error);
+    res.status(500).json({ error: 'Failed to serve attachment', details: error.message });
+  }
+};
+
 // Upload attachment
 export const uploadAttachment = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -1745,12 +1804,20 @@ export const deleteAttachment = async (req: AuthRequest, res: Response): Promise
       where: { id: attachmentId },
     });
 
-    // Delete file from filesystem
     if (attachment.filepath) {
-      const absolutePath = path.join(__dirname, '../..', attachment.filepath);
-      await fs.unlink(absolutePath).catch(() => {
-        console.warn(`Failed to delete file: ${absolutePath}`);
-      });
+      if (isCloudinaryUrl(attachment.filepath)) {
+        const publicId = extractPublicIdFromUrl(attachment.filepath);
+        if (publicId) {
+          await deleteFileFromCloudinary(publicId).catch((err) => {
+            console.warn(`Failed to delete Cloudinary file: ${publicId}`, err);
+          });
+        }
+      } else {
+        const absolutePath = path.join(__dirname, '../..', attachment.filepath);
+        await fs.unlink(absolutePath).catch(() => {
+          console.warn(`Failed to delete file: ${absolutePath}`);
+        });
+      }
     }
 
     // Create activity log

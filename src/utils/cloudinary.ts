@@ -150,14 +150,13 @@ export async function uploadBufferToCloudinary(
 ): Promise<{ url: string; public_id: string; secure_url: string }> {
   return new Promise((resolve, reject) => {
     try {
-      // Determine resource type based on mime type.
-      // Use Cloudinary image resource type for PDFs to support inline viewing.
-      const isImage = mimeType?.startsWith('image/') || false;
-      const isPdf = mimeType === 'application/pdf';
-      const resourceType = (isImage || isPdf) ? 'image' : 'raw';
-      
-      // Extract file extension for proper handling
+      // Determine resource type based on mime type and extension.
       const fileExtension = filename.split('.').pop()?.toLowerCase() || '';
+      const isImage = mimeType?.startsWith('image/') || false;
+      const isPdf =
+        mimeType === 'application/pdf' ||
+        fileExtension === 'pdf';
+      const resourceType = (isImage || isPdf) ? 'image' : 'raw';
       
       // Sanitize filename for Cloudinary (remove special characters)
       const sanitizedFilename = filename
@@ -173,6 +172,7 @@ export async function uploadBufferToCloudinary(
           folder: FOLDER_NAME,
           resource_type: resourceType,
           public_id: publicIdWithoutExt,
+          ...(isPdf && resourceType === 'image' ? { format: 'pdf' } : {}),
           // For raw files, preserve the original format
           ...(resourceType === 'raw' && fileExtension ? { format: fileExtension } : {}),
           use_filename: false, // We're using our own public_id
@@ -234,10 +234,17 @@ export async function uploadBufferToCloudinary(
  */
 export async function deleteFileFromCloudinary(publicId: string): Promise<void> {
   try {
-    await cloudinary.uploader.destroy(publicId);
+    const imageResult = await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+    if (imageResult.result === 'not found') {
+      await cloudinary.uploader.destroy(publicId, { resource_type: 'raw' });
+    }
   } catch (error: any) {
-    console.error('Cloudinary delete error:', error);
-    throw new Error(`Failed to delete from Cloudinary: ${error.message}`);
+    try {
+      await cloudinary.uploader.destroy(publicId, { resource_type: 'raw' });
+    } catch (rawError: any) {
+      console.error('Cloudinary delete error:', rawError);
+      throw new Error(`Failed to delete from Cloudinary: ${rawError.message}`);
+    }
   }
 }
 
@@ -246,8 +253,13 @@ export async function deleteFileFromCloudinary(publicId: string): Promise<void> 
  */
 export function extractPublicIdFromUrl(url: string): string | null {
   try {
-    const match = url.match(/\/v\d+\/(.+)\.\w+$/);
-    return match ? match[1] : null;
+    const withoutQuery = url.split('?')[0];
+    const versionMatch = withoutQuery.match(/\/v\d+\/(.+)$/);
+    if (!versionMatch) return null;
+
+    let publicId = decodeURIComponent(versionMatch[1]);
+    publicId = publicId.replace(/\.[^/.]+$/, '');
+    return publicId;
   } catch {
     return null;
   }

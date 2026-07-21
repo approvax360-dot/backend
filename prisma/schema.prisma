@@ -136,6 +136,10 @@ model User {
   // Execution Snapshot Relations
   personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
 
+  // Calendar sync (Google / future providers)
+  calendarConnections CalendarConnection[]
+  calendarEventLinks  CalendarEventLink[]
+
   @@map("users")
 }
 
@@ -1045,6 +1049,10 @@ model PersonalTask {
   content    String?
   dueDate    DateTime?
   reminderAt DateTime? // When to remind the user
+  /// Scheduled start (UTC) for calendar-synced planner events
+  startAt    DateTime?
+  /// Scheduled end (UTC) for calendar-synced planner events
+  endAt      DateTime?
   category   String    @default("task") // 'task' | 'reminder' | 'meeting' | 'note'
   priority   String    @default("medium") // 'low' | 'medium' | 'high'
   completed  Boolean   @default(false)
@@ -1151,6 +1159,8 @@ model Document {
   meetingTime     String? // "14:00" format
   meetingLocation String?
   meetingDuration String? // "2 hours"
+  /// IANA timezone for meetingDate + meetingTime (e.g. Asia/Kolkata). Used by calendar sync.
+  meetingTimezone String?
   
   // === Phase 1: Meeting Identity ===
   meetingType      String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
@@ -1916,4 +1926,58 @@ model PersonalExecutionSnapshot {
 
   @@unique([userId, snapshotDate], map: "userId_snapshotDate")
   @@map("personal_execution_snapshots")
+}
+
+// ============================================
+// Calendar Sync (Google v1, provider-agnostic)
+// ============================================
+
+model CalendarConnection {
+  id                 String    @id @default(uuid()) @map("_id")
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider           String    @default("google") // 'google' | 'outlook' | 'apple' (future)
+  accountEmail       String?
+  accessTokenEnc     String
+  refreshTokenEnc    String?
+  tokenExpiresAt     DateTime?
+  appCalendarId      String? // Dedicated "ApprovaX" calendar in the provider account
+  syncToken          String? // Incremental sync cursor (Google events.list)
+  channelId          String? // Google push notification channel id
+  channelResourceId  String?
+  channelToken       String? // Secret validated on webhook delivery
+  channelExpiresAt   DateTime?
+  status             String    @default("active") // 'active' | 'needs_reauth' | 'error'
+  lastSyncedAt       DateTime?
+  /// JSON: { syncMeetings: boolean, syncPlanner: boolean }
+  settings           String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  eventLinks CalendarEventLink[]
+
+  @@unique([userId, provider])
+  @@index([status])
+  @@map("calendar_connections")
+}
+
+model CalendarEventLink {
+  id             String             @id @default(uuid()) @map("_id")
+  connectionId   String
+  connection     CalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceType     String // 'meeting' | 'personal_task'
+  sourceId       String
+  googleEventId  String
+  contentHash    String?
+  lastPushedAt   DateTime?
+  lastPulledAt   DateTime?
+  status         String             @default("synced") // 'synced' | 'orphaned'
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  @@unique([connectionId, sourceType, sourceId])
+  @@index([connectionId, googleEventId])
+  @@map("calendar_event_links")
 }
