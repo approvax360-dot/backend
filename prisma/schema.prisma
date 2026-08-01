@@ -60,6 +60,7 @@ model User {
   // Document Relations
   createdDocuments     Document[]            @relation("DocumentCreator")
   updatedDocuments     Document[]            @relation("DocumentUpdater")
+  chairedDocuments     Document[]            @relation("DocumentChair")
   documentTemplates    DocumentTemplate[]    @relation("TemplateCreator")
   createdFolders       DocumentFolder[]      @relation("FolderCreator")
   actionItems          AgendaItem[]          @relation("ActionItemAssignee")
@@ -114,6 +115,7 @@ model User {
   subtaskChecklistsCreated   SubtaskChecklistItem[] @relation("SubtaskChecklistCreator")
   subtaskChecklistsAssigned  SubtaskChecklistItem[] @relation("SubtaskChecklistAssignee")
   subtaskChecklistsCompleted SubtaskChecklistItem[] @relation("SubtaskChecklistCompleter")
+  subtaskBaselineRebaselines SubtaskBaselineHistory[] @relation("SubtaskRebaselinedBy")
 
   // InfoDesk Relations
   infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
@@ -123,6 +125,10 @@ model User {
   infoDeskAcknowledgments   InfoDeskAcknowledgment[] @relation("InfoDeskAcknowledgmentUser")
   infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
   infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
+
+  // Calendar sync (Google / future providers)
+  calendarConnections CalendarConnection[]
+  calendarEventLinks  CalendarEventLink[]
 
   @@map("users")
 }
@@ -376,6 +382,9 @@ model Subtask {
   
   // Checklist items
   checklistItems    SubtaskChecklistItem[]
+
+  // Baseline change audit
+  baselineHistory   SubtaskBaselineHistory[]
   
   // Metadata
   organizationId    String?
@@ -522,6 +531,35 @@ model SubtaskChecklistItem {
   @@map("subtask_checklist_items")
 }
 
+// ============================================
+// BASELINE HISTORY (audit trail for re-baseline events)
+// ============================================
+//
+// Each row records one explicit re-baseline action against a subtask, including
+// the previous and new baseline dates, who did it, and an optional reason.
+// This lets PMs prove "what was the committed plan as of date X" months later.
+model SubtaskBaselineHistory {
+  id                  String   @id @default(uuid()) @map("_id")
+  subtaskId           String
+  subtask             Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+
+  // What changed
+  previousStartDate   DateTime?
+  previousDueDate     DateTime?
+  newStartDate        DateTime?
+  newDueDate          DateTime?
+
+  // Who and why
+  rebaselinedById     String
+  rebaselinedBy       User     @relation("SubtaskRebaselinedBy", fields: [rebaselinedById], references: [id])
+  reason              String?
+
+  createdAt           DateTime @default(now())
+
+  @@index([subtaskId, createdAt])
+  @@map("subtask_baseline_history")
+}
+
 model Status {
   id        String   @id @default(uuid()) @map("_id")
   name      String   @unique
@@ -611,10 +649,11 @@ model Comment {
   taskId         String
   task           Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
   userId         String
-  user           User     @relation(fields: [userId], references: [id])
-  content        String
-  organizationId String?
-  createdAt      DateTime @default(now())
+  user             User     @relation(fields: [userId], references: [id])
+  content          String
+  mentionedUserIds String?
+  organizationId   String?
+  createdAt        DateTime @default(now())
 
   @@index([organizationId])
   @@map("comments")
@@ -957,6 +996,10 @@ model PersonalTask {
   content    String?
   dueDate    DateTime?
   reminderAt DateTime? // When to remind the user
+  /// Scheduled start (UTC) for calendar-synced planner events
+  startAt    DateTime?
+  /// Scheduled end (UTC) for calendar-synced planner events
+  endAt      DateTime?
   category   String    @default("task") // 'task' | 'reminder' | 'meeting' | 'note'
   priority   String    @default("medium") // 'low' | 'medium' | 'high'
   completed  Boolean   @default(false)
@@ -968,6 +1011,60 @@ model PersonalTask {
   updatedAt DateTime @updatedAt
 
   @@map("personal_tasks")
+}
+
+// ============================================
+// Calendar Sync (Google v1, provider-agnostic)
+// ============================================
+
+model CalendarConnection {
+  id                 String    @id @default(uuid()) @map("_id")
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider           String    @default("google") // 'google' | 'outlook' | 'apple' (future)
+  accountEmail       String?
+  accessTokenEnc     String
+  refreshTokenEnc    String?
+  tokenExpiresAt     DateTime?
+  appCalendarId      String? // Dedicated "ApprovaX" calendar in the provider account
+  syncToken          String? // Incremental sync cursor (Google events.list)
+  channelId          String? // Google push notification channel id
+  channelResourceId  String?
+  channelToken       String? // Secret validated on webhook delivery
+  channelExpiresAt   DateTime?
+  status             String    @default("active") // 'active' | 'needs_reauth' | 'error'
+  lastSyncedAt       DateTime?
+  /// JSON: { syncMeetings: boolean, syncPlanner: boolean }
+  settings           String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  eventLinks CalendarEventLink[]
+
+  @@unique([userId, provider])
+  @@index([status])
+  @@map("calendar_connections")
+}
+
+model CalendarEventLink {
+  id             String             @id @default(uuid()) @map("_id")
+  connectionId   String
+  connection     CalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceType     String // 'meeting' | 'personal_task'
+  sourceId       String
+  googleEventId  String
+  contentHash    String?
+  lastPushedAt   DateTime?
+  lastPulledAt   DateTime?
+  status         String             @default("synced") // 'synced' | 'orphaned'
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  @@unique([connectionId, sourceType, sourceId])
+  @@index([connectionId, googleEventId])
+  @@map("calendar_event_links")
 }
 
 // ============================================
@@ -1063,6 +1160,27 @@ model Document {
   meetingTime     String? // "14:00" format
   meetingLocation String?
   meetingDuration String? // "2 hours"
+  /// IANA timezone for meetingDate + meetingTime (e.g. Asia/Kolkata). Used by calendar sync.
+  meetingTimezone String?
+  
+  // === Phase 1: Meeting Identity ===
+  meetingType      String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
+  meetingPriority  String? // 'critical' | 'high' | 'normal'
+  confidentiality  String? // 'open' | 'restricted' | 'leadership'
+  chairUserId      String?
+  chair            User?   @relation("DocumentChair", fields: [chairUserId], references: [id])
+  
+  // === Phase 1: Recurrence / Series ===
+  recurrenceType   String? // 'one_time' | 'weekly' | 'monthly' | 'quarterly' | 'custom'
+  recurrenceRule   String? // JSON: { interval, weekday, monthDay, etc. }
+  meetingSeriesId  String? // Common ID grouping recurring meetings
+  nextMeetingDate  DateTime? // When to plan/create next instance
+  
+  // === Phase 1: Continuation From Previous Meeting ===
+  parentMeetingId  String?
+  parentMeeting    Document?  @relation("MeetingContinuation", fields: [parentMeetingId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  childMeetings    Document[] @relation("MeetingContinuation")
+  continuationType String? // 'follow_up' | 'periodic_review' | 'board_continuation'
   
   // Content Sections
   summary    String? // Executive summary
@@ -1071,6 +1189,17 @@ model Document {
   
   // Status & Workflow
   status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
+  meetingPhase    String    @default("prepare") // 'prepare' | 'live' | 'finalized'
+  meetingStartedAt  DateTime?
+  meetingFinishedAt DateTime?
+  /// Live session: append-only event stream [{ id, type, at, payload, agendaItemId?, userId? }]
+  sessionEvents            Json?
+  /// Live session: parked topics [{ id, title, notes?, createdAt, sourceAgendaItemId?, promotedAt? }]
+  parkingLotItems          Json?
+  /// Live session: overdue task reviews [{ taskId, reviewedAt, notes? }]
+  sessionTaskReviews       Json?
+  /// Topics/actions to pre-select when creating the next MOM in series
+  pendingCarryForwardItems Json?
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?
@@ -1098,6 +1227,8 @@ model Document {
   @@index([projectId, documentTypeId])
   @@index([projectId, departmentId])
   @@index([status])
+  @@index([meetingSeriesId])
+  @@index([parentMeetingId])
   @@map("documents")
 }
 
@@ -1140,6 +1271,15 @@ model AgendaItem {
   // Follow-up
   followUpRequired Boolean   @default(false)
   followUpDate     DateTime?
+  
+  // === Phase 1: Carry-forward traceability ===
+  isCarriedForward        Boolean @default(false)
+  carriedFromAgendaItemId String?
+  carriedFromDocumentId   String?
+  
+  // Live meeting session
+  discussedAt     DateTime?
+  discussionNotes String?
   
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

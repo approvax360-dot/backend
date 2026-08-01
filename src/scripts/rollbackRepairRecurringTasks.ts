@@ -17,6 +17,7 @@
  *   npx ts-node src/scripts/rollbackRepairRecurringTasks.ts --apply
  */
 
+import { Prisma } from '@prisma/client';
 import prisma from '../database';
 
 const REPAIR_WINDOW_START = new Date('2026-08-01T09:45:00.000Z');
@@ -37,7 +38,7 @@ const getOccurrenceDate = (task: {
   return raw ? normalizeUtcMidnight(new Date(raw)) : null;
 };
 
-async function deleteSubtasksForTask(tx: typeof prisma, taskId: string): Promise<void> {
+async function deleteSubtasksForTask(tx: Prisma.TransactionClient, taskId: string): Promise<void> {
   const subtasks = await tx.subtask.findMany({
     where: { parentTaskId: taskId },
     select: { id: true },
@@ -55,7 +56,7 @@ async function deleteSubtasksForTask(tx: typeof prisma, taskId: string): Promise
   }
 }
 
-async function deleteTaskInstance(tx: typeof prisma, taskId: string): Promise<void> {
+async function deleteTaskInstance(tx: Prisma.TransactionClient, taskId: string): Promise<void> {
   await deleteSubtasksForTask(tx, taskId);
   await tx.taskNode.deleteMany({ where: { taskId } });
   await tx.taskApprover.deleteMany({ where: { taskId } });
