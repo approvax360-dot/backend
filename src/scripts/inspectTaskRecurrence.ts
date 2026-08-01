@@ -74,7 +74,7 @@ async function main() {
     isRecurringChild: isChild,
     isRecurringParent: isParent,
     parentTaskId: task.parentTaskId,
-    recurrenceOccurrenceDate: (task as { recurrenceOccurrenceDate?: Date | null }).recurrenceOccurrenceDate ?? null,
+    recurrenceOccurrenceDate: task.recurrenceOccurrenceDate ?? null,
     recurrenceType: task.recurrenceType,
     recurrenceRule: task.recurrenceRule,
     nextRecurrenceDate: task.nextRecurrenceDate,
@@ -103,7 +103,7 @@ async function main() {
     siblings.forEach((s, i) => {
       const marker = s.id === TASK_ID ? ' <-- THIS TASK' : '';
       console.log(
-        `${i + 1}. ${s.createdAt.toISOString().slice(0, 19)} | occurrence: ${s.recurrenceOccurrenceDate?.toISOString().slice(0, 10) ?? 'n/a'} | start: ${s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | ${s.status} | ${s.id}${marker}`
+        `${i + 1}. ${s.createdAt.toISOString().slice(0, 19)} | occurrence: ${s.recurrenceOccurrenceDate?.toISOString().slice(0, 10) ?? s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | start: ${s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | due: ${s.dueDate?.toISOString().slice(0, 10) ?? 'n/a'} | ${s.status} | ${s.id}${marker}`
       );
     });
   }
@@ -113,7 +113,7 @@ async function main() {
     task.childTasks.forEach((s, i) => {
       const marker = s.id === TASK_ID ? ' <-- THIS TASK' : '';
       console.log(
-        `${i + 1}. ${s.createdAt.toISOString().slice(0, 19)} | occurrence: ${s.recurrenceOccurrenceDate?.toISOString().slice(0, 10) ?? 'n/a'} | start: ${s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | ${s.status}${marker}`
+        `${i + 1}. ${s.createdAt.toISOString().slice(0, 19)} | occurrence: ${s.recurrenceOccurrenceDate?.toISOString().slice(0, 10) ?? s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | start: ${s.startDate?.toISOString().slice(0, 10) ?? 'n/a'} | due: ${s.dueDate?.toISOString().slice(0, 10) ?? 'n/a'} | ${s.status}${marker}`
       );
     });
   }

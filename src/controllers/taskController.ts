@@ -7,6 +7,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
+import { countPendingRemindersForUser } from '../utils/reminderCounts';
 import { buildTaskAccessFilter, checkTaskAccess } from '../utils/taskAccessFilter';
 import { differenceInDays, addDays } from 'date-fns';
 import {
@@ -28,6 +29,7 @@ import {
 import { cache } from '../utils/cacheProvider';
 import { buildAuthorizedContext } from '../middleware/authorizedContext';
 import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
+import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
 import { buildWaitingOnItems } from '../services/waitingOnService';
 import {
   initializeReminder,
@@ -50,11 +52,10 @@ import fs from 'fs/promises';
 import ExcelJS from 'exceljs';
 import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
 import {
+  findLocalUploadFile,
   getCloudinaryDeliveryUrl,
   getMimeTypeForFilename,
   isCloudinaryUrl,
-  localUploadExists,
-  resolveLocalUploadPath,
 } from '../utils/attachmentDelivery';
 import { sheetToJson } from '../utils/excelUtils';
 import { buildTaskListWhere } from '../utils/taskListQuery';
@@ -482,6 +483,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         recurrenceType: recurrenceType && recurrenceType !== 'none' ? recurrenceType : null,
         recurrenceRule: recurrenceRule ? (typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule)) : null,
         nextRecurrenceDate: calculatedNextRecurrenceDate,
+        ...(recurrenceType && recurrenceType !== 'none' ? { recurrenceActive: true } : {}),
         // Handle reminder fields
         ...(reminderType && reminderType !== 'none' ? {
           reminderType: reminderType,
@@ -1620,8 +1622,8 @@ export const serveTaskAttachmentFile = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    const uploadsRoot = path.join(__dirname, '../../uploads');
-    if (!localUploadExists(filepath, uploadsRoot)) {
+    const fullPath = findLocalUploadFile(filepath);
+    if (!fullPath) {
       res.status(404).json({
         error: 'Attachment file not found',
         message: 'The file is no longer available on the server. Please re-upload the attachment.',
@@ -1629,7 +1631,6 @@ export const serveTaskAttachmentFile = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    const fullPath = resolveLocalUploadPath(filepath, uploadsRoot);
     res.setHeader('Content-Type', mimeType);
     res.setHeader(
       'Content-Disposition',
@@ -2238,6 +2239,8 @@ export const completeTask = async (req: AuthRequest, res: Response): Promise<voi
       },
     });
 
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
+
     res.json({ task: updatedTask, approvers: result.approvers });
   } catch (error: any) {
     console.error('Complete task error:', error);
@@ -2401,6 +2404,7 @@ export const approveTask = async (req: AuthRequest, res: Response): Promise<void
 
     // The acting approver expects this item to leave their bucket immediately.
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
 
     const task = await prisma.task.findUnique({
       where: { id },
@@ -2492,6 +2496,7 @@ export const rejectTask = async (req: AuthRequest, res: Response): Promise<void>
 
     // The acting approver expects this item to leave their bucket immediately.
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
 
     const task = await prisma.task.findUnique({
       where: { id },
@@ -3394,12 +3399,16 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
             }
           }
 
+          // Use start date from this same request when set (oldTask.startDate may still be null)
+          const effectiveStartDate =
+            (updateData.startDate as Date | undefined) ?? oldTask.startDate;
+
           // Calculate nextRecurrenceDate
           let calculatedNextRecurrenceDate: Date | null = null;
-          if (parsedRule && oldTask.startDate) {
+          if (parsedRule && effectiveStartDate) {
             try {
               calculatedNextRecurrenceDate = await calculateNextRecurrenceDate(
-                oldTask.startDate,
+                effectiveStartDate,
                 newRecurrenceType,
                 parsedRule,
                 req.user?.organizationId || null
@@ -3414,6 +3423,7 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
             ? newRecurrenceRule
             : JSON.stringify(newRecurrenceRule);
           updateData.nextRecurrenceDate = calculatedNextRecurrenceDate;
+          updateData.recurrenceActive = true;
 
           const typeChanged = newRecurrenceType !== oldTask.recurrenceType;
           const ruleOnlyChanged = !typeChanged && newRecurrenceRule !== oldTask.recurrenceRule;
@@ -3698,10 +3708,12 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
-    // Validate status
+    // Validate status — workflow transitions use dedicated endpoints (complete, approve)
     const allowedStatuses = ['open', 'in_progress', 'rejected'];
     if (!allowedStatuses.includes(status)) {
-      res.status(400).json({ error: 'Invalid status. Allowed: open, in_progress, rejected' });
+      res.status(400).json({
+        error: `Invalid status "${status}". Use POST /tasks/:id/complete to submit for approval or POST /tasks/:id/approve to approve.`,
+      });
       return;
     }
 
@@ -3722,7 +3734,12 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
 
     // Don't allow status change if task is already completed or in approval
     if (['pending_approval', 'completed'].includes(task.status)) {
-      res.status(400).json({ error: 'Cannot change status of task in approval or completed' });
+      res.status(400).json({
+        error:
+          task.status === 'pending_approval'
+            ? 'Task is awaiting approval — use POST /tasks/:id/approve or /reject'
+            : 'Completed tasks cannot be changed via this endpoint',
+      });
       return;
     }
 
@@ -3810,7 +3827,6 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
 export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    const taskOrgFilter = await buildTaskOrganizationFilter(req);
 
     const [approvalBucketCount, waitingOnItems, resubmissionCount, remindersCount] =
       await Promise.all([
@@ -3823,13 +3839,7 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
             status: { in: ['changes_requested', 'rejected'] },
           },
         }),
-        (prisma as any).reminderInstance.count({
-          where: {
-            status: 'pending',
-            sentToUserId: userId,
-            task: taskOrgFilter,
-          },
-        }),
+        countPendingRemindersForUser(req, userId),
       ]);
 
     res.json({
@@ -5565,6 +5575,7 @@ export const approveDueDateChangeRequest = async (req: AuthRequest, res: Respons
 
     // Due-date requests show in the creator's bucket; drop it now that it's actioned.
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
 
     res.json({ message: 'Due date change request approved', task: await prisma.task.findUnique({ where: { id } }) });
   } catch (error: any) {
@@ -5653,6 +5664,7 @@ export const rejectDueDateChangeRequest = async (req: AuthRequest, res: Response
 
     // Due-date requests show in the creator's bucket; drop it now that it's actioned.
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
 
     res.json({ message: 'Due date change request rejected' });
   } catch (error: any) {

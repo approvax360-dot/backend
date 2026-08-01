@@ -8,6 +8,7 @@ import {
   isOpenPublicRegistrationEnabled,
   sendPublicRegistrationDisabled,
 } from '../utils/publicRegistration';
+import { ensureOrganizationFeatures } from '../utils/organizationFeatures';
 
 // Get current user's organization
 export const getCurrentOrganization = async (
@@ -62,6 +63,8 @@ export const getOrganizationFeatures = async (
       res.status(404).json({ error: 'Organization not found' });
       return;
     }
+
+    await ensureOrganizationFeatures(organizationId);
 
     const features = await prisma.organizationFeature.findMany({
       where: { organizationId },

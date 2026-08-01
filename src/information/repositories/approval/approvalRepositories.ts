@@ -12,13 +12,16 @@ export class TaskApproverRepository {
     options: { pendingOnly: boolean },
   ) {
     const orgScope = tenantScopeFor('approval', ctx);
+    const taskFilter: Record<string, unknown> = {
+      status: { in: ['pending_approval', 'completed'] },
+    };
+    if (orgScope.organizationId) {
+      taskFilter.organizationId = orgScope.organizationId;
+    }
     const where: Record<string, unknown> = {
       approverUserId: ctx.userId,
       ...orgScope,
-      task: {
-        status: { in: ['pending_approval', 'completed'] },
-        ...(orgScope.organizationId ? { organizationId: orgScope.organizationId } : {}),
-      },
+      task: { is: taskFilter },
     };
     if (options.pendingOnly) {
       where.status = 'pending';
@@ -47,13 +50,16 @@ export class TaskApproverRepository {
     statusFilter: string | undefined,
   ) {
     const orgScope = tenantScopeFor('approval', ctx);
+    const taskFilter: Record<string, unknown> = {
+      status: { in: ['pending_approval', 'completed'] },
+    };
+    if (orgScope.organizationId) {
+      taskFilter.organizationId = orgScope.organizationId;
+    }
     const where: Record<string, unknown> = {
       approverUserId: ctx.userId,
       ...orgScope,
-      task: {
-        status: { in: ['pending_approval', 'completed'] },
-        ...(orgScope.organizationId ? { organizationId: orgScope.organizationId } : {}),
-      },
+      task: { is: taskFilter },
     };
     if (statusFilter && statusFilter !== 'all') {
       where.status = statusFilter;
@@ -161,12 +167,15 @@ export class DocumentApproverRepository {
 export class DueDateChangeRepository {
   async findPendingForCreator(ctx: AuthorizedContext) {
     const orgFilter = dueDateChangeOrgFilter(ctx);
+    const taskScope = orgFilter.task as { organizationId?: string } | undefined;
     return prisma.dueDateChangeRequest.findMany({
       where: {
         status: 'pending',
         task: {
-          creatorId: ctx.userId,
-          ...(orgFilter.task as object | undefined),
+          is: {
+            creatorId: ctx.userId,
+            ...(taskScope?.organizationId ? { organizationId: taskScope.organizationId } : {}),
+          },
         },
       },
       include: {
@@ -183,10 +192,13 @@ export class DueDateChangeRepository {
 
   async findHistoryForCreator(ctx: AuthorizedContext, statusFilter: string | undefined) {
     const orgFilter = dueDateChangeOrgFilter(ctx);
+    const taskScope = orgFilter.task as { organizationId?: string } | undefined;
     const where: Record<string, unknown> = {
       task: {
-        creatorId: ctx.userId,
-        ...(orgFilter.task as object | undefined),
+        is: {
+          creatorId: ctx.userId,
+          ...(taskScope?.organizationId ? { organizationId: taskScope.organizationId } : {}),
+        },
       },
     };
     if (statusFilter && statusFilter !== 'pending') {

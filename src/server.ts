@@ -55,6 +55,7 @@ import infodeskRoutes from './routes/infodesk';
 import erneRoutes from './routes/erne';
 import momentumRoutes from './routes/momentum';
 import personalRhythmRoutes from './routes/personalRhythm';
+import pcsRoutes from './pcs/routes';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -508,6 +509,7 @@ app.use('/api/infodesk', infodeskRoutes);
 app.use('/api/erne', erneRoutes);
 app.use('/api/momentum', momentumRoutes);
 app.use('/api/my-rhythm', personalRhythmRoutes);
+app.use('/api/pcs', pcsRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {

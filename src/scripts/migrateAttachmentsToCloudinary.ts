@@ -3,128 +3,95 @@ dotenv.config();
 
 import prisma from '../database';
 import { uploadFileToCloudinary } from '../utils/cloudinary';
-import path from 'path';
-import fs from 'fs/promises';
+import { findLocalUploadFile, getUploadRootCandidates, isCloudinaryUrl } from '../utils/attachmentDelivery';
 
-async function migrateAttachments() {
-  console.log('🚀 Starting attachment migration to Cloudinary...\n');
+const dryRun = process.argv.includes('--dry-run');
+
+type Row = { id: string; storedPath: string; label: string };
+
+type Outcome = 'migrated' | 'pending' | 'missing' | 'failed';
+
+interface Report {
+  outcome: Outcome;
+  row: Row;
+  detail?: string;
+}
+
+async function processRow(
+  row: Row,
+  persist: (secureUrl: string) => Promise<void>
+): Promise<Report> {
+  const localPath = findLocalUploadFile(row.storedPath);
+
+  if (!localPath) {
+    return { outcome: 'missing', row };
+  }
+
+  if (dryRun) {
+    return { outcome: 'pending', row, detail: localPath };
+  }
 
   try {
-    // Get all task attachments
-    const taskAttachments = await prisma.attachment.findMany({
-      where: {
-        filepath: {
-          not: {
-            startsWith: 'https://', // Skip already migrated files
-          },
-        },
-      },
-    });
+    const result = await uploadFileToCloudinary(localPath);
+    await persist(result.secure_url);
+    return { outcome: 'migrated', row, detail: result.secure_url };
+  } catch (error: any) {
+    return { outcome: 'failed', row, detail: error.message };
+  }
+}
 
-    console.log(`Found ${taskAttachments.length} task attachments to migrate`);
+async function migrateAttachments() {
+  console.log(
+    dryRun
+      ? '🔍 Auditing attachments that still point at local storage...\n'
+      : '🚀 Starting attachment migration to Cloudinary...\n'
+  );
+  console.log(`Uploads roots probed:\n  ${getUploadRootCandidates().join('\n  ')}\n`);
 
-    let successCount = 0;
-    let errorCount = 0;
-    const errors: Array<{ id: string; error: string }> = [];
+  const reports: Report[] = [];
 
-    for (const attachment of taskAttachments) {
-      try {
-        // Construct full file path
-        const filePath = path.join(process.cwd(), attachment.filepath.replace(/^\//, ''));
-        
-        // Check if file exists
-        try {
-          await fs.access(filePath);
-        } catch {
-          console.log(`⚠️  File not found: ${filePath} (Attachment ID: ${attachment.id})`);
-          errorCount++;
-          errors.push({ id: attachment.id, error: 'File not found on disk' });
-          continue;
+  try {
+    const taskAttachments = await prisma.attachment.findMany();
+    const legacyTaskAttachments = taskAttachments.filter((a) => !isCloudinaryUrl(a.filepath));
+    console.log(
+      `Task attachments: ${taskAttachments.length} total, ${legacyTaskAttachments.length} still local`
+    );
+
+    for (const attachment of legacyTaskAttachments) {
+      const report = await processRow(
+        { id: attachment.id, storedPath: attachment.filepath, label: attachment.filename },
+        async (secureUrl) => {
+          await prisma.attachment.update({
+            where: { id: attachment.id },
+            data: { filepath: secureUrl },
+          });
         }
-
-        // Upload to Cloudinary
-        console.log(`📤 Uploading: ${attachment.filename}...`);
-        const result = await uploadFileToCloudinary(filePath);
-
-        // Update database with Cloudinary URL
-        await prisma.attachment.update({
-          where: { id: attachment.id },
-          data: {
-            filepath: result.secure_url, // Store Cloudinary URL in filepath
-          },
-        });
-
-        successCount++;
-        console.log(`✅ Migrated: ${attachment.filename} -> ${result.secure_url}`);
-
-        // Optional: Delete local file after successful upload
-        // await fs.unlink(filePath);
-      } catch (error: any) {
-        console.error(`❌ Error migrating attachment ${attachment.id}:`, error.message);
-        errorCount++;
-        errors.push({ id: attachment.id, error: error.message });
-      }
+      );
+      reports.push(report);
+      logReport(report);
     }
 
-    // Migrate subtask attachments
-    const subtaskAttachments = await prisma.subtaskAttachment.findMany({
-      where: {
-        fileUrl: {
-          not: {
-            startsWith: 'https://', // Skip already migrated files
-          },
-        },
-      },
-    });
+    const subtaskAttachments = await prisma.subtaskAttachment.findMany();
+    const legacySubtaskAttachments = subtaskAttachments.filter((a) => !isCloudinaryUrl(a.fileUrl));
+    console.log(
+      `\nSubtask attachments: ${subtaskAttachments.length} total, ${legacySubtaskAttachments.length} still local`
+    );
 
-    console.log(`\nFound ${subtaskAttachments.length} subtask attachments to migrate`);
-
-    for (const attachment of subtaskAttachments) {
-      try {
-        const filePath = path.join(process.cwd(), attachment.fileUrl.replace(/^\//, ''));
-        
-        try {
-          await fs.access(filePath);
-        } catch {
-          console.log(`⚠️  File not found: ${filePath} (Attachment ID: ${attachment.id})`);
-          errorCount++;
-          errors.push({ id: attachment.id, error: 'File not found on disk' });
-          continue;
+    for (const attachment of legacySubtaskAttachments) {
+      const report = await processRow(
+        { id: attachment.id, storedPath: attachment.fileUrl, label: attachment.fileName },
+        async (secureUrl) => {
+          await prisma.subtaskAttachment.update({
+            where: { id: attachment.id },
+            data: { fileUrl: secureUrl },
+          });
         }
-
-        console.log(`📤 Uploading: ${attachment.fileName}...`);
-        const result = await uploadFileToCloudinary(filePath);
-
-        await prisma.subtaskAttachment.update({
-          where: { id: attachment.id },
-          data: {
-            fileUrl: result.secure_url,
-          },
-        });
-
-        successCount++;
-        console.log(`✅ Migrated: ${attachment.fileName} -> ${result.secure_url}`);
-      } catch (error: any) {
-        console.error(`❌ Error migrating subtask attachment ${attachment.id}:`, error.message);
-        errorCount++;
-        errors.push({ id: attachment.id, error: error.message });
-      }
+      );
+      reports.push(report);
+      logReport(report);
     }
 
-    // Summary
-    console.log('\n' + '='.repeat(50));
-    console.log('📊 Migration Summary:');
-    console.log(`✅ Successfully migrated: ${successCount}`);
-    console.log(`❌ Errors: ${errorCount}`);
-    
-    if (errors.length > 0) {
-      console.log('\n❌ Errors:');
-      errors.forEach(({ id, error }) => {
-        console.log(`  - Attachment ${id}: ${error}`);
-      });
-    }
-
-    console.log('\n✨ Migration completed!');
+    printSummary(reports);
   } catch (error: any) {
     console.error('Fatal error during migration:', error);
     process.exit(1);
@@ -133,8 +100,43 @@ async function migrateAttachments() {
   }
 }
 
-// Run migration
+function logReport({ outcome, row, detail }: Report) {
+  switch (outcome) {
+    case 'migrated':
+      console.log(`✅ Migrated: ${row.label} -> ${detail}`);
+      break;
+    case 'pending':
+      console.log(`📦 Ready to migrate: ${row.label} (${detail})`);
+      break;
+    case 'missing':
+      console.log(`⚠️  File gone from disk: ${row.label} (${row.storedPath}) [id ${row.id}]`);
+      break;
+    case 'failed':
+      console.error(`❌ Failed: ${row.label} [id ${row.id}] — ${detail}`);
+      break;
+  }
+}
+
+function printSummary(reports: Report[]) {
+  const count = (outcome: Outcome) => reports.filter((r) => r.outcome === outcome).length;
+  const missing = reports.filter((r) => r.outcome === 'missing');
+
+  console.log('\n' + '='.repeat(60));
+  console.log(dryRun ? '📊 Audit summary' : '📊 Migration summary');
+  if (dryRun) {
+    console.log(`📦 Migratable (file present on disk): ${count('pending')}`);
+  } else {
+    console.log(`✅ Migrated: ${count('migrated')}`);
+    console.log(`❌ Failed: ${count('failed')}`);
+  }
+  console.log(`⚠️  Unrecoverable (file gone from disk): ${missing.length}`);
+
+  if (missing.length > 0) {
+    console.log('\nThese attachments have no file left to upload and must be re-attached by a user:');
+    missing.forEach(({ row }) => console.log(`  - ${row.label} [id ${row.id}] ${row.storedPath}`));
+  }
+
+  console.log(dryRun ? '\n✨ Audit complete (no changes written).' : '\n✨ Migration complete.');
+}
+
 migrateAttachments();
-
-
-

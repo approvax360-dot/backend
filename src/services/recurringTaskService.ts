@@ -110,6 +110,311 @@ export const findNextFutureRecurrenceDate = async (
   return null;
 };
 
+/** Last instant of the current UTC month — used to backfill in-progress month occurrences. */
+export const getRepairThroughDate = (now: Date = new Date()): Date => {
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  return new Date(Date.UTC(year, month + 1, 0, 23, 59, 59, 999));
+};
+
+/** All scheduled occurrence dates from the first child slot through `throughDate`. */
+export const collectOccurrenceDatesUpTo = async (
+  startDate: Date,
+  recurrenceType: string,
+  rule: RecurrenceRule,
+  organizationId: string | null,
+  throughDate: Date
+): Promise<Date[]> => {
+  const through = normalizeUtcMidnight(throughDate);
+  const dates: Date[] = [];
+
+  let candidate = await calculateNextRecurrenceDate(
+    normalizeUtcMidnight(startDate),
+    recurrenceType,
+    rule,
+    organizationId
+  );
+
+  for (let guard = 0; candidate && candidate <= through && guard < 400; guard++) {
+    dates.push(normalizeUtcMidnight(candidate));
+    const next = await calculateNextRecurrenceDate(candidate, recurrenceType, rule, organizationId);
+    if (!next || next.getTime() <= candidate.getTime()) {
+      break;
+    }
+    candidate = next;
+  }
+
+  return dates;
+};
+
+export interface RepairRecurringTasksResult {
+  scanned: number;
+  repaired: number;
+  skipped: number;
+  instancesCreated: number;
+  details: Array<{
+    taskId: string;
+    title: string;
+    action: 'repaired' | 'skipped';
+    reason?: string;
+    instancesCreated?: number;
+    nextRecurrenceDate?: string | null;
+  }>;
+}
+
+/**
+ * Repair parent recurring tasks that were never scheduled or never fired
+ * (e.g. duplicate copies with recurrenceActive=false and null nextRecurrenceDate).
+ */
+export const repairBrokenRecurringTasks = async (options?: {
+  dryRun?: boolean;
+  taskId?: string;
+  /** Only backfill occurrences on/after this date (UTC). Default: 2026-07-01 */
+  fromDate?: Date;
+  /** Only backfill occurrences on/before this date (UTC). Default: end of current month */
+  toDate?: Date;
+  /** When true, skip parents that already had child instances before fromDate. Default: true */
+  onlyBrokenParents?: boolean;
+}): Promise<RepairRecurringTasksResult> => {
+  const dryRun = options?.dryRun ?? false;
+  const fromDate = options?.fromDate ?? new Date(Date.UTC(2026, 6, 1));
+  const throughDate = options?.toDate ?? getRepairThroughDate();
+  const onlyBrokenParents = options?.onlyBrokenParents ?? true;
+  const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
+
+  const where = options?.taskId
+    ? { id: options.taskId }
+    : {
+        recurrenceType: { not: null },
+        status: { not: 'rejected' },
+      };
+
+  const candidatesRaw = await prisma.task.findMany({
+    where,
+    include: {
+      department: { select: { organizationId: true } },
+      project: { select: { organizationId: true } },
+      childTasks: { select: { id: true, startDate: true } },
+    },
+  });
+
+  const candidates = candidatesRaw.filter((task) => task.parentTaskId === null);
+
+  const result: RepairRecurringTasksResult = {
+    scanned: candidates.length,
+    repaired: 0,
+    skipped: 0,
+    instancesCreated: 0,
+    details: [],
+  };
+
+  for (const task of candidates) {
+    const detail: RepairRecurringTasksResult['details'][number] = {
+      taskId: task.id,
+      title: task.title,
+      action: 'skipped',
+    };
+
+    if (task.parentTaskId) {
+      detail.reason = 'child instance';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    if (!task.recurrenceType || !validRecurrenceTypes.includes(task.recurrenceType)) {
+      detail.reason = 'invalid recurrence type';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    if (!task.startDate) {
+      detail.reason = 'missing startDate';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    const rule = parseRecurrenceRule(task.recurrenceRule || null);
+    if (!rule) {
+      detail.reason = 'invalid recurrence rule';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    try {
+    let latestRecurrenceActivity: { action: string } | null = null;
+    try {
+      latestRecurrenceActivity = await prisma.taskActivity.findFirst({
+        where: {
+          taskId: task.id,
+          action: { in: ['recurrence_deactivated', 'recurrence_stopped', 'recurrence_changed'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { action: true },
+      });
+    } catch {
+      // Non-fatal — proceed with repair if activity log is unavailable
+    }
+
+    if (
+      task.recurrenceActive === false &&
+      latestRecurrenceActivity?.action === 'recurrence_deactivated'
+    ) {
+      detail.reason = 'intentionally deactivated';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    const organizationId =
+      task.organizationId ?? getTaskOrganizationId(task as any);
+
+    if (onlyBrokenParents) {
+      const preExistingChildren = await prisma.task.count({
+        where: {
+          parentTaskId: task.id,
+          createdAt: { lt: fromDate },
+        },
+      });
+      if (preExistingChildren > 0) {
+        detail.reason = `parent already had ${preExistingChildren} child(ren) before ${fromDate.toISOString().slice(0, 10)}`;
+        result.skipped++;
+        result.details.push(detail);
+        continue;
+      }
+    }
+
+    const needsScheduleFix =
+      task.recurrenceActive === false || task.nextRecurrenceDate === null;
+
+    const allOccurrenceDates = await collectOccurrenceDatesUpTo(
+      task.startDate,
+      task.recurrenceType,
+      rule,
+      organizationId,
+      throughDate
+    );
+
+    const normalizedFrom = normalizeUtcMidnight(fromDate);
+    const occurrenceDates = allOccurrenceDates.filter((d) => d >= normalizedFrom);
+
+    const missingOccurrences: Date[] = [];
+    for (const occurrence of occurrenceDates) {
+      const exists = await instanceExistsForOccurrence(task.id, occurrence);
+      if (!exists) {
+        missingOccurrences.push(occurrence);
+      }
+    }
+
+    if (!needsScheduleFix && missingOccurrences.length === 0) {
+      detail.reason = 'already healthy';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    if (onlyBrokenParents && !needsScheduleFix) {
+      detail.reason = 'schedule OK — not a broken parent';
+      result.skipped++;
+      result.details.push(detail);
+      continue;
+    }
+
+    if (dryRun) {
+      detail.action = 'repaired';
+      detail.instancesCreated = missingOccurrences.length;
+      detail.reason = `dry-run (${needsScheduleFix ? 'schedule fix + ' : ''}${missingOccurrences.length} instance(s))`;
+      result.repaired++;
+      result.instancesCreated += missingOccurrences.length;
+      result.details.push(detail);
+      continue;
+    }
+
+      let createdForTask = 0;
+      for (const occurrence of missingOccurrences) {
+        const created = await createRecurringTaskInstance(task as any, occurrence, { backfill: true });
+        if (created) {
+          createdForTask++;
+        }
+      }
+
+      const normalizedNow = normalizeUtcMidnight(new Date());
+      const lastOccurrence =
+        missingOccurrences.length > 0
+          ? missingOccurrences[missingOccurrences.length - 1]
+          : occurrenceDates.length > 0
+            ? occurrenceDates[occurrenceDates.length - 1]
+            : null;
+
+      const anchor =
+        lastOccurrence ??
+        (task.nextRecurrenceDate ? normalizeUtcMidnight(new Date(task.nextRecurrenceDate)) : null) ??
+        (await calculateNextRecurrenceDate(task.startDate, task.recurrenceType, rule, organizationId));
+
+      let nextDate: Date | null = null;
+      if (anchor) {
+        nextDate = await findNextFutureRecurrenceDate(
+          anchor,
+          task.recurrenceType,
+          rule,
+          organizationId,
+          normalizedNow
+        );
+      }
+
+      if (!nextDate && task.startDate) {
+        nextDate = await calculateNextRecurrenceDate(
+          task.startDate,
+          task.recurrenceType,
+          rule,
+          organizationId
+        );
+        if (nextDate && nextDate <= normalizedNow) {
+          nextDate = await findNextFutureRecurrenceDate(
+            nextDate,
+            task.recurrenceType,
+            rule,
+            organizationId,
+            normalizedNow
+          );
+        }
+      }
+
+      const updated = await prisma.task.updateMany({
+        where: { id: task.id },
+        data: {
+          recurrenceActive: true,
+          nextRecurrenceDate: nextDate,
+        },
+      });
+
+      if (updated.count === 0) {
+        detail.reason = 'task not found during update';
+        result.skipped++;
+        result.details.push(detail);
+        continue;
+      }
+
+      detail.action = 'repaired';
+      detail.instancesCreated = createdForTask;
+      detail.nextRecurrenceDate = nextDate?.toISOString() ?? null;
+      result.repaired++;
+      result.instancesCreated += createdForTask;
+      result.details.push(detail);
+    } catch (error) {
+      console.error(`[Repair Recurring] Failed for task ${task.id}:`, error);
+      detail.reason = `error: ${error instanceof Error ? error.message : String(error)}`;
+      result.skipped++;
+      result.details.push(detail);
+    }
+  }
+
+  return result;
+};
+
 /**
  * Parse recurrence rule from JSON string
  */
@@ -268,7 +573,8 @@ export const createRecurringTaskInstance = async (
     department?: { organizationId: string | null } | null;
     project?: { organizationId: string | null } | null;
   },
-  occurrenceDate: Date
+  occurrenceDate: Date,
+  options?: { backfill?: boolean }
 ): Promise<Task | null> => {
   try {
     // Ensure creatorId exists (should be filtered out before calling this, but double-check)
@@ -316,9 +622,8 @@ export const createRecurringTaskInstance = async (
     // Get organizationId from relations (creator might not be included, but getTaskOrganizationId handles that)
     const organizationId = getTaskOrganizationId(parentTask);
 
-    // ✅ For the new instance, use the actual creation date (when task recurs) as the startDate
-    // This ensures the task starts on the date it was created, not the scheduled date
-    const newStartDate = normalizedNow; // Use creation date, not scheduled date
+    // For backfill, anchor start/due to the canonical occurrence date.
+    const newStartDate = options?.backfill ? normalizedOccurrence : normalizedNow;
     
     // ✅ Calculate due date based on the new startDate (creation date)
     // Ensure we always have a due date - if durationDays is still not set, default to 1 day as last resort
@@ -354,10 +659,6 @@ export const createRecurringTaskInstance = async (
         parentTaskId: parentTask.id,
         recurrenceOccurrenceDate: normalizedOccurrence,
         nextRecurrenceDate: null,
-      },
-      include: {
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
       },
     });
 

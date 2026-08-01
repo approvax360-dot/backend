@@ -5,11 +5,10 @@ import path from 'path';
 import fs from 'fs/promises';
 import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
 import {
+  findLocalUploadFile,
   getCloudinaryDeliveryUrl,
   getMimeTypeForFilename,
   isCloudinaryUrl,
-  localUploadExists,
-  resolveLocalUploadPath,
 } from '../utils/attachmentDelivery';
 
 // ============================================
@@ -128,8 +127,8 @@ export const serveSubtaskAttachmentFile = async (req: AuthRequest, res: Response
       return;
     }
 
-    const uploadsRoot = path.join(__dirname, '../../uploads');
-    if (!localUploadExists(fileUrl, uploadsRoot)) {
+    const fullPath = findLocalUploadFile(fileUrl);
+    if (!fullPath) {
       res.status(404).json({
         error: 'Attachment file not found',
         message: 'The file is no longer available on the server. Please re-upload the attachment.',
@@ -137,7 +136,6 @@ export const serveSubtaskAttachmentFile = async (req: AuthRequest, res: Response
       return;
     }
 
-    const fullPath = resolveLocalUploadPath(fileUrl, uploadsRoot);
     res.setHeader('Content-Type', mimeType);
     res.setHeader(
       'Content-Disposition',

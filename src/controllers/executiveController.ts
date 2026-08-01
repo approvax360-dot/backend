@@ -1,25 +1,25 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { getOrganizationUserIds } from '../utils/organizationFilter';
+import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
-import { cache } from '../utils/cacheProvider';
-import {
-  buildExecutiveTaskFilter,
-  buildExecutiveTaskNestedFilter,
-} from '../services/executiveQueryService';
-import {
-  buildControlTowerSnapshot,
-  buildDepartmentHealthSummary,
-} from '../services/controlTowerSnapshotService';
+import { buildControlTowerSnapshot } from '../services/controlTowerSnapshotService';
 
-// Executive KPIs are cached for 60s (DATA_ACCESS_STANDARDS §8). Keys already
-// include organizationId, so the shared CacheProvider keeps tenant isolation.
+// Cache for 60 seconds
+const cache = new Map<string, { data: any; timestamp: number }>();
 const CACHE_TTL = 60 * 1000; // 60 seconds
 
-const getCached = (key: string) => cache.get<any>(key) ?? null;
+const getCached = (key: string) => {
+  const cached = cache.get(key);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+    return cached.data;
+  }
+  return null;
+};
 
-const setCached = (key: string, data: any) => cache.set(key, data, CACHE_TTL);
+const setCached = (key: string, data: any) => {
+  cache.set(key, { data, timestamp: Date.now() });
+};
 
 // Get SLA configuration from organization settings
 const getSlaConfig = async (organizationId: string | null | undefined) => {
@@ -68,26 +68,44 @@ const getSlaConfig = async (organizationId: string | null | undefined) => {
   return defaultSla;
 };
 
-// Indexed Task.organizationId filter (see executiveQueryService)
-const buildOrgTaskFilter = buildExecutiveTaskFilter;
+// Build organization task filter
+const buildOrgTaskFilter = async (req: AuthRequest) => {
+  const orgUserIds = await getOrganizationUserIds(req);
+  let orgTaskFilter: any = {};
+  
+  try {
+    orgTaskFilter = await buildTaskOrganizationFilter(req);
+  } catch (error) {
+    console.error('Error building org task filter:', error);
+    orgTaskFilter = {};
+  }
+
+  if (orgUserIds.length > 0) {
+    return {
+      AND: [
+        {
+          OR: [
+            { creatorId: { in: orgUserIds } },
+            { assigneeId: { in: orgUserIds } },
+          ],
+        },
+        ...(Object.keys(orgTaskFilter).length > 0 ? [orgTaskFilter] : []),
+      ],
+    };
+  }
+
+  return orgTaskFilter;
+};
 
 /**
  * GET /api/executive/snapshot
- * Fast KPI counts — one round-trip, parallel counts on the server.
+ * Control tower summary — pending approvals, overdue, pending docs, critical SLA
  */
 export const getControlTowerSnapshot = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const cacheKey = `control-tower-snapshot-${req.user!.organizationId || 'none'}`;
-    const cached = getCached(cacheKey);
-    if (cached) {
-      res.json(cached);
-      return;
-    }
-
     const snapshot = await buildControlTowerSnapshot(req);
-    setCached(cacheKey, snapshot);
     res.json(snapshot);
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error fetching control tower snapshot:', error);
     res.status(500).json({ error: 'Failed to fetch control tower snapshot' });
   }
@@ -215,75 +233,33 @@ export const getOpenBeyondSla = async (req: AuthRequest, res: Response): Promise
 
     const taskFilter = await buildOrgTaskFilter(req);
     const slaConfig = await getSlaConfig(req.user!.organizationId);
-    const slaThreshold = startOfDay(subDays(new Date(), slaConfig.openSlaDays));
+    const slaThreshold = subDays(new Date(), slaConfig.openSlaDays);
 
     const tasks = await prisma.task.findMany({
       where: {
         ...taskFilter,
-        OR: [
-          // Tasks in 'open' status created more than SLA days ago
-          {
-            status: 'open',
-            createdAt: { lt: slaThreshold },
-          },
-          // Parent tasks that have subtasks in 'pending' status open beyond SLA
-          {
-            subtasks: {
-              some: {
-                status: 'pending',
-                createdAt: { lt: slaThreshold },
-              },
-            },
-          },
-        ],
+        status: 'open',
+        createdAt: { lt: slaThreshold },
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
-        subtasks: {
-          where: {
-            status: 'pending',
-            createdAt: { lt: slaThreshold },
-          },
-          select: { createdAt: true },
-        },
       },
       orderBy: { createdAt: 'asc' },
     });
 
-    // Filter: only include tasks open beyond SLA (or with subtasks that are)
-    const now = new Date();
-    const filteredTasks = tasks.filter((task) => {
-      const taskOpenSince = differenceInDays(now, task.createdAt);
-      const taskQualifies = task.status === 'open' && taskOpenSince > slaConfig.openSlaDays;
-      const openSubtasks = (task as any).subtasks || [];
-      const hasSubtaskOpenBeyondSla = openSubtasks.length > 0;
-      return taskQualifies || hasSubtaskOpenBeyondSla;
-    });
-
     const result = {
-      count: filteredTasks.length,
+      count: tasks.length,
       slaDays: slaConfig.openSlaDays,
-      tasks: filteredTasks.map((task) => {
-        const taskOpenSince = differenceInDays(now, task.createdAt);
-        const openSubtasks = (task as any).subtasks || [];
-        const oldestSubtaskCreated = openSubtasks.length > 0
-          ? openSubtasks.reduce((min: Date, s: { createdAt: Date }) =>
-              !min || (s.createdAt && s.createdAt < min) ? s.createdAt : min, null as Date | null)
-          : null;
-        const subtaskOpenSince = oldestSubtaskCreated ? differenceInDays(now, oldestSubtaskCreated) : 0;
-        const openSince = Math.max(taskOpenSince, subtaskOpenSince);
-        return {
-          id: task.id,
-          title: task.title,
-          department: task.department?.name || 'No Department',
-          currentOwner: task.assignee?.name || task.creator?.name || 'Unassigned',
-          openSince,
-          createdAt: task.createdAt.toISOString(),
-          openSubtaskCount: openSubtasks.length > 0 ? openSubtasks.length : undefined,
-        };
-      }),
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        department: task.department?.name || 'No Department',
+        currentOwner: task.assignee?.name || task.creator.name,
+        openSince: differenceInDays(new Date(), task.createdAt),
+        createdAt: task.createdAt.toISOString(),
+      })),
     };
 
     setCached(cacheKey, result);
@@ -350,82 +326,40 @@ export const getOverdue = async (req: AuthRequest, res: Response): Promise<void>
               },
             ],
           },
-          // Include parent tasks that have subtasks overdue beyond SLA
-          {
-            subtasks: {
-              some: {
-                AND: [
-                  { dueDate: { not: null } },
-                  { dueDate: { lt: slaThreshold } },
-                  { status: { not: 'completed' } },
-                ],
-              },
-            },
-          },
         ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
-        subtasks: {
-          where: {
-            AND: [
-              { dueDate: { not: null } },
-              { dueDate: { lt: slaThreshold } },
-              { status: { not: 'completed' } },
-            ],
-          },
-          select: { dueDate: true },
-        },
       },
       orderBy: { dueDate: 'asc' },
     });
 
     // Additional filter: Only include tasks that are actually overdue by more than 3 days
-    // For tasks with overdue subtasks, use the most overdue subtask's due date
+    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
     const filteredTasks = tasks.filter((task) => {
-      const directDueDate = task.dueDate || task.createdAt;
-      const directOverdueBy = differenceInDays(now, directDueDate);
-      const hasDirectOverdue = directOverdueBy > slaConfig.overdueSlaDays;
-
-      const overdueSubtasks = (task as any).subtasks || [];
-      const worstSubtaskDue = overdueSubtasks.length > 0
-        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
-            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
-        : null;
-      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
-      const hasSubtaskOverdue = subtaskOverdueBy > slaConfig.overdueSlaDays;
-
-      return hasDirectOverdue || hasSubtaskOverdue;
+      const dueDate = task.dueDate || task.createdAt;
+      const overdueBy = differenceInDays(now, dueDate);
+      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
+      return overdueBy > slaConfig.overdueSlaDays;
     });
 
     const result = {
       count: filteredTasks.length,
       slaDays: slaConfig.overdueSlaDays,
       tasks: filteredTasks.map((task) => {
-        const directDueDate = task.dueDate || task.createdAt;
-        const directOverdueBy = differenceInDays(now, directDueDate);
-        const overdueSubtasks = (task as any).subtasks || [];
-        const worstSubtaskDue = overdueSubtasks.length > 0
-          ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
-              !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
-          : null;
-        const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
-        // Use worst of task overdue or subtask overdue for display
-        const overdueBy = Math.max(directOverdueBy, subtaskOverdueBy);
-        const effectiveDueDate = overdueBy === subtaskOverdueBy && worstSubtaskDue ? worstSubtaskDue : directDueDate;
-        const displayDueDate = task.dueDate ?? worstSubtaskDue;
+        const dueDate = task.dueDate || task.createdAt;
+        const overdueBy = differenceInDays(now, dueDate);
         return {
           id: task.id,
           title: task.title,
           assignedTo: task.assignee?.name || 'Unassigned',
-          dueDate: displayDueDate ? new Date(displayDueDate).toISOString() : null,
+          dueDate: task.dueDate?.toISOString() || null,
           overdueBy,
           severity: overdueBy > 5 ? 'critical' : overdueBy > 3 ? 'high' : 'medium',
           department: task.department?.name || 'No Department',
-          status: task.status,
-          overdueSubtaskCount: overdueSubtasks.length > 0 ? overdueSubtasks.length : undefined,
+          status: task.status, // Include status to identify explicitly overdue tasks
         };
       }),
     };
@@ -451,15 +385,20 @@ export const getPendingApprovals = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    const taskNested = buildExecutiveTaskNestedFilter(req);
+    const orgUserIds = await getOrganizationUserIds(req);
     const now = new Date();
+    const oneDayAgo = subDays(now, 1);
+    const threeDaysAgo = subDays(now, 3);
 
     const allPending = await prisma.taskApprover.findMany({
       where: {
         status: 'pending',
-        task: {
+          task: {
+          // Only count tasks that are actually submitted for approval
           status: { in: ['pending_approval', 'completed'] },
-          ...taskNested,
+          ...(orgUserIds.length > 0 && {
+            creatorId: { in: orgUserIds },
+        }),
         },
       },
       include: {
@@ -563,13 +502,15 @@ export const getPendingDocs = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const orgId = req.user?.organizationId;
+    const orgUserIds = await getOrganizationUserIds(req);
+    const orgTaskFilter = await buildTaskOrganizationFilter(req);
+
     const pendingApprovers = await prisma.documentApprover.findMany({
       where: {
         status: 'pending',
-        ...(orgId && !req.user?.isSuperAdmin && {
+        ...(orgUserIds.length > 0 && {
           document: {
-            project: { organizationId: orgId },
+            createdById: { in: orgUserIds },
           },
         }),
       },
@@ -757,7 +698,200 @@ export const getDepartmentHealth = async (req: AuthRequest, res: Response): Prom
       return;
     }
 
-    const result = await buildDepartmentHealthSummary(req);
+    const taskFilter = await buildOrgTaskFilter(req);
+    const slaConfig = await getSlaConfig(req.user!.organizationId);
+    const now = new Date();
+    const isSuperAdmin = req.user?.isSuperAdmin || false;
+    
+    // Use startOfDay for accurate date-only comparisons (ignores time component)
+    // This ensures consistent comparisons regardless of time of day
+    const openSlaThreshold = startOfDay(subDays(now, slaConfig.openSlaDays));
+    const overdueSlaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
+
+    // Configurable status thresholds (can be overridden by organization settings)
+    const statusThresholds = {
+      critical: {
+        openBeyondSla: slaConfig.criticalOpenThreshold || 5,
+        overdueBeyondSla: slaConfig.criticalOverdueThreshold || 5,
+        pendingApprovals: slaConfig.criticalPendingThreshold || 10,
+      },
+      warning: {
+        openBeyondSla: slaConfig.warningOpenThreshold || 2,
+        overdueBeyondSla: slaConfig.warningOverdueThreshold || 2,
+        pendingApprovals: slaConfig.warningPendingThreshold || 5,
+      },
+    };
+
+    // Get all departments
+    // Super admins see all departments, others see only their organization's
+    const departments = await prisma.department.findMany({
+      where: {
+        // Only filter by organization if not super admin
+        ...(!isSuperAdmin && req.user!.organizationId && {
+          organizationId: req.user!.organizationId,
+        }),
+      },
+      include: {
+        _count: {
+          select: { tasks: true },
+        },
+      },
+    });
+
+    const healthData = await Promise.all(
+      departments.map(async (dept) => {
+        const deptTaskFilter = {
+          ...taskFilter,
+          departmentId: dept.id,
+        };
+
+        // Get total tasks for this department (for percentage calculations)
+        const totalTasks = await prisma.task.count({
+          where: deptTaskFilter,
+        });
+
+        // Open tasks beyond SLA (created before threshold date)
+        const openBeyondSla = await prisma.task.count({
+          where: {
+            ...deptTaskFilter,
+            status: 'open',
+            createdAt: { lt: openSlaThreshold },
+          },
+        });
+
+        // Overdue tasks beyond SLA (due date or creation date before threshold)
+        // First, get tasks that match the criteria
+        const overdueTasks = await prisma.task.findMany({
+          where: {
+            ...deptTaskFilter,
+            OR: [
+              // Include tasks explicitly marked as overdue, BUT only if they're overdue by more than 3 days
+              {
+                status: 'overdue',
+                OR: [
+                  {
+                    AND: [
+                      { dueDate: { not: null } },
+                      { dueDate: { lt: overdueSlaThreshold } }, // Must be overdue by more than 3 days
+                    ],
+                  },
+                  {
+                    dueDate: null,
+                    createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
+                  },
+                ],
+              },
+              // Include tasks past their due date (beyond SLA threshold) with active statuses
+              // Exclude 'pending_approval' - those should only appear in Pending Approvals section
+              {
+                status: { in: ['open', 'in_progress'] },
+                OR: [
+                  {
+                    AND: [
+                      { dueDate: { not: null } },
+                      { dueDate: { lt: overdueSlaThreshold } },
+                    ],
+                  },
+                  {
+                    dueDate: null,
+                    createdAt: { lt: overdueSlaThreshold },
+                  },
+                ],
+              },
+            ],
+          },
+          select: {
+            id: true,
+            dueDate: true,
+            createdAt: true,
+          },
+        });
+
+        // Filter to only include tasks overdue by MORE than 3 days
+        const overdueBeyondSla = overdueTasks.filter((task) => {
+          const dueDate = task.dueDate || task.createdAt;
+          const overdueBy = differenceInDays(now, dueDate);
+          return overdueBy > slaConfig.overdueSlaDays;
+        }).length;
+
+        // Pending approvals - only count tasks actually submitted for approval
+        const pendingApprovals = await prisma.taskApprover.count({
+          where: {
+            status: 'pending',
+            task: {
+              departmentId: dept.id,
+              // Only count tasks that are actually submitted for approval
+              status: { in: ['pending_approval', 'completed'] },
+              ...taskFilter, // Always apply, even if empty object
+            },
+          },
+        });
+
+        // Calculate percentages for better insights
+        const openBeyondSlaPercent = totalTasks > 0 
+          ? Math.round((openBeyondSla / totalTasks) * 100) 
+          : 0;
+        const overdueBeyondSlaPercent = totalTasks > 0 
+          ? Math.round((overdueBeyondSla / totalTasks) * 100) 
+          : 0;
+
+        // Calculate status using configurable thresholds
+        let status: 'good' | 'warning' | 'critical' = 'good';
+        if (
+          openBeyondSla > statusThresholds.critical.openBeyondSla || 
+          overdueBeyondSla > statusThresholds.critical.overdueBeyondSla || 
+          pendingApprovals > statusThresholds.critical.pendingApprovals
+        ) {
+          status = 'critical';
+        } else if (
+          openBeyondSla > statusThresholds.warning.openBeyondSla || 
+          overdueBeyondSla > statusThresholds.warning.overdueBeyondSla || 
+          pendingApprovals > statusThresholds.warning.pendingApprovals
+        ) {
+          status = 'warning';
+        }
+
+        return {
+          id: dept.id,
+          name: dept.name,
+          totalTasks,
+          openBeyondSla,
+          overdueBeyondSla,
+          pendingApprovals,
+          openBeyondSlaPercent,
+          overdueBeyondSlaPercent,
+          status,
+          statusLabel: status === 'critical' ? 'Critical' : status === 'warning' ? 'Warning' : 'Good',
+        };
+      })
+    );
+
+    // Sort by status severity (critical first), then by total issues
+    const statusOrder = { critical: 0, warning: 1, good: 2 };
+    healthData.sort((a, b) => {
+      const statusDiff = statusOrder[a.status] - statusOrder[b.status];
+      if (statusDiff !== 0) return statusDiff;
+      // If same status, sort by total issues (open + overdue + pending)
+      const aTotal = a.openBeyondSla + a.overdueBeyondSla + a.pendingApprovals;
+      const bTotal = b.openBeyondSla + b.overdueBeyondSla + b.pendingApprovals;
+      return bTotal - aTotal;
+    });
+
+    const result = {
+      departments: healthData,
+      summary: {
+        total: healthData.length,
+        good: healthData.filter((d) => d.status === 'good').length,
+        warning: healthData.filter((d) => d.status === 'warning').length,
+        critical: healthData.filter((d) => d.status === 'critical').length,
+      },
+      slaConfig: {
+        openSlaDays: slaConfig.openSlaDays,
+        overdueSlaDays: slaConfig.overdueSlaDays,
+        thresholds: statusThresholds,
+      },
+    };
+
     setCached(cacheKey, result);
     res.json(result);
   } catch (error: any) {
@@ -835,61 +969,26 @@ export const getDepartmentOpenBeyondSla = async (req: AuthRequest, res: Response
       where: {
         ...taskFilter,
         departmentId: departmentId,
-        OR: [
-          { status: 'open', createdAt: { lt: openSlaThreshold } },
-          {
-            subtasks: {
-              some: {
-                status: 'pending',
-                createdAt: { lt: openSlaThreshold },
-              },
-            },
-          },
-        ],
+        status: 'open',
+        createdAt: { lt: openSlaThreshold },
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
-        subtasks: {
-          where: {
-            status: 'pending',
-            createdAt: { lt: openSlaThreshold },
-          },
-          select: { createdAt: true },
-        },
       },
       orderBy: { createdAt: 'asc' },
     });
 
-    const now = new Date();
-    const filteredTasks = tasks.filter((task) => {
-      const taskOpenSince = differenceInDays(now, task.createdAt);
-      const taskQualifies = task.status === 'open' && taskOpenSince > slaConfig.openSlaDays;
-      const hasSubtaskOpenBeyondSla = ((task as any).subtasks || []).length > 0;
-      return taskQualifies || hasSubtaskOpenBeyondSla;
-    });
-
-    const result = filteredTasks.map((task) => {
-      const taskOpenSince = differenceInDays(now, task.createdAt);
-      const openSubtasks = (task as any).subtasks || [];
-      const oldestSubtaskCreated = openSubtasks.length > 0
-        ? openSubtasks.reduce((min: Date | null, s: { createdAt: Date }) =>
-            !min || (s.createdAt && s.createdAt < min) ? s.createdAt : min, null)
-        : null;
-      const subtaskOpenSince = oldestSubtaskCreated ? differenceInDays(now, oldestSubtaskCreated) : 0;
-      const openSince = Math.max(taskOpenSince, subtaskOpenSince);
-      return {
-        id: task.id,
-        title: task.title,
-        department: task.department?.name || 'No Department',
-        currentOwner: task.assignee?.name || task.creator?.name || 'Unassigned',
-        openSince,
-        createdAt: task.createdAt.toISOString(),
-        status: task.status,
-        openSubtaskCount: openSubtasks.length > 0 ? openSubtasks.length : undefined,
-      };
-    });
+    const result = tasks.map((task) => ({
+      id: task.id,
+      title: task.title,
+      department: task.department?.name || 'No Department',
+      currentOwner: task.assignee?.name || task.creator.name,
+      openSince: differenceInDays(new Date(), task.createdAt),
+      createdAt: task.createdAt.toISOString(),
+      status: task.status,
+    }));
 
     res.json({ items: result, count: result.length });
   } catch (error: any) {
@@ -922,16 +1021,17 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
               {
                 AND: [
                   { dueDate: { not: null } },
-                  { dueDate: { lt: overdueSlaThreshold } },
+                  { dueDate: { lt: overdueSlaThreshold } }, // Must be overdue by more than 3 days
                 ],
               },
               {
                 dueDate: null,
-                createdAt: { lt: overdueSlaThreshold },
+                createdAt: { lt: overdueSlaThreshold }, // Created more than 3 days ago
               },
             ],
           },
           // Include tasks past their due date (beyond SLA threshold) with active statuses
+          // Exclude 'pending_approval' - those should only appear in Pending Approvals section
           {
             status: { in: ['open', 'in_progress'] },
             OR: [
@@ -947,71 +1047,37 @@ export const getDepartmentOverdue = async (req: AuthRequest, res: Response): Pro
               },
             ],
           },
-          // Include parent tasks that have subtasks overdue beyond SLA
-          {
-            subtasks: {
-              some: {
-                AND: [
-                  { dueDate: { not: null } },
-                  { dueDate: { lt: overdueSlaThreshold } },
-                  { status: { not: 'completed' } },
-                ],
-              },
-            },
-          },
         ],
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
         assignee: { select: { id: true, name: true, email: true } },
         department: { select: { id: true, name: true } },
-        subtasks: {
-          where: {
-            AND: [
-              { dueDate: { not: null } },
-              { dueDate: { lt: overdueSlaThreshold } },
-              { status: { not: 'completed' } },
-            ],
-          },
-          select: { dueDate: true },
-        },
       },
       orderBy: { dueDate: 'asc' },
     });
 
+    // Additional filter: Only include tasks that are actually overdue by more than 3 days
+    // This ensures we exclude tasks overdue by 1, 2, 3 days or negative days (future dates)
     const filteredTasks = tasks.filter((task) => {
-      const directDueDate = task.dueDate || task.createdAt;
-      const directOverdueBy = differenceInDays(now, directDueDate);
-      const overdueSubtasks = (task as any).subtasks || [];
-      const worstSubtaskDue = overdueSubtasks.length > 0
-        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
-            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
-        : null;
-      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
-      return directOverdueBy > slaConfig.overdueSlaDays || subtaskOverdueBy > slaConfig.overdueSlaDays;
+      const dueDate = task.dueDate || task.createdAt;
+      const overdueBy = differenceInDays(now, dueDate);
+      // Only include tasks overdue by MORE than 3 days (overdueBy > 3)
+      return overdueBy > slaConfig.overdueSlaDays;
     });
 
     const result = filteredTasks.map((task) => {
-      const directDueDate = task.dueDate || task.createdAt;
-      const directOverdueBy = differenceInDays(now, directDueDate);
-      const overdueSubtasks = (task as any).subtasks || [];
-      const worstSubtaskDue = overdueSubtasks.length > 0
-        ? overdueSubtasks.reduce((min: Date | null, s: { dueDate: Date }) =>
-            !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min, null)
-        : null;
-      const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
-      const overdueBy = Math.max(directOverdueBy, subtaskOverdueBy);
-      const displayDueDate = task.dueDate ?? worstSubtaskDue;
+      const dueDate = task.dueDate || task.createdAt;
+      const overdueBy = differenceInDays(now, dueDate);
       return {
         id: task.id,
         title: task.title,
         assignedTo: task.assignee?.name || 'Unassigned',
-        dueDate: displayDueDate ? new Date(displayDueDate).toISOString() : null,
+        dueDate: task.dueDate?.toISOString() || null,
         overdueBy,
         severity: overdueBy > 5 ? 'critical' : overdueBy > 3 ? 'high' : 'medium',
         department: task.department?.name || 'No Department',
         status: task.status,
-        overdueSubtaskCount: overdueSubtasks.length > 0 ? overdueSubtasks.length : undefined,
       };
     });
 

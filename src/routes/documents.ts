@@ -37,6 +37,9 @@ import {
   createSessionTopic,
   getSessionContext,
   patchSessionTaskReviews,
+  postParkingLotItem,
+  deleteParkingLotItem,
+  promoteParkingLotItemHandler,
 } from '../controllers/documentController';
 import {
   getDocumentTypes,
@@ -91,6 +94,9 @@ router.post('/:id/session-topics', createSessionTopic);
 router.post('/:id/session-actions', createSessionActionItem);
 router.get('/:id/session-context', getSessionContext);
 router.patch('/:id/session-task-reviews', patchSessionTaskReviews);
+router.post('/:id/parking-lot', postParkingLotItem);
+router.post('/:id/parking-lot/:itemId/promote', promoteParkingLotItemHandler);
+router.delete('/:id/parking-lot/:itemId', deleteParkingLotItem);
 router.post('/:id/finish-meeting', finishMeeting);
 
 // === Phase 2.1: Pre-read, series listing, versioning ===

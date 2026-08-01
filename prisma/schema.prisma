@@ -15,8 +15,6 @@ model User {
   name            String
   email           String        @unique
   password        String // NOTE: In production, use bcrypt.hash() - currently plaintext for prototype
-  /// Google account subject ID; set on first successful Google sign-in for an existing user.
-  googleId        String?
   role            String // 'admin' | 'creator' | 'hod' | 'cfo' | 'assignee' | 'reception' | 'accounts' | 'director' (primary role)
   additionalRoles String[]      @default([]) // Additional roles for flexibility (e.g., ['hod', 'accounts'])
   departmentId    String?
@@ -25,10 +23,9 @@ model User {
   organization    Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   isSuperAdmin    Boolean       @default(false)
   active          Boolean       @default(true)
-  /// Incremented on password change (self, admin reset, admin user update) to invalidate all JWTs.
   tokenVersion    Int           @default(0)
-  /// Last authenticated API activity; used with organisation idle timeout (throttled updates).
   lastActivityAt  DateTime?
+  googleId        String?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
@@ -63,7 +60,6 @@ model User {
   // Document Relations
   createdDocuments     Document[]            @relation("DocumentCreator")
   updatedDocuments     Document[]            @relation("DocumentUpdater")
-  chairedDocuments     Document[]            @relation("DocumentChair")
   documentTemplates    DocumentTemplate[]    @relation("TemplateCreator")
   createdFolders       DocumentFolder[]      @relation("FolderCreator")
   actionItems          AgendaItem[]          @relation("ActionItemAssignee")
@@ -118,7 +114,6 @@ model User {
   subtaskChecklistsCreated   SubtaskChecklistItem[] @relation("SubtaskChecklistCreator")
   subtaskChecklistsAssigned  SubtaskChecklistItem[] @relation("SubtaskChecklistAssignee")
   subtaskChecklistsCompleted SubtaskChecklistItem[] @relation("SubtaskChecklistCompleter")
-  subtaskBaselineRebaselines SubtaskBaselineHistory[] @relation("SubtaskRebaselinedBy")
 
   // InfoDesk Relations
   infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
@@ -128,17 +123,6 @@ model User {
   infoDeskAcknowledgments   InfoDeskAcknowledgment[] @relation("InfoDeskAcknowledgmentUser")
   infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
   infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
-
-  // Reminder Instance Relations
-  reminderInstancesSentTo        ReminderInstance[] @relation("ReminderInstanceSentTo")
-  reminderInstancesAcknowledged  ReminderInstance[] @relation("ReminderInstanceAcknowledgedBy")
-
-  // Execution Snapshot Relations
-  personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
-
-  // Calendar sync (Google / future providers)
-  calendarConnections CalendarConnection[]
-  calendarEventLinks  CalendarEventLink[]
 
   @@map("users")
 }
@@ -174,6 +158,10 @@ model Project {
   createdBy      User          @relation("ProjectCreator", fields: [createdById], references: [id])
   organizationId String?
   organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  // PCS (Project Control System)
+  pcsEnabled               Boolean   @default(false)
+  controlFrameworkVersion  String?
+  possessionTargetDate     DateTime?
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
@@ -182,8 +170,17 @@ model Project {
   permissions ProjectPermission[]
   documents   Document[] // Documents associated with this project
 
+  pcsControlNodes           PcsControlNode[]
+  pcsWorkPackageInstances   PcsWorkPackageInstance[]
+  pcsDependencyBindings     PcsDependencyBinding[]
+  pcsWorkfronts             PcsWorkfront[]
+  pcsBudgetLines            PcsBudgetLine[]
+  pcsActualSpends           PcsActualSpend[]
+  pcsExternalAccessGrants   PcsExternalAccessGrant[]
+
   @@index([createdById])
   @@index([organizationId])
+  @@index([pcsEnabled])
   @@map("projects")
 }
 
@@ -220,6 +217,10 @@ model Task {
   assigneeType String? // 'user' | 'department'
   departmentId String?
   department   Department? @relation(fields: [departmentId], references: [id])
+
+  // Track B — direct tenant scope (nullable until backfill completes)
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   
   // Project & Folder (optional - existing tasks will have null)
   projectId String?
@@ -248,8 +249,8 @@ model Task {
   recurrenceType       String? // 'none' | 'daily' | 'weekly' | 'monthly'
   recurrenceRule       String? // JSON string with recurrence configuration
   nextRecurrenceDate   DateTime? // When to create the next instance
+  recurrenceOccurrenceDate DateTime? // Canonical occurrence slot (child instances)
   parentTaskId         String? // Reference to parent recurring task
-  recurrenceOccurrenceDate DateTime? // Canonical slot date for a recurring child instance
   recurrenceActive     Boolean           @default(true) // Soft delete for recurring tasks
   parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childTasks           Task[]            @relation("RecurringTasks")
@@ -275,12 +276,7 @@ model Task {
   duplicatedFromTaskId String? // Reference to original task if this is a duplicate
   duplicatedFromTask    Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   duplicatedTasks      Task[]  @relation("TaskDuplication")
-
-  // Multi-tenant scope (Track B — Expand phase). Nullable during migration;
-  // backfilled, validated, then made required. See ARCHITECTURE_BLUEPRINT §4.
-  organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-
+  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -291,19 +287,15 @@ model Task {
   checklistItems          ChecklistItem[]
   activities              TaskActivity[]
   reminderAcknowledgments ReminderAcknowledgment[]
-  reminderInstances       ReminderInstance[]
   dueDateChangeRequests   DueDateChangeRequest[]
   subtasks                Subtask[]
 
   @@index([projectId])
   @@index([folderId])
-  @@index([parentTaskId, recurrenceOccurrenceDate])
   @@index([projectId, folderId])
-  // Tenant-scoped access paths (ARCHITECTURE_BLUEPRINT §4.5)
-  @@index([organizationId, status, createdAt])
+  @@index([organizationId])
   @@index([organizationId, assigneeId, status])
-  @@index([organizationId, dueDate])
-  @@index([organizationId, departmentId, status])
+  @@index([organizationId, status, createdAt])
   @@map("tasks")
 }
 
@@ -346,22 +338,15 @@ model Subtask {
   createdBy         User           @relation("SubtaskCreator", fields: [createdById], references: [id])
   
   // Timing & scheduling
-  startDate         DateTime?      // Legacy baseline start date (kept for compatibility)
-  dueDate           DateTime?      // Legacy baseline due date (kept for compatibility)
-  baselineStartDate DateTime?      // Planning baseline start (committed). Mutated only via re-baseline action.
-  baselineDueDate   DateTime?      // Planning baseline finish (committed). Mutated only via re-baseline action.
-  forecastStartDate DateTime?      // Cached forecast start (auto-recomputed from baseline + actuals + dependencies)
-  forecastDueDate   DateTime?      // Cached forecast finish (auto-recomputed from baseline + actuals + dependencies)
+  startDate         DateTime?      // User-defined start date
+  dueDate           DateTime?      // User-defined due date
+  baselineStartDate DateTime?      // Frozen plan baseline (set on create / schedule lock)
+  baselineDueDate   DateTime?      // Frozen plan baseline
+  forecastStartDate DateTime?      // Computed from dependencies + progress
+  forecastDueDate   DateTime?      // Computed from dependencies + progress
   completedAt       DateTime?      // Auto-set when status → completed
   estimatedHours    Float?         // Estimated effort
   actualHours       Float?         // Actual time spent (future: time tracking)
-
-  // Schedule mode:
-  //   'auto'   → forecast is auto-recomputed from dependencies + actuals (default)
-  //   'manual' → forecast is frozen to user-entered values; dependency relations
-  //              are still preserved (used for delay/critical-path reporting) but
-  //              do not auto-shift this subtask's forecast.
-  scheduleMode      String         @default("auto")
   
   // Individual Review fields
   reviewStatus         String    @default("not_submitted") // not_submitted, pending_review, approved, revision_needed
@@ -391,10 +376,7 @@ model Subtask {
   
   // Checklist items
   checklistItems    SubtaskChecklistItem[]
-
-  // Baseline change audit
-  baselineHistory   SubtaskBaselineHistory[]
-
+  
   // Metadata
   organizationId    String?
   organization      Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -540,35 +522,6 @@ model SubtaskChecklistItem {
   @@map("subtask_checklist_items")
 }
 
-// ============================================
-// BASELINE HISTORY (audit trail for re-baseline events)
-// ============================================
-//
-// Each row records one explicit re-baseline action against a subtask, including
-// the previous and new baseline dates, who did it, and an optional reason.
-// This lets PMs prove "what was the committed plan as of date X" months later.
-model SubtaskBaselineHistory {
-  id                  String   @id @default(uuid()) @map("_id")
-  subtaskId           String
-  subtask             Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
-
-  // What changed
-  previousStartDate   DateTime?
-  previousDueDate     DateTime?
-  newStartDate        DateTime?
-  newDueDate          DateTime?
-
-  // Who and why
-  rebaselinedById     String
-  rebaselinedBy       User     @relation("SubtaskRebaselinedBy", fields: [rebaselinedById], references: [id])
-  reason              String?
-
-  createdAt           DateTime @default(now())
-
-  @@index([subtaskId, createdAt])
-  @@map("subtask_baseline_history")
-}
-
 model Status {
   id        String   @id @default(uuid()) @map("_id")
   name      String   @unique
@@ -617,15 +570,12 @@ model TaskApprover {
   approver       User      @relation(fields: [approverUserId], references: [id])
   status         String    @default("pending") // 'pending' | 'approved' | 'rejected'
   actionAt       DateTime?
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task via the
-  // dual-write extension; backfilled and validated alongside Task.
   organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   // Note: Unique constraint removed due to existing duplicate data
   // Uniqueness should be enforced at application level
-  @@index([organizationId, status])
+  @@index([organizationId])
+  @@index([organizationId, approverUserId, status])
   @@map("task_approvers")
 }
 
@@ -657,41 +607,34 @@ model ApprovalTemplateStage {
 }
 
 model Comment {
-  id               String   @id @default(uuid()) @map("_id")
-  taskId           String
-  task             Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId           String
-  user             User     @relation(fields: [userId], references: [id])
-  content          String
-  mentionedUserIds String?
-  createdAt        DateTime @default(now())
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  id             String   @id @default(uuid()) @map("_id")
+  taskId         String
+  task           Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id])
+  content        String
   organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now())
 
-  @@index([organizationId, taskId])
+  @@index([organizationId])
   @@map("comments")
 }
 
 model TaskActivity {
-  id          String   @id @default(uuid()) @map("_id")
-  taskId      String
-  task        Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  action      String // 'field_changed' | 'assigned' | 'status_changed' | 'due_date_changed' | 'title_changed' | etc.
-  fieldName   String? // 'assignee' | 'dueDate' | 'title' | 'status' | etc.
-  oldValue    String? // Previous value (JSON string for complex types)
-  newValue    String? // New value (JSON string for complex types)
-  description String // Human-readable description
-  createdAt   DateTime @default(now())
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  id             String   @id @default(uuid()) @map("_id")
+  taskId         String
+  task           Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id])
+  action         String // 'field_changed' | 'assigned' | 'status_changed' | 'due_date_changed' | 'title_changed' | etc.
+  fieldName      String? // 'assignee' | 'dueDate' | 'title' | 'status' | etc.
+  oldValue       String? // Previous value (JSON string for complex types)
+  newValue       String? // New value (JSON string for complex types)
+  description    String // Human-readable description
   organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now())
 
-  @@index([organizationId, taskId])
+  @@index([organizationId])
   @@map("task_activities")
 }
 
@@ -704,11 +647,8 @@ model ReminderAcknowledgment {
   reminderSentAt DateTime // When the reminder was sent
   acknowledgedAt DateTime @default(now()) // When user acknowledged
   comment        String? // Optional comment from assignee
-  createdAt      DateTime @default(now())
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
   organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now())
 
   @@index([taskId])
   @@index([userId])
@@ -716,72 +656,40 @@ model ReminderAcknowledgment {
   @@map("reminder_acknowledgments")
 }
 
-model ReminderInstance {
-  id               String    @id @default(uuid()) @map("_id")
-  taskId           String
-  task             Task      @relation(fields: [taskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  reminderNumber   Int       // Sequential: 1, 2, 3...
-  sentAt           DateTime  @default(now())
-  sentToUserId     String
-  sentToUser       User      @relation("ReminderInstanceSentTo", fields: [sentToUserId], references: [id])
-  status           String    @default("pending") // 'pending' | 'acknowledged'
-  acknowledgedAt   DateTime?
-  acknowledgedById String?
-  acknowledgedBy   User?     @relation("ReminderInstanceAcknowledgedBy", fields: [acknowledgedById], references: [id])
-  acknowledgmentComment String?
-  commentId        String?   // Link to the Comment created on acknowledgment
-  createdAt        DateTime  @default(now())
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
-  organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-
-  @@index([taskId, status])
-  @@index([sentToUserId, status])
-  @@index([organizationId, status])
-  @@map("reminder_instances")
-}
-
 model Attachment {
-  id        String   @id @default(uuid()) @map("_id")
-  taskId    String
-  task      Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId    String
-  user      User     @relation(fields: [userId], references: [id])
-  filename  String
-  filepath  String
-  fileSize  Int?
-  mimeType  String?
-  createdAt DateTime @default(now())
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
+  id             String   @id @default(uuid()) @map("_id")
+  taskId         String
+  task           Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id])
+  filename       String
+  filepath       String
+  fileSize       Int?
+  mimeType       String?
   organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now())
 
   @@index([organizationId])
   @@map("attachments")
 }
 
 model ChecklistItem {
-  id          String    @id @default(uuid()) @map("_id")
-  taskId      String
-  task        Task      @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId      String
-  user        User      @relation(fields: [userId], references: [id])
-  assigneeId  String?
-  assignee    User?     @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
-  title       String
-  description String?   // Description/notes for the checklist item
-  completed   Boolean   @default(false)
-  completedAt DateTime? // When the item was completed/acknowledged
-  completedBy String?   // User who completed/acknowledged it
-  completedByUser User? @relation("ChecklistItemCompletedBy", fields: [completedBy], references: [id])
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-
-  // Multi-tenant scope (Track B — Expand). Inherited from parent task.
-  organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  id              String    @id @default(uuid()) @map("_id")
+  taskId          String
+  task            Task      @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId          String
+  user            User      @relation(fields: [userId], references: [id])
+  assigneeId      String?
+  assignee        User?     @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
+  title           String
+  description     String?   // Description/notes for the checklist item
+  completed       Boolean   @default(false)
+  completedAt     DateTime? // When the item was completed/acknowledged
+  completedBy     String?   // User who completed/acknowledged it
+  completedByUser User?     @relation("ChecklistItemCompletedBy", fields: [completedBy], references: [id])
+  organizationId  String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   @@index([organizationId])
   @@map("checklist_items")
@@ -1049,10 +957,6 @@ model PersonalTask {
   content    String?
   dueDate    DateTime?
   reminderAt DateTime? // When to remind the user
-  /// Scheduled start (UTC) for calendar-synced planner events
-  startAt    DateTime?
-  /// Scheduled end (UTC) for calendar-synced planner events
-  endAt      DateTime?
   category   String    @default("task") // 'task' | 'reminder' | 'meeting' | 'note'
   priority   String    @default("medium") // 'low' | 'medium' | 'high'
   completed  Boolean   @default(false)
@@ -1159,27 +1063,6 @@ model Document {
   meetingTime     String? // "14:00" format
   meetingLocation String?
   meetingDuration String? // "2 hours"
-  /// IANA timezone for meetingDate + meetingTime (e.g. Asia/Kolkata). Used by calendar sync.
-  meetingTimezone String?
-  
-  // === Phase 1: Meeting Identity ===
-  meetingType      String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
-  meetingPriority  String? // 'critical' | 'high' | 'normal'
-  confidentiality  String? // 'open' | 'restricted' | 'leadership'
-  chairUserId      String?
-  chair            User?   @relation("DocumentChair", fields: [chairUserId], references: [id])
-  
-  // === Phase 1: Recurrence / Series ===
-  recurrenceType   String? // 'one_time' | 'weekly' | 'monthly' | 'quarterly' | 'custom'
-  recurrenceRule   String? // JSON: { interval, weekday, monthDay, etc. }
-  meetingSeriesId  String? // Common ID grouping recurring meetings
-  nextMeetingDate  DateTime? // When to plan/create next instance
-  
-  // === Phase 1: Continuation From Previous Meeting ===
-  parentMeetingId  String?
-  parentMeeting    Document?  @relation("MeetingContinuation", fields: [parentMeetingId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  childMeetings    Document[] @relation("MeetingContinuation")
-  continuationType String? // 'follow_up' | 'periodic_review' | 'board_continuation'
   
   // Content Sections
   summary    String? // Executive summary
@@ -1188,16 +1071,6 @@ model Document {
   
   // Status & Workflow
   status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
-  meetingPhase    String    @default("prepare") // 'prepare' | 'live' | 'finalized'
-  meetingFinishedAt DateTime?
-  /**
-   * Live session: overdue task reviews [{ taskId, reviewedAt, notes? }]
-   */
-  sessionTaskReviews       Json?
-  /**
-   * Topics/actions to pre-select when creating the next MOM in series
-   */
-  pendingCarryForwardItems Json?
   submittedAt     DateTime?
   approvedAt      DateTime?
   rejectedAt      DateTime?
@@ -1225,8 +1098,6 @@ model Document {
   @@index([projectId, documentTypeId])
   @@index([projectId, departmentId])
   @@index([status])
-  @@index([meetingSeriesId])
-  @@index([parentMeetingId])
   @@map("documents")
 }
 
@@ -1270,15 +1141,6 @@ model AgendaItem {
   followUpRequired Boolean   @default(false)
   followUpDate     DateTime?
   
-  // === Phase 1: Carry-forward traceability ===
-  isCarriedForward       Boolean @default(false)
-  carriedFromAgendaItemId String?
-  carriedFromDocumentId   String?
-  
-  // Live meeting session
-  discussedAt     DateTime?
-  discussionNotes String?
-  
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1288,7 +1150,6 @@ model AgendaItem {
   @@index([documentId, itemNumber])
   @@index([parentAgendaItemId])
   @@index([assignedToId, status])
-  @@index([carriedFromAgendaItemId])
   @@map("agenda_items")
 }
 
@@ -1505,7 +1366,7 @@ model Organization {
   maxProjects         Int               @default(10)
   maxStorageGB        Int               @default(1)
   features            String? // JSON: enabled features
-  settings            String? // JSON: organization settingsḍkddkdkddddddddd
+  settings            String? // JSON: organization settings
   defaultApprovalType String?           @default("360") // '360' | 'specific' | 'predefined' | 'none'
   workingDays         Int[]             @default([1, 2, 3, 4, 5]) // Working days of week (0=Sun, 1=Mon, ..., 6=Sat)
   holidays            String[]          @default([]) // Array of holiday dates in ISO format (YYYY-MM-DD)
@@ -1519,24 +1380,24 @@ model Organization {
   departments          Department[]
   organizationFeatures OrganizationFeature[]
   bankHolidays         BankHoliday[]
-  // Track B — task family tenant scope (opposite sides of the org relations)
-  tasks                   Task[]
-  comments                Comment[]
-  taskActivities          TaskActivity[]
-  taskApprovers           TaskApprover[]
-  attachments             Attachment[]
-  checklistItems          ChecklistItem[]
-  reminderInstances       ReminderInstance[]
-  reminderAcknowledgments ReminderAcknowledgment[]
   cheques              Cheque[]              @relation("ChequeOrganization")
   chequeBatches        ChequeBatch[]         @relation("ChequeBatchOrganization")
   vendors              Vendor[]              @relation("VendorOrganization")
   workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
-  broadcastMessages        BroadcastMessage[]
-  infoDeskItems            InfoDeskItem[]
-  subtasks                 Subtask[]
-  momentumSignals          MomentumSignal[]
-  dailyExecutionSnapshots  DailyExecutionSnapshot[]
+  broadcastMessages    BroadcastMessage[]
+  infoDeskItems        InfoDeskItem[]
+  subtasks             Subtask[]
+  tasks                Task[]
+  momentumSignals      MomentumSignal[]
+
+  // PCS org registries & library
+  pcsPlanningUnitTypes         PcsPlanningUnitType[]
+  pcsWorkPackageCategories     PcsWorkPackageCategory[]
+  pcsWorkItemTypes             PcsWorkItemType[]
+  pcsWorkfrontTypes            PcsWorkfrontType[]
+  pcsDependencyRuleDefinitions PcsDependencyRuleDefinition[]
+  pcsWorkPackages              PcsWorkPackage[]
+  pcsExternalParties           PcsExternalParty[]
   
   @@index([status])
   @@index([plan])
@@ -1666,7 +1527,7 @@ model Message {
   senderId       String
   sender         User              @relation("MessageSender", fields: [senderId], references: [id])
   content        String
-  type           String            @default("text") // 'text' | 'image' | 'file' | 'system' | 'task_mention'
+  type           String            @default("text") // 'text' | 'image' | 'file' | 'system'
   fileUrl        String?
   fileName       String?
   fileSize       Int?
@@ -1675,9 +1536,6 @@ model Message {
   replies        Message[]         @relation("MessageReply")
   reactions      MessageReaction[]
   readBy         MessageRead[]
-  taskId         String?
-  commentId      String?
-  taskMetadata   String?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
   deletedAt      DateTime?
@@ -1886,98 +1744,463 @@ model InfoDeskReminder {
   @@map("infodesk_reminders")
 }
 
-model DailyExecutionSnapshot {
-  id               String   @id @default(uuid()) @map("_id")
-  snapshotDate     DateTime
-  scope            String   // 'org' | 'department'
-  scopeId          String
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  tasksCreated     Int      @default(0)
-  tasksCompleted   Int      @default(0)
-  tasksApproved    Int      @default(0)
-  overdueCount     Int      @default(0)
-  openCount        Int      @default(0)
-  avgApprovalHours Float?
-  resubmissionCount Int     @default(0)
-  createdAt        DateTime @default(now())
+// =============================================================================
+// PCS (Project Control System) — Phase 1A
+// Loose coupling to Workflow OS: no FK to Task. Cross-boundary refs use ID+type.
+// =============================================================================
 
-  @@unique([snapshotDate, scope, scopeId], map: "snapshotDate_scope_scopeId")
+model PcsPlanningUnitType {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  description    String?
+  sortOrder      Int          @default(0)
+  metadata       String?
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  controlNodes PcsControlNode[]
+
+  @@unique([organizationId, code])
   @@index([organizationId])
-  @@index([scope, scopeId, snapshotDate])
-  @@map("daily_execution_snapshots")
+  @@map("pcs_planning_unit_types")
 }
 
-model PersonalExecutionSnapshot {
-  id               String   @id @default(uuid()) @map("_id")
-  userId           String
-  user             User     @relation("PersonalSnapshots", fields: [userId], references: [id], onDelete: Cascade)
-  snapshotDate     DateTime
-  tasksCreated     Int      @default(0)
-  tasksCompleted   Int      @default(0)
-  tasksOpen        Int      @default(0)
-  avgResponseHours Float?
-  momentumScore    Float    @default(0)
-  signalsGenerated Int      @default(0)
-  approvalsGiven   Int      @default(0)
-  loopsClosed      Int      @default(0)
-  loopsOpen        Int      @default(0)
-  createdAt        DateTime @default(now())
+model PcsWorkPackageCategory {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  description    String?
+  sortOrder      Int          @default(0)
+  metadata       String?
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  @@unique([userId, snapshotDate], map: "userId_snapshotDate")
-  @@map("personal_execution_snapshots")
+  workPackages PcsWorkPackage[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("pcs_work_package_categories")
 }
 
-// ============================================
-// Calendar Sync (Google v1, provider-agnostic)
-// ============================================
+model PcsWorkItemType {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  description    String?
+  sortOrder      Int          @default(0)
+  metadata       String?
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-model CalendarConnection {
-  id                 String    @id @default(uuid()) @map("_id")
-  userId             String
-  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  provider           String    @default("google") // 'google' | 'outlook' | 'apple' (future)
-  accountEmail       String?
-  accessTokenEnc     String
-  refreshTokenEnc    String?
-  tokenExpiresAt     DateTime?
-  appCalendarId      String? // Dedicated "ApprovaX" calendar in the provider account
-  syncToken          String? // Incremental sync cursor (Google events.list)
-  channelId          String? // Google push notification channel id
-  channelResourceId  String?
-  channelToken       String? // Secret validated on webhook delivery
-  channelExpiresAt   DateTime?
-  status             String    @default("active") // 'active' | 'needs_reauth' | 'error'
-  lastSyncedAt       DateTime?
-  /// JSON: { syncMeetings: boolean, syncPlanner: boolean }
-  settings           String?
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
-
-  eventLinks CalendarEventLink[]
-
-  @@unique([userId, provider])
-  @@index([status])
-  @@map("calendar_connections")
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("pcs_work_item_types")
 }
 
-model CalendarEventLink {
-  id             String             @id @default(uuid()) @map("_id")
-  connectionId   String
-  connection     CalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  userId         String
-  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  sourceType     String // 'meeting' | 'personal_task'
-  sourceId       String
-  googleEventId  String
-  contentHash    String?
-  lastPushedAt   DateTime?
-  lastPulledAt   DateTime?
-  status         String             @default("synced") // 'synced' | 'orphaned'
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+model PcsWorkfrontType {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  description    String?
+  sortOrder      Int          @default(0)
+  metadata       String?
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  @@unique([connectionId, sourceType, sourceId])
-  @@index([connectionId, googleEventId])
-  @@map("calendar_event_links")
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("pcs_workfront_types")
+}
+
+model PcsDependencyRuleDefinition {
+  id                 String       @id @default(uuid()) @map("_id")
+  organizationId     String
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code               String
+  name               String
+  ruleType           String       // finish_to_start | start_to_start | approval_gate | constraint_gate | lag
+  lagDays            Int?
+  lagType            String?      // calendar | working
+  condition          String?
+  violationBehavior  String       @default("block") // block | warn | escalate
+  escalationPolicyId String?
+  metadata           String?
+  isActive           Boolean      @default(true)
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  bindings PcsDependencyBinding[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("pcs_dependency_rule_definitions")
+}
+
+model PcsControlNode {
+  id                 String              @id @default(uuid()) @map("_id")
+  organizationId     String
+  projectId          String
+  project            Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentNodeId       String?
+  parent             PcsControlNode?     @relation("ControlNodeHierarchy", fields: [parentNodeId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children           PcsControlNode[]    @relation("ControlNodeHierarchy")
+  planningUnitTypeId String
+  planningUnitType   PcsPlanningUnitType @relation(fields: [planningUnitTypeId], references: [id])
+  code               String
+  name               String
+  sortOrder          Int                 @default(0)
+  status             String              @default("planned") // planned | active | complete | on_hold
+  metadata           String?
+  externalRef        String?
+  tags               String[]            @default([])
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  workPackageInstances PcsWorkPackageInstance[]
+  workfronts           PcsWorkfront[]
+
+  @@unique([projectId, code])
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([parentNodeId])
+  @@map("pcs_control_nodes")
+}
+
+model PcsWorkPackage {
+  id                  String                @id @default(uuid()) @map("_id")
+  organizationId      String
+  organization        Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  categoryId          String?
+  category            PcsWorkPackageCategory? @relation(fields: [categoryId], references: [id])
+  code                String
+  name                String
+  description         String?
+  defaultDurationDays Int?
+  defaultOwnerRole    String?
+  defaultBudgetAmount Float?
+  checklistSchema     String?
+  metadata            String?
+  version             Int                   @default(1)
+  libraryStatus       String                @default("draft") // draft | active | archived
+  externalRef         String?
+  tags                String[]              @default([])
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  instances PcsWorkPackageInstance[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("pcs_work_packages")
+}
+
+model PcsWorkPackageInstance {
+  id              String         @id @default(uuid()) @map("_id")
+  organizationId  String
+  projectId       String
+  project         Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  workPackageId   String
+  workPackage     PcsWorkPackage @relation(fields: [workPackageId], references: [id])
+  controlNodeId   String?
+  controlNode     PcsControlNode? @relation(fields: [controlNodeId], references: [id], onDelete: SetNull)
+  instanceCode    String
+  name            String
+  plannedStart    DateTime?
+  plannedFinish   DateTime?
+  actualStart     DateTime?
+  actualFinish    DateTime?
+  lifecycleStatus String         @default("draft") // draft | planned | ready | in_progress | blocked | completed | verified
+  readinessState  String         @default("not_evaluated") // not_evaluated | not_ready | ready | at_risk
+  metadata        String?
+  externalRef     String?
+  tags            String[]       @default([])
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  workItems     PcsWorkItem[]
+  progressEvents PcsProgressEvent[]
+  actualSpends  PcsActualSpend[]
+
+  @@unique([projectId, instanceCode])
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([controlNodeId])
+  @@index([lifecycleStatus])
+  @@map("pcs_work_package_instances")
+}
+
+model PcsWorkItem {
+  id                      String                 @id @default(uuid()) @map("_id")
+  organizationId          String
+  projectId               String
+  workPackageInstanceId   String
+  workPackageInstance     PcsWorkPackageInstance @relation(fields: [workPackageInstanceId], references: [id], onDelete: Cascade)
+  code                    String
+  name                    String
+  itemType                String                 @default("work") // work | checklist | inspection | quantity
+  plannedStart            DateTime?
+  plannedFinish           DateTime?
+  actualStart             DateTime?
+  actualFinish            DateTime?
+  durationDays            Int?
+  percentComplete         Float?
+  lifecycleStatus         String                 @default("draft")
+  metadata                String?
+  externalRef             String?
+  tags                    String[]               @default([])
+  createdAt               DateTime               @default(now())
+  updatedAt               DateTime               @updatedAt
+
+  progressEvents PcsProgressEvent[]
+
+  @@unique([workPackageInstanceId, code])
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([workPackageInstanceId])
+  @@map("pcs_work_items")
+}
+
+model PcsDependencyBinding {
+  id               String                      @id @default(uuid()) @map("_id")
+  organizationId   String
+  projectId        String
+  project          Project                     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  ruleDefinitionId String
+  ruleDefinition   PcsDependencyRuleDefinition @relation(fields: [ruleDefinitionId], references: [id])
+  predecessorType  String                      // work_package_instance | work_item | milestone | constraint
+  predecessorId    String
+  successorType    String
+  successorId      String
+  overrideLagDays  Int?
+  isActive         Boolean                     @default(true)
+  metadata         String?
+  externalRef      String?
+  tags             String[]                    @default([])
+  createdAt        DateTime                    @default(now())
+  updatedAt        DateTime                    @updatedAt
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([predecessorType, predecessorId])
+  @@index([successorType, successorId])
+  @@map("pcs_dependency_bindings")
+}
+
+model PcsWorkfront {
+  id                   String          @id @default(uuid()) @map("_id")
+  organizationId       String
+  projectId            String
+  project              Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  controlNodeId        String?
+  controlNode          PcsControlNode? @relation(fields: [controlNodeId], references: [id], onDelete: SetNull)
+  code                 String
+  name                 String
+  workfrontType        String
+  status               String          @default("active")
+  responsiblePartyId   String?
+  responsiblePartyType String?         // internal | external_party | department
+  metadata             String?
+  externalRef          String?
+  tags                 String[]        @default([])
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+
+  assignments    PcsWorkfrontAssignment[]
+  progressEvents PcsProgressEvent[]
+  actualSpends   PcsActualSpend[]
+
+  @@unique([projectId, code])
+  @@index([organizationId])
+  @@index([projectId])
+  @@map("pcs_workfronts")
+}
+
+model PcsWorkfrontAssignment {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  projectId      String
+  workfrontId    String
+  workfront      PcsWorkfront @relation(fields: [workfrontId], references: [id], onDelete: Cascade)
+  assignableType String       // work_package_instance | work_item
+  assignableId   String
+  status         String       @default("active")
+  metadata       String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([workfrontId])
+  @@index([assignableType, assignableId])
+  @@map("pcs_workfront_assignments")
+}
+
+model PcsProgressEvent {
+  id                      String                  @id @default(uuid()) @map("_id")
+  organizationId          String
+  projectId               String
+  workfrontId             String
+  workfront               PcsWorkfront            @relation(fields: [workfrontId], references: [id], onDelete: Cascade)
+  workItemId              String?
+  workItem                PcsWorkItem?            @relation(fields: [workItemId], references: [id], onDelete: SetNull)
+  workPackageInstanceId   String?
+  workPackageInstance     PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
+  eventDate               DateTime
+  percentComplete         Float?
+  note                    String?
+  reportedById            String
+  signalId                String?                 // Workflow OS / PCS Signal ref (ID+type only; no FK)
+  metadata                String?
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([workfrontId])
+  @@map("pcs_progress_events")
+}
+
+model PcsBudgetLine {
+  id              String   @id @default(uuid()) @map("_id")
+  organizationId  String
+  projectId       String
+  project         Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  allocatableType String   // work_package_instance | work_item | control_node
+  allocatableId   String
+  description     String?
+  budgetAmount    Float
+  currency        String   @default("INR")
+  costCode        String?
+  revision        Int      @default(1)
+  effectiveFrom   DateTime @default(now())
+  metadata        String?
+  externalRef     String?
+  tags            String[] @default([])
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  actualSpends PcsActualSpend[]
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([allocatableType, allocatableId])
+  @@map("pcs_budget_lines")
+}
+
+model PcsActualSpend {
+  id                      String                  @id @default(uuid()) @map("_id")
+  organizationId          String
+  projectId               String
+  project                 Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  budgetLineId            String?
+  budgetLine              PcsBudgetLine?          @relation(fields: [budgetLineId], references: [id], onDelete: SetNull)
+  workPackageInstanceId   String?
+  workPackageInstance     PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
+  workfrontId             String?
+  workfront               PcsWorkfront?           @relation(fields: [workfrontId], references: [id], onDelete: SetNull)
+  amount                  Float
+  currency                String                  @default("INR")
+  spendDate               DateTime
+  description             String?
+  reportedById            String
+  source                  String                  @default("site_report") // site_report | supervisor_entry | import
+  signalId                String?
+  metadata                String?
+  externalRef             String?
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([budgetLineId])
+  @@map("pcs_actual_spends")
+}
+
+model PcsExternalParty {
+  id                 String       @id @default(uuid()) @map("_id")
+  organizationId     String
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  partyType          String       // consultant | contractor | authority | vendor
+  name               String
+  contactEmail       String?
+  contactPhone       String?
+  registrationNumber String?
+  status             String       @default("active") // active | suspended | archived
+  metadata           String?
+  externalRef        String?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  externalUsers PcsExternalUser[]
+  accessGrants  PcsExternalAccessGrant[]
+
+  @@index([organizationId])
+  @@map("pcs_external_parties")
+}
+
+model PcsExternalUser {
+  id              String           @id @default(uuid()) @map("_id")
+  organizationId  String
+  externalPartyId String
+  externalParty   PcsExternalParty @relation(fields: [externalPartyId], references: [id], onDelete: Cascade)
+  email           String
+  name            String
+  phone           String?
+  authMethod      String           @default("magic_link") // magic_link | otp | password
+  passwordHash    String?
+  status          String           @default("invited") // invited | active | suspended | revoked
+  lastLoginAt     DateTime?
+  invitedById     String?
+  invitedAt       DateTime?
+  metadata        String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  accessGrants PcsExternalAccessGrant[]
+
+  @@unique([organizationId, email])
+  @@index([organizationId])
+  @@index([externalPartyId])
+  @@map("pcs_external_users")
+}
+
+model PcsExternalAccessGrant {
+  id              String           @id @default(uuid()) @map("_id")
+  organizationId  String
+  projectId       String
+  project         Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  externalUserId  String
+  externalUser    PcsExternalUser  @relation(fields: [externalUserId], references: [id], onDelete: Cascade)
+  externalPartyId String
+  externalParty   PcsExternalParty @relation(fields: [externalPartyId], references: [id], onDelete: Cascade)
+  grantTemplate   String?
+  scopeLevel      String           @default("entity") // project | entity
+  entityType      String?
+  entityId        String?
+  permissions     String[]         @default([])
+  grantedById     String
+  grantedAt       DateTime         @default(now())
+  expiresAt       DateTime?
+  status          String           @default("active") // active | expired | revoked
+  metadata        String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([externalUserId])
+  @@map("pcs_external_access_grants")
 }

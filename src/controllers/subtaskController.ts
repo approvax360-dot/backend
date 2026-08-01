@@ -1480,10 +1480,10 @@ export const getMySubtasks = async (req: AuthRequest, res: Response) => {
     const organizationId = req.user!.organizationId;
     const { status, overdue } = req.query;
     
-    const where: any = { 
-      assigneeId: userId,
-      organizationId 
-    };
+    const where: Record<string, unknown> = { assigneeId: userId };
+    if (organizationId) {
+      where.organizationId = organizationId;
+    }
     
     if (status) {
       where.status = status;

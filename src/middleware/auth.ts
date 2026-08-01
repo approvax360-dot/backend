@@ -66,7 +66,7 @@ export const authenticate = async (
       return;
     }
 
-    if (user.tokenVersion !== jwtTv) {
+    if ((user.tokenVersion ?? 0) !== jwtTv) {
       res.status(401).json({
         error: 'Session ended. Please sign in again.',
         code: 'SESSION_INVALIDATED',

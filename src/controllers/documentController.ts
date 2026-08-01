@@ -13,6 +13,15 @@ import {
   resolveInheritedTaskId,
   type SessionTaskReview,
 } from '../services/carryForwardService';
+import {
+  addParkingLotItem,
+  appendSessionEvent,
+  extractDecisionText,
+  parseParkingLotItems,
+  parseSessionEvents,
+  removeParkingLotItem,
+  promoteParkingLotItem,
+} from '../services/sessionStateService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { invalidateApprovalBucketForUser } from '../services/approvalBucketCount';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
@@ -2765,6 +2774,18 @@ export const getCarryForwardCandidates = async (req: AuthRequest, res: Response)
   }
 };
 
+async function assertLiveSessionAccess(
+  document: { createdById: string; chairUserId: string | null },
+  userId: string,
+  role: string,
+): Promise<boolean> {
+  return (
+    document.createdById === userId ||
+    role === 'admin' ||
+    document.chairUserId === userId
+  );
+}
+
 /**
  * Update meeting lifecycle phase (prepare | live | finalized).
  */
@@ -2784,13 +2805,12 @@ export const updateMeetingPhase = async (req: AuthRequest, res: Response): Promi
       return;
     }
 
-    const isCreator = document.createdById === req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    const isChair = document.chairUserId === req.user!.userId;
-    if (!isCreator && !isAdmin && !isChair) {
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
       res.status(403).json({ error: 'Only creator, chair, or admin can change meeting phase' });
       return;
     }
+
+    const enteringLive = meetingPhase === 'live' && document.meetingPhase !== 'live';
 
     const updated = await prisma.document.update({
       where: { id },
@@ -2798,8 +2818,16 @@ export const updateMeetingPhase = async (req: AuthRequest, res: Response): Promi
         meetingPhase,
         updatedById: req.user!.userId,
         ...(meetingPhase === 'finalized' ? { meetingFinishedAt: new Date() } : {}),
+        ...(enteringLive && !document.meetingStartedAt ? { meetingStartedAt: new Date() } : {}),
       },
     });
+
+    if (enteringLive) {
+      await appendSessionEvent(id, {
+        type: 'meeting_started',
+        userId: req.user!.userId,
+      });
+    }
 
     res.json(updated);
     setImmediate(() => scheduleMeetingSync(id));
@@ -2819,7 +2847,9 @@ export const patchAgendaItemSession = async (req: AuthRequest, res: Response): P
 
     const item = await prisma.agendaItem.findUnique({
       where: { id: itemId },
-      include: { document: { select: { id: true, createdById: true, chairUserId: true, meetingPhase: true } } },
+      include: {
+        document: { select: { id: true, createdById: true, chairUserId: true, meetingPhase: true } },
+      },
     });
     if (!item) {
       res.status(404).json({ error: 'Agenda item not found' });
@@ -2827,10 +2857,7 @@ export const patchAgendaItemSession = async (req: AuthRequest, res: Response): P
     }
 
     const doc = item.document;
-    const isCreator = doc.createdById === req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    const isChair = doc.chairUserId === req.user!.userId;
-    if (!isCreator && !isAdmin && !isChair) {
+    if (!(await assertLiveSessionAccess(doc, req.user!.userId, req.user!.role))) {
       res.status(403).json({ error: 'Only creator, chair, or admin can update session notes' });
       return;
     }
@@ -2847,6 +2874,36 @@ export const patchAgendaItemSession = async (req: AuthRequest, res: Response): P
       where: { id: itemId },
       data,
     });
+
+    const userId = req.user!.userId;
+    if (discussed === true && !item.discussedAt) {
+      await appendSessionEvent(doc.id, {
+        type: 'topic_discussed',
+        userId,
+        agendaItemId: itemId,
+        payload: { topicTitle: item.title },
+      });
+    } else if (discussed === false && item.discussedAt) {
+      await appendSessionEvent(doc.id, {
+        type: 'topic_undiscussed',
+        userId,
+        agendaItemId: itemId,
+        payload: { topicTitle: item.title },
+      });
+    }
+
+    if (discussionNotes !== undefined) {
+      const prevDecision = extractDecisionText(item.discussionNotes);
+      const nextDecision = extractDecisionText(discussionNotes);
+      if (nextDecision && nextDecision !== prevDecision) {
+        await appendSessionEvent(doc.id, {
+          type: 'decision_recorded',
+          userId,
+          agendaItemId: itemId,
+          payload: { topicTitle: item.title, decision: nextDecision },
+        });
+      }
+    }
 
     res.json(updated);
   } catch (error: any) {
@@ -2874,10 +2931,7 @@ export const createSessionTopic = async (req: AuthRequest, res: Response): Promi
       return;
     }
 
-    const isCreator = document.createdById === req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    const isChair = document.chairUserId === req.user!.userId;
-    if (!isCreator && !isAdmin && !isChair) {
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
       res.status(403).json({ error: 'Only creator, chair, or admin can add topics' });
       return;
     }
@@ -2904,6 +2958,13 @@ export const createSessionTopic = async (req: AuthRequest, res: Response): Promi
         autoCreateTask: false,
         followUpRequired: false,
       },
+    });
+
+    await appendSessionEvent(id, {
+      type: 'topic_added',
+      userId: req.user!.userId,
+      agendaItemId: created.id,
+      payload: { topicTitle: created.title },
     });
 
     res.status(201).json(created);
@@ -2966,10 +3027,23 @@ export const getSessionContext = async (req: AuthRequest, res: Response): Promis
 
     const reviews = parseSessionTaskReviews(document.sessionTaskReviews);
 
+    let meetingStartedAt = document.meetingStartedAt;
+    if (document.meetingPhase === 'live' && !meetingStartedAt) {
+      const patched = await prisma.document.update({
+        where: { id },
+        data: { meetingStartedAt: new Date() },
+        select: { meetingStartedAt: true },
+      });
+      meetingStartedAt = patched.meetingStartedAt;
+    }
+
     res.json({
       overdueTasks,
       sessionTaskReviews: reviews,
       agendaTaskIds: Array.from(agendaTaskIds),
+      meetingStartedAt: meetingStartedAt?.toISOString() ?? null,
+      sessionEvents: parseSessionEvents(document.sessionEvents),
+      parkingLotItems: parseParkingLotItems(document.parkingLotItems),
     });
   } catch (error: any) {
     console.error('Get session context error:', error);
@@ -2996,10 +3070,7 @@ export const patchSessionTaskReviews = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    const isCreator = document.createdById === req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    const isChair = document.chairUserId === req.user!.userId;
-    if (!isCreator && !isAdmin && !isChair) {
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
       res.status(403).json({ error: 'Only creator, chair, or admin can save task reviews' });
       return;
     }
@@ -3028,6 +3099,119 @@ export const patchSessionTaskReviews = async (req: AuthRequest, res: Response): 
 };
 
 /**
+ * Add an item to the in-session parking lot.
+ */
+export const postParkingLotItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { title, notes, sourceAgendaItemId } = req.body;
+
+    if (!title?.trim()) {
+      res.status(400).json({ error: 'title is required' });
+      return;
+    }
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can update parking lot' });
+      return;
+    }
+
+    const items = await addParkingLotItem(
+      id,
+      { title: title.trim(), notes, sourceAgendaItemId },
+      req.user!.userId,
+    );
+    const added = items[items.length - 1];
+
+    await appendSessionEvent(id, {
+      type: 'parking_added',
+      userId: req.user!.userId,
+      agendaItemId: sourceAgendaItemId ?? null,
+      payload: { title: added.title, notes: added.notes ?? undefined },
+    });
+
+    res.status(201).json({ parkingLotItems: items, item: added });
+  } catch (error: any) {
+    console.error('Post parking lot item error:', error);
+    res.status(500).json({ error: 'Failed to add parking lot item' });
+  }
+};
+
+/**
+ * Remove an item from the in-session parking lot.
+ */
+export const deleteParkingLotItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, itemId } = req.params;
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can update parking lot' });
+      return;
+    }
+
+    const existing = parseParkingLotItems(document.parkingLotItems);
+    const removed = existing.find((i) => i.id === itemId);
+    if (!removed) {
+      res.status(404).json({ error: 'Parking lot item not found' });
+      return;
+    }
+
+    const items = await removeParkingLotItem(id, itemId);
+
+    await appendSessionEvent(id, {
+      type: 'parking_removed',
+      userId: req.user!.userId,
+      payload: { title: removed.title },
+    });
+
+    res.json({ parkingLotItems: items });
+  } catch (error: any) {
+    console.error('Delete parking lot item error:', error);
+    res.status(500).json({ error: 'Failed to remove parking lot item' });
+  }
+};
+
+/**
+ * Promote a parking lot item to a discussion topic on the agenda.
+ */
+export const promoteParkingLotItemHandler = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id, itemId } = req.params;
+
+    const document = await prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can promote parking lot items' });
+      return;
+    }
+
+    const result = await promoteParkingLotItem(id, itemId, req.user!.userId);
+    res.json(result);
+  } catch (error: any) {
+    const message = error?.message || 'Failed to promote parking lot item';
+    const status = message.includes('not found') ? 404 : message.includes('already promoted') ? 409 : 500;
+    console.error('Promote parking lot item error:', error);
+    res.status(status).json({ error: message });
+  }
+};
+
+/**
  * Add an action item under a discussion block during live session.
  */
 export const createSessionActionItem = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -3044,6 +3228,11 @@ export const createSessionActionItem = async (req: AuthRequest, res: Response): 
     const document = await prisma.document.findUnique({ where: { id } });
     if (!document) {
       res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can add action items' });
       return;
     }
 
@@ -3082,6 +3271,13 @@ export const createSessionActionItem = async (req: AuthRequest, res: Response): 
         assignedTo: { select: { id: true, name: true, email: true } },
         reportTo: { select: { id: true, name: true, email: true } },
       },
+    });
+
+    await appendSessionEvent(id, {
+      type: 'action_created',
+      userId: req.user!.userId,
+      agendaItemId: parentAgendaItemId,
+      payload: { actionTitle: created.title, topicTitle: parent.title },
     });
 
     res.status(201).json(created);

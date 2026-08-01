@@ -116,7 +116,7 @@ export const getProjectById = async (req: AuthRequest, res: Response): Promise<v
 export const updateProject = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, description, color, isArchived } = req.body;
+    const { name, description, color, isArchived, pcsEnabled } = req.body;
 
     const project = await prisma.project.findUnique({
       where: { id },
@@ -141,11 +141,35 @@ export const updateProject = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    const updateData: any = {};
+    const updateData: Record<string, unknown> = {};
     if (name !== undefined) updateData.name = name;
     if (description !== undefined) updateData.description = description;
     if (color !== undefined) updateData.color = color;
     if (isArchived !== undefined) updateData.isArchived = isArchived;
+
+    if (pcsEnabled !== undefined) {
+      if (req.user!.role !== 'admin') {
+        res.status(403).json({ error: 'Only organization admins can enable Project Control on a project' });
+        return;
+      }
+      if (pcsEnabled === true && project.organizationId) {
+        const pcsFeature = await prisma.organizationFeature.findUnique({
+          where: {
+            organizationId_featureKey: {
+              organizationId: project.organizationId,
+              featureKey: 'project_control',
+            },
+          },
+        });
+        if (!pcsFeature?.enabled) {
+          res.status(403).json({
+            error: 'Project Control is not enabled for this organization. Contact your platform administrator.',
+          });
+          return;
+        }
+      }
+      updateData.pcsEnabled = Boolean(pcsEnabled);
+    }
 
     const updated = await prisma.project.update({
       where: { id },

@@ -18,6 +18,10 @@
     "backfill:subtask-schedule": "ts-node src/scripts/backfillSubtaskScheduleFields.ts",
     "recompute:subtask-forecasts": "ts-node src/scripts/recomputeAllSubtaskForecasts.ts",
     "fix:task-departments": "ts-node src/scripts/syncTaskDepartments.ts",
+    "repair:recurring": "ts-node src/scripts/repairRecurringTasks.ts",
+    "repair:recurring:dry-run": "ts-node src/scripts/repairRecurringTasks.ts --dry-run",
+    "rollback:repair-recurring": "ts-node src/scripts/rollbackRepairRecurringTasks.ts",
+    "rollback:repair-recurring:apply": "ts-node src/scripts/rollbackRepairRecurringTasks.ts --apply",
     "backfill:task-org": "ts-node src/scripts/backfillTaskOrganizationId.ts",
     "backfill:child-org": "ts-node src/scripts/backfillChildOrganizationId.ts",
     "validate:task-org": "ts-node src/scripts/validateTaskOrganizationId.ts",
@@ -29,6 +33,7 @@
     "migration:list-child-orphans": "ts-node src/scripts/listChildOrgOrphans.ts --json",
     "resolve:task-org": "ts-node src/scripts/resolveTaskOrganizationId.ts",
     "migrate:cloudinary": "ts-node src/scripts/migrateAttachmentsToCloudinary.ts",
+    "migrate:cloudinary:dry-run": "ts-node src/scripts/migrateAttachmentsToCloudinary.ts --dry-run",
     "test": "jest",
     "test:watch": "jest --watch",
     "lint": "eslint src/**/*.ts"

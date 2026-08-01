@@ -14,15 +14,7 @@ const SLIM_TASK_SELECT = {
   dueDate: true,
   updatedAt: true,
   creatorId: true,
-  creator: { select: { id: true, name: true, email: true } },
-  assignee: {
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      department: { select: { id: true, name: true } },
-    },
-  },
+  assigneeId: true,
   project: { select: { id: true, name: true, color: true } },
   folder: { select: { id: true, name: true, color: true } },
   flag: { select: { id: true, name: true, color: true } },
@@ -65,13 +57,41 @@ async function fetchTaskRows(
   skip: number,
   take: number,
 ) {
-  return prisma.task.findMany({
+  const rows = await prisma.task.findMany({
     where,
     skip,
     take,
     select: SLIM_TASK_SELECT,
     orderBy: [{ dueDate: 'asc' }, { updatedAt: 'desc' }],
   });
+
+  // Hydrate creator/assignee separately — some tasks reference deleted users and
+  // Prisma throws if a required relation select returns null.
+  const userIds = new Set<string>();
+  for (const row of rows) {
+    userIds.add(row.creatorId);
+    if (row.assigneeId) userIds.add(row.assigneeId);
+  }
+
+  const users =
+    userIds.size > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: [...userIds] } },
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            department: { select: { id: true, name: true } },
+          },
+        })
+      : [];
+  const userById = new Map(users.map((u) => [u.id, u]));
+
+  return rows.map((row) => ({
+    ...row,
+    creator: userById.get(row.creatorId) ?? null,
+    assignee: row.assigneeId ? (userById.get(row.assigneeId) ?? null) : null,
+  }));
 }
 
 export async function findLatestCommentsByTaskIds(taskIds: string[]) {

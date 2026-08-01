@@ -113,7 +113,7 @@ const issueToken = async (userId: string): Promise<string> => {
       userId: user.id,
       role: user.role,
       organizationId: user.organizationId || undefined,
-      tv: user.tokenVersion,
+      tv: user.tokenVersion ?? 0,
     },
     expiresInSeconds != null ? { expiresIn: expiresInSeconds } : undefined
   );

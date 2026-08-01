@@ -1,6 +1,7 @@
 import { Response, NextFunction } from 'express';
 import { AuthRequest } from './auth';
 import prisma from '../database';
+import { ensureOrganizationFeatures } from '../utils/organizationFeatures';
 
 export const requireFeature = (featureKey: string) => {
   return async (
@@ -54,6 +55,20 @@ export const requireFeature = (featureKey: string) => {
       });
 
       if (!feature) {
+        // Self-heal orgs created without feature rows
+        await ensureOrganizationFeatures(organizationId);
+        const healed = await prisma.organizationFeature.findUnique({
+          where: {
+            organizationId_featureKey: {
+              organizationId,
+              featureKey,
+            },
+          },
+        });
+        if (healed?.enabled) {
+          return next();
+        }
+
         // Check if any features exist for this organization
         const orgFeatures = await prisma.organizationFeature.findMany({
           where: { organizationId },
