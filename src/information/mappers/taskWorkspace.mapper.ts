@@ -153,6 +153,7 @@ export function computeTaskWorkspaceActions(
     canStart,
     canSubmitForApproval,
     canEdit,
+    canDelete: isAdmin,
     primaryAction,
   };
 }

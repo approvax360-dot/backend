@@ -37,6 +37,11 @@ export interface TaskSummaryItemDto {
   folder: { id: string; name: string; color?: string | null } | null;
   approvalType: string;
   requiresResubmission: boolean;
+  permissions: {
+    canView: boolean;
+    canEdit: boolean;
+    canDelete: boolean;
+  };
   counts: {
     subtasks: number;
     comments: number;

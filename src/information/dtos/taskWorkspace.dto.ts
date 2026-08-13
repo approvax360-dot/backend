@@ -19,6 +19,7 @@ export interface TaskWorkspaceActionsDto {
   canStart: boolean;
   canSubmitForApproval: boolean;
   canEdit: boolean;
+  canDelete: boolean;
   primaryAction: 'approve' | 'reject' | 'start' | 'submit' | 'forward' | null;
 }
 

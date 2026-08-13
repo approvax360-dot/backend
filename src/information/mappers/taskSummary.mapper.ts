@@ -44,6 +44,7 @@ export function mapTaskToSummaryItem(
   extras: {
     latestComment: TaskSummaryItemDto['latestComment'];
     pendingApprovers: number;
+    permissions?: TaskSummaryItemDto['permissions'];
   },
 ): TaskSummaryItemDto {
   const { urgency, label, sortPriority } = computeDueDateAttention(task.dueDate, task.status);
@@ -80,6 +81,11 @@ export function mapTaskToSummaryItem(
       : null,
     approvalType: task.approvalType,
     requiresResubmission: task.requiresResubmission,
+    permissions: extras.permissions ?? {
+      canView: true,
+      canEdit: false,
+      canDelete: false,
+    },
     counts: {
       subtasks: task._count.subtasks ?? 0,
       comments: task._count.comments ?? 0,

@@ -16,6 +16,9 @@ import {
   calculateCriticalPath
 } from '../utils/subtaskHelpers';
 import { calculateDueDateWithWorkingDays } from '../utils/workingDaysCalculator';
+import { buildAuthorizedContext } from '../middleware/authorizedContext';
+import { authorize } from '../access/authorizationService';
+import { authorizeSubtask, authorizeTask } from '../access/taskAccess';
 
 // Helper: parse a date string (YYYY-MM-DD or ISO) into UTC midnight to avoid timezone shift
 function parseToUTCDate(value: any): Date | null {
@@ -371,10 +374,14 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
     const task = await prisma.task.findUnique({
       where: { id: parentTaskId },
       select: { 
+        id: true,
+        organizationId: true,
+        departmentId: true,
         creatorId: true, 
         assigneeId: true, 
         startDate: true,
-        dueDate: true
+        dueDate: true,
+        creator: { select: { organizationId: true } },
       }
     });
     
@@ -383,12 +390,21 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    const canCreate = task.creatorId === userId || 
-                      task.assigneeId === userId || 
-                      req.user!.role === 'admin';
-    
-    if (!canCreate) {
-      res.status(403).json({ error: 'Permission denied. Only task creator, assignee, or admin can create subtasks.' });
+    const createDecision = await authorize({
+      subject: buildAuthorizedContext(req),
+      resourceType: 'subtask',
+      action: 'create',
+      context: {
+        resourceId: parentTaskId,
+        organizationId: task.organizationId ?? task.creator.organizationId ?? null,
+        departmentId: task.departmentId,
+        parentCreatorId: task.creatorId,
+        parentAssigneeId: task.assigneeId,
+      },
+      audit: true,
+    });
+    if (!createDecision.allowed) {
+      res.status(403).json({ error: createDecision.reason });
       return;
     }
     
@@ -543,37 +559,17 @@ export const createSubtask = async (req: AuthRequest, res: Response) => {
 export const getSubtasks = async (req: AuthRequest, res: Response) => {
   try {
     const { parentTaskId } = req.params;
-    const userId = req.user!.userId;
-    const isAdmin = req.user!.role === 'admin';
-    
-    // Check if user has access to parent task
-    const task = await prisma.task.findUnique({
-      where: { id: parentTaskId },
-      select: {
-        id: true,
-        creatorId: true,
-        assigneeId: true,
-        subtasks: {
-          where: { assigneeId: userId },
-          select: { id: true },
-          take: 1
-        }
-      }
-    });
-    
-    if (!task) {
+    const accessDecision = await authorizeTask(
+      buildAuthorizedContext(req),
+      parentTaskId,
+      'view',
+    );
+    if (accessDecision.reason === 'Task not found') {
       res.status(404).json({ error: 'Task not found' });
       return;
     }
-    
-    // Allow access if user is admin, creator, assignee, or has a subtask assigned
-    const hasAccess = isAdmin || 
-                      task.creatorId === userId || 
-                      task.assigneeId === userId || 
-                      task.subtasks.length > 0;
-    
-    if (!hasAccess) {
-      res.status(403).json({ error: 'Access denied' });
+    if (!accessDecision.allowed) {
+      res.status(403).json({ error: accessDecision.reason });
       return;
     }
     
@@ -813,14 +809,13 @@ export const getSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // Check permission
-    const canView = subtask.assigneeId === userId || 
-                    subtask.parentTask.creatorId === userId || 
-                    subtask.parentTask.assigneeId === userId || 
-                    req.user!.role === 'admin';
-    
-    if (!canView) {
-      res.status(403).json({ error: 'Access denied' });
+    const viewDecision = await authorizeSubtask(
+      buildAuthorizedContext(req),
+      id,
+      'view',
+    );
+    if (!viewDecision.allowed) {
+      res.status(403).json({ error: viewDecision.reason });
       return;
     }
     
@@ -934,14 +929,14 @@ export const updateSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // Check permission
-    const canEdit = existing.assigneeId === userId || 
-                    existing.parentTask.creatorId === userId || 
-                    existing.parentTask.assigneeId === userId || 
-                    req.user!.role === 'admin';
-    
-    if (!canEdit) {
-      res.status(403).json({ error: 'Permission denied' });
+    const editDecision = await authorizeSubtask(
+      buildAuthorizedContext(req),
+      id,
+      'edit',
+      true,
+    );
+    if (!editDecision.allowed) {
+      res.status(403).json({ error: editDecision.reason });
       return;
     }
 
@@ -1197,12 +1192,14 @@ export const deleteSubtask = async (req: AuthRequest, res: Response) => {
       return;
     }
     
-    // Check permission
-    const canDelete = subtask.parentTask.creatorId === userId || 
-                      req.user!.role === 'admin';
-    
-    if (!canDelete) {
-      res.status(403).json({ error: 'Permission denied. Only task creator or admin can delete subtasks.' });
+    const deleteDecision = await authorizeSubtask(
+      buildAuthorizedContext(req),
+      id,
+      'delete',
+      true,
+    );
+    if (!deleteDecision.allowed) {
+      res.status(403).json({ error: deleteDecision.reason });
       return;
     }
     
@@ -1270,6 +1267,17 @@ export const addDependency = async (req: AuthRequest, res: Response) => {
     
     if (!subtask || !dependsOn) {
       res.status(404).json({ error: 'Subtask not found' });
+      return;
+    }
+
+    const dependencyDecision = await authorizeSubtask(
+      buildAuthorizedContext(req),
+      id,
+      'edit',
+      true,
+    );
+    if (!dependencyDecision.allowed) {
+      res.status(403).json({ error: dependencyDecision.reason });
       return;
     }
     
@@ -1378,6 +1386,17 @@ export const removeDependency = async (req: AuthRequest, res: Response) => {
     
     if (dependency.subtaskId !== id) {
       res.status(400).json({ error: 'Dependency does not belong to this subtask' });
+      return;
+    }
+
+    const dependencyDecision = await authorizeSubtask(
+      buildAuthorizedContext(req),
+      id,
+      'edit',
+      true,
+    );
+    if (!dependencyDecision.allowed) {
+      res.status(403).json({ error: dependencyDecision.reason });
       return;
     }
     

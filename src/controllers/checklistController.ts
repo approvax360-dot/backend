@@ -3,6 +3,8 @@ import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { checkTaskAccess } from '../utils/taskAccessFilter';
 import { verifyOrganizationAccess } from '../utils/organizationFilter';
+import { buildAuthorizedContext } from '../middleware/authorizedContext';
+import { authorizeTask } from '../access/taskAccess';
 
 // Get all checklist items for a task
 export const getChecklistItems = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -100,6 +102,17 @@ export const createChecklistItem = async (req: AuthRequest, res: Response): Prom
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const createDecision = await authorizeTask(
+      buildAuthorizedContext(req),
+      taskId,
+      'edit',
+      true,
+    );
+    if (!createDecision.allowed) {
+      res.status(403).json({ error: createDecision.reason });
       return;
     }
 

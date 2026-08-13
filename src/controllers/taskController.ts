@@ -21,6 +21,16 @@ import {
   processRecurringTasks,
 } from '../services/recurringTaskService';
 import {
+  validateRecurrenceConfig,
+  computeInitialNextRecurrenceDate,
+} from '../utils/recurrenceValidation';
+import {
+  assertRecurringTaskOrgAccess,
+  requireRecurringAdmin,
+  recurringBulkOrgScope,
+  resolveTaskOrganizationId,
+} from '../utils/recurringTaskAccess';
+import {
   countPendingApprovalBucket,
   approvalBucketListKey,
   invalidateApprovalBucketForUser,
@@ -28,6 +38,7 @@ import {
 } from '../services/approvalBucketCount';
 import { cache } from '../utils/cacheProvider';
 import { buildAuthorizedContext } from '../middleware/authorizedContext';
+import { authorizeTask } from '../access/taskAccess';
 import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
 import { buildWaitingOnItems } from '../services/waitingOnService';
@@ -66,6 +77,32 @@ const isQueryParamTrue = (value: any): boolean => {
   if (value === true || value === 'true') return true;
   if (value === false || value === 'false') return false;
   return false;
+};
+
+/** Parse API date input to UTC midnight (matches task create/update storage). */
+const parseApiDateToUtcMidnight = (value: unknown): Date | null => {
+  if (!value) return null;
+  if (typeof value === 'string') {
+    if (!value.includes('T')) {
+      const [year, month, day] = value.split('-').map(Number);
+      if (year && month && day) {
+        return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      }
+    } else {
+      const datePart = value.split('T')[0];
+      const [year, month, day] = datePart.split('-').map(Number);
+      if (year && month && day) {
+        return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+      }
+    }
+  }
+  try {
+    const d = new Date(value as string | number | Date);
+    if (isNaN(d.getTime())) return null;
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
+  } catch {
+    return null;
+  }
 };
 
 export const createTask = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -320,53 +357,37 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
 
     // Calculate nextRecurrenceDate if recurrence is enabled (now async)
     let calculatedNextRecurrenceDate: Date | null = null;
-    if (recurrenceType && recurrenceType !== 'none' && recurrenceRule) {
-      const rule = parseRecurrenceRule(typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule));
-      if (rule) {
-        const baseDate = startDate ? (() => {
-          if (typeof startDate === 'string') {
-            if (!startDate.includes('T')) {
-              const [year, month, day] = startDate.split('-').map(Number);
-              if (year && month && day) {
-                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
-              }
-            } else {
-              const datePart = startDate.split('T')[0];
-              const [year, month, day] = datePart.split('-').map(Number);
-              if (year && month && day) {
-                return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
-              }
-            }
-          }
-          try {
-            const d = new Date(startDate);
-            if (isNaN(d.getTime())) return null;
-            const year = d.getUTCFullYear();
-            const month = d.getUTCMonth();
-            const day = d.getUTCDate();
-            return new Date(Date.UTC(year, month, day, 0, 0, 0, 0));
-          } catch {
-            return null;
-          }
-        })() : new Date();
-        
-        if (baseDate) {
-          calculatedNextRecurrenceDate = await calculateNextRecurrenceDate(
-            baseDate,
-            recurrenceType,
-            rule,
-            req.user?.organizationId || null
-          );
-          
-          // Ensure nextRecurrenceDate is set for recurring tasks
-          if (!calculatedNextRecurrenceDate) {
-            console.warn(`[Create Task] Failed to calculate nextRecurrenceDate for recurring task. RecurrenceType: ${recurrenceType}, Rule: ${JSON.stringify(rule)}`);
-          }
-        } else {
-          console.warn('[Create Task] Invalid baseDate for recurring task calculation');
-        }
-      } else {
-        console.warn('[Create Task] Failed to parse recurrenceRule for recurring task');
+    let storedRecurrenceRule: string | null = null;
+    if (recurrenceType && recurrenceType !== 'none') {
+      const parsedStart = parseApiDateToUtcMidnight(startDate);
+      const parsedDue = parseApiDateToUtcMidnight(dueDate);
+
+      const validation = validateRecurrenceConfig(recurrenceType, recurrenceRule, {
+        startDate: parsedStart,
+        dueDate: parsedDue,
+      });
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      storedRecurrenceRule = validation.ruleJson ?? null;
+      const baseDate = parsedStart ?? new Date();
+
+      if (validation.rule) {
+        calculatedNextRecurrenceDate = await computeInitialNextRecurrenceDate(
+          recurrenceType,
+          validation.rule,
+          baseDate,
+          req.user?.organizationId || null
+        );
+      }
+
+      if (!calculatedNextRecurrenceDate) {
+        res.status(400).json({
+          error: 'Could not compute next recurrence date. Check start date and recurrence rule.',
+        });
+        return;
       }
     }
 
@@ -481,7 +502,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         })() : null,
         // Handle recurrence fields
         recurrenceType: recurrenceType && recurrenceType !== 'none' ? recurrenceType : null,
-        recurrenceRule: recurrenceRule ? (typeof recurrenceRule === 'string' ? recurrenceRule : JSON.stringify(recurrenceRule)) : null,
+        recurrenceRule: storedRecurrenceRule,
         nextRecurrenceDate: calculatedNextRecurrenceDate,
         ...(recurrenceType && recurrenceType !== 'none' ? { recurrenceActive: true } : {}),
         // Handle reminder fields
@@ -1687,6 +1708,18 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
+    const uploadDecision = await authorizeTask(
+      buildAuthorizedContext(req),
+      actualTaskId,
+      'edit',
+      true,
+    );
+    if (!uploadDecision.allowed) {
+      await fs.unlink(file.path).catch(() => {});
+      res.status(403).json({ error: uploadDecision.reason });
+      return;
+    }
+
     const user = await prisma.user.findUnique({
       where: { id: req.user!.userId },
       select: { id: true, name: true, email: true },
@@ -2858,13 +2891,11 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Check permissions: only creator (owner) or admin can update
-    const isAdmin = req.user!.role === 'admin';
     const isCreator = task.creatorId === req.user!.userId;
-
-    if (!isAdmin && !isCreator) {
+    const editDecision = await authorizeTask(buildAuthorizedContext(req), id, 'edit', true);
+    if (!editDecision.allowed) {
       res.status(403).json({ 
-        error: 'Only the task owner or admin can edit this task' 
+        error: editDecision.reason,
       });
       return;
     }
@@ -3354,6 +3385,13 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
 
     // Track recurrence changes
     if (recurrenceType !== undefined || recurrenceRule !== undefined) {
+      if (oldTask.parentTaskId) {
+        res.status(400).json({
+          error: 'Recurrence can only be configured on a parent task, not on a child instance.',
+        });
+        return;
+      }
+
       // Validation: Recurrence and Reminder are mutually exclusive
       const newRecurrenceType = recurrenceType !== undefined ? recurrenceType : oldTask.recurrenceType;
       if (newRecurrenceType && newRecurrenceType !== 'none' && oldTask.reminderType && oldTask.reminderType !== 'none') {
@@ -3374,6 +3412,7 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           updateData.recurrenceType = null;
           updateData.recurrenceRule = null;
           updateData.nextRecurrenceDate = null;
+          updateData.recurrenceActive = false;
           
           activities.push({
             action: 'recurrence_changed',
@@ -3383,45 +3422,44 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
             description: 'Recurrence removed',
           });
         } else {
-          // Validate and process recurrence rule
-          let parsedRule = null;
-          if (newRecurrenceRule) {
-            try {
-              parsedRule = parseRecurrenceRule(
-                typeof newRecurrenceRule === 'string' 
-                  ? newRecurrenceRule 
-                  : JSON.stringify(newRecurrenceRule)
-              );
-            } catch (error) {
-              console.error('Failed to parse recurrence rule:', error);
-              res.status(400).json({ error: 'Invalid recurrence rule format' });
-              return;
-            }
+          const effectiveStartDate =
+            (updateData.startDate as Date | undefined) ??
+            (startDate !== undefined ? parseApiDateToUtcMidnight(startDate) : null) ??
+            oldTask.startDate;
+          const effectiveDueDate =
+            (updateData.dueDate as Date | undefined) ??
+            (dueDate !== undefined ? parseApiDateToUtcMidnight(dueDate) : null) ??
+            oldTask.dueDate;
+
+          const validation = validateRecurrenceConfig(newRecurrenceType, newRecurrenceRule, {
+            startDate: effectiveStartDate,
+            dueDate: effectiveDueDate,
+            isChild: false,
+          });
+          if (!validation.ok) {
+            res.status(400).json({ error: validation.error });
+            return;
           }
 
-          // Use start date from this same request when set (oldTask.startDate may still be null)
-          const effectiveStartDate =
-            (updateData.startDate as Date | undefined) ?? oldTask.startDate;
-
-          // Calculate nextRecurrenceDate
           let calculatedNextRecurrenceDate: Date | null = null;
-          if (parsedRule && effectiveStartDate) {
-            try {
-              calculatedNextRecurrenceDate = await calculateNextRecurrenceDate(
-                effectiveStartDate,
-                newRecurrenceType,
-                parsedRule,
-                req.user?.organizationId || null
-              );
-            } catch (error) {
-              console.warn(`[Update Task] Failed to calculate nextRecurrenceDate:`, error);
-            }
+          if (validation.rule && effectiveStartDate) {
+            calculatedNextRecurrenceDate = await computeInitialNextRecurrenceDate(
+              newRecurrenceType,
+              validation.rule,
+              effectiveStartDate,
+              req.user?.organizationId || null
+            );
+          }
+
+          if (!calculatedNextRecurrenceDate) {
+            res.status(400).json({
+              error: 'Could not compute next recurrence date. Check start date and recurrence rule.',
+            });
+            return;
           }
 
           updateData.recurrenceType = newRecurrenceType;
-          updateData.recurrenceRule = typeof newRecurrenceRule === 'string'
-            ? newRecurrenceRule
-            : JSON.stringify(newRecurrenceRule);
+          updateData.recurrenceRule = validation.ruleJson ?? null;
           updateData.nextRecurrenceDate = calculatedNextRecurrenceDate;
           updateData.recurrenceActive = true;
 
@@ -4175,6 +4213,40 @@ export const importTasks = async (req: AuthRequest, res: Response): Promise<void
           if (!isNaN(parsed.getTime())) dueDate = parsed;
         }
 
+        const rowRecurrenceType = row['Recurrence Type'] || null;
+        let rowRecurrenceRule: string | null = row['Recurrence Rule'] || null;
+        let rowNextRecurrenceDate: Date | null = null;
+
+        if (rowRecurrenceType && rowRecurrenceType !== 'none') {
+          const validation = validateRecurrenceConfig(rowRecurrenceType, rowRecurrenceRule, {
+            startDate,
+            dueDate,
+          });
+          if (!validation.ok) {
+            results.errors.push({
+              row: rowNumber,
+              error: validation.error || 'Invalid recurrence configuration',
+            });
+            continue;
+          }
+          rowRecurrenceRule = validation.ruleJson ?? null;
+          if (validation.rule && startDate) {
+            rowNextRecurrenceDate = await computeInitialNextRecurrenceDate(
+              rowRecurrenceType,
+              validation.rule,
+              startDate,
+              req.user!.organizationId ?? null
+            );
+          }
+          if (!rowNextRecurrenceDate) {
+            results.errors.push({
+              row: rowNumber,
+              error: 'Could not compute next recurrence date for imported recurring task',
+            });
+            continue;
+          }
+        }
+
         // Create task
         const task = await prisma.task.create({
           data: {
@@ -4192,8 +4264,10 @@ export const importTasks = async (req: AuthRequest, res: Response): Promise<void
             status: row['Status'] || 'open',
             startDate: startDate,
             dueDate: dueDate,
-            recurrenceType: row['Recurrence Type'] || null,
-            recurrenceRule: row['Recurrence Rule'] || null,
+            recurrenceType: rowRecurrenceType && rowRecurrenceType !== 'none' ? rowRecurrenceType : null,
+            recurrenceRule: rowRecurrenceRule,
+            nextRecurrenceDate: rowNextRecurrenceDate,
+            ...(rowRecurrenceType && rowRecurrenceType !== 'none' ? { recurrenceActive: true } : {}),
             requiresResubmission: row['Requires Resubmission'] === 'Yes',
             rejectionReason: row['Rejection Reason'] || null,
           },
@@ -4300,12 +4374,6 @@ export const downloadTaskTemplate = async (req: AuthRequest, res: Response): Pro
 // Delete task (Admin only)
 export const deleteTask = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // Only admin can delete tasks
-    if (req.user?.role !== 'admin') {
-      res.status(403).json({ error: 'Access denied: Admin only' });
-      return;
-    }
-
     const { id } = req.params;
 
     if (!id) {
@@ -4328,6 +4396,12 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const deleteDecision = await authorizeTask(buildAuthorizedContext(req), id, 'delete', true);
+    if (!deleteDecision.allowed) {
+      res.status(403).json({ error: deleteDecision.reason });
       return;
     }
 
@@ -4360,6 +4434,24 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
 
     // Delete task and all related records in a transaction (database operations only)
     await prisma.$transaction(async (tx) => {
+      // Cascade subtasks first (Subtask.parentTask uses onDelete: NoAction)
+      const subtasks = await tx.subtask.findMany({
+        where: { parentTaskId: id },
+        select: { id: true },
+      });
+      for (const subtask of subtasks) {
+        await tx.subtaskDependency.deleteMany({
+          where: { OR: [{ subtaskId: subtask.id }, { dependsOnId: subtask.id }] },
+        });
+        await tx.subtaskChecklistItem.deleteMany({ where: { subtaskId: subtask.id } });
+        await tx.subtaskAttachment.deleteMany({ where: { subtaskId: subtask.id } });
+        await tx.subtaskActivity.deleteMany({ where: { subtaskId: subtask.id } });
+        await tx.subtaskComment.deleteMany({ where: { subtaskId: subtask.id } });
+        // baselineHistory cascades via schema; delete explicitly for clarity on Mongo
+        await tx.subtaskBaselineHistory.deleteMany({ where: { subtaskId: subtask.id } });
+        await tx.subtask.delete({ where: { id: subtask.id } });
+      }
+
       // Delete related records first (cascade deletion)
       await tx.taskNode.deleteMany({ where: { taskId: id } });
       await tx.taskApprover.deleteMany({ where: { taskId: id } });
@@ -4367,6 +4459,8 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
       await tx.attachment.deleteMany({ where: { taskId: id } });
       await tx.checklistItem.deleteMany({ where: { taskId: id } });
       await tx.taskActivity.deleteMany({ where: { taskId: id } });
+      await tx.reminderAcknowledgment.deleteMany({ where: { taskId: id } });
+      await tx.dueDateChangeRequest.deleteMany({ where: { taskId: id } });
       
       // Delete child tasks (recurring task instances) - remove parent reference first
       await tx.task.updateMany({
@@ -4436,17 +4530,26 @@ export const stopRecurringTask = async (req: AuthRequest, res: Response): Promis
   try {
     const { id } = req.params;
     const userId = req.user!.userId;
+    const { reason } = req.body ?? {};
 
     // Get task
     const task = await prisma.task.findUnique({
       where: { id },
       include: {
-        creator: { select: { id: true, name: true, email: true } },
+        creator: { select: { id: true, name: true, email: true, organizationId: true } },
+        department: { select: { organizationId: true } },
+        project: { select: { organizationId: true } },
       },
     });
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const orgAccess = await assertRecurringTaskOrgAccess(req, task);
+    if (!orgAccess.allowed) {
+      res.status(403).json({ error: orgAccess.error });
       return;
     }
 
@@ -4476,13 +4579,19 @@ export const stopRecurringTask = async (req: AuthRequest, res: Response): Promis
       return;
     }
 
-    // Stop recurring by clearing recurrence fields
+    const stopReason =
+      typeof reason === 'string' && reason.trim().length > 0
+        ? reason.trim()
+        : null;
+
+    // Stop recurring by clearing recurrence fields and marking inactive
     const updatedTask = await prisma.task.update({
       where: { id },
       data: {
         recurrenceType: null,
         recurrenceRule: null,
         nextRecurrenceDate: null,
+        recurrenceActive: false,
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -4495,16 +4604,21 @@ export const stopRecurringTask = async (req: AuthRequest, res: Response): Promis
       },
     });
 
+    const taskOrgId = resolveTaskOrganizationId(task);
+
     // Create activity log
     await prisma.taskActivity.create({
       data: {
         taskId: id,
+        organizationId: taskOrgId,
         userId,
-        action: 'field_changed',
+        action: 'recurrence_stopped',
         fieldName: 'recurrence',
         oldValue: task.recurrenceType || 'none',
         newValue: 'none',
-        description: `Recurring task stopped by ${isAdmin ? 'admin' : 'creator'}`,
+        description: stopReason
+          ? `Recurring task stopped by ${isAdmin ? 'admin' : 'creator'}: ${stopReason}`
+          : `Recurring task stopped by ${isAdmin ? 'admin' : 'creator'}`,
       },
     });
 
@@ -4550,6 +4664,12 @@ export const syncChecklistToChildren = async (req: AuthRequest, res: Response): 
 
     if (!parentTask.recurrenceType || parentTask.recurrenceType === 'none') {
       res.status(400).json({ error: 'This task is not a recurring task.' });
+      return;
+    }
+
+    const orgAccess = await assertRecurringTaskOrgAccess(req, parentTask);
+    if (!orgAccess.allowed) {
+      res.status(403).json({ error: orgAccess.error });
       return;
     }
 
@@ -4652,78 +4772,61 @@ export const syncChecklistToChildren = async (req: AuthRequest, res: Response): 
 
 export const testRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can trigger recurring task processing' });
+      return;
+    }
+
+    const { organizationId, global } = recurringBulkOrgScope(req);
+    if (!global && !organizationId) {
+      res.status(403).json({ error: 'Organization context required for recurring task processing' });
+      return;
+    }
+
     const now = new Date();
     now.setHours(0, 0, 0, 0);
-    
-    // Fetch all tasks with recurrenceType and filter in JavaScript (Prisma queries don't work well with MongoDB)
-    const allRecurringTasksRaw = await prisma.task.findMany({
-      where: {
-        recurrenceType: { not: null },
-      },
-      select: {
-        id: true,
-        title: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        nextRecurrenceDate: true,
-        startDate: true,
-        status: true,
-        createdAt: true,
-        parentTaskId: true,
-      },
+
+    const processResult = await processRecurringTasks({
+      organizationId: global ? undefined : organizationId,
     });
-    
-    // Filter in JavaScript for valid recurrence types
-    const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
-    const allRecurringTasks = allRecurringTasksRaw.filter(task => 
-      task.recurrenceType && 
-      validRecurrenceTypes.includes(task.recurrenceType) &&
-      task.parentTaskId === null
-    );
-    
-    // Get tasks with nextRecurrenceDate due today or past
-    const dueTasks = allRecurringTasks.filter(task => {
-      if (!task.nextRecurrenceDate) return false;
-      const nextDate = new Date(task.nextRecurrenceDate);
-      nextDate.setHours(0, 0, 0, 0);
-      return nextDate <= now && task.status !== 'rejected';
-    });
-    
-    // Get count before processing
-    const recurringTasksBefore = allRecurringTasks.length;
-    
-    // Process recurring tasks
-    const createdCount = await processRecurringTasks();
-    
-    // Get count after processing (fetch and filter again)
-    const allRecurringTasksAfterRaw = await prisma.task.findMany({
-      where: {
-        recurrenceType: { not: null },
-      },
-      select: { recurrenceType: true, parentTaskId: true },
-    });
-    const recurringTasksAfter = allRecurringTasksAfterRaw.filter(task => 
-      task.recurrenceType && validRecurrenceTypes.includes(task.recurrenceType)
-    ).length;
-    
+
+    const verbose = isQueryParamTrue(req.query.verbose);
+
+    let dueTasksCount = 0;
+    if (verbose) {
+      const allRecurringTasksRaw = await prisma.task.findMany({
+        where: {
+          recurrenceType: { not: null },
+          ...(global || !organizationId ? {} : { organizationId }),
+        },
+        select: {
+          id: true,
+          title: true,
+          recurrenceType: true,
+          nextRecurrenceDate: true,
+          status: true,
+          parentTaskId: true,
+        },
+      });
+
+      const validRecurrenceTypes = ['daily', 'weekly', 'monthly'];
+      dueTasksCount = allRecurringTasksRaw.filter((task) => {
+        if (!task.recurrenceType || !validRecurrenceTypes.includes(task.recurrenceType)) return false;
+        if (task.parentTaskId !== null) return false;
+        if (!task.nextRecurrenceDate) return false;
+        const nextDate = new Date(task.nextRecurrenceDate);
+        nextDate.setHours(0, 0, 0, 0);
+        return nextDate <= now && task.status !== 'rejected';
+      }).length;
+    }
+
     res.json({
       success: true,
-      message: `Processed recurring tasks. Created ${createdCount} instances.`,
-      createdCount,
-      recurringTasksBefore,
-      recurringTasksAfter,
-      dueTasks: dueTasks.length,
-      dueTasksDetails: dueTasks,
-      allRecurringTasks: allRecurringTasks.map(t => ({
-        id: t.id,
-        title: t.title,
-        recurrenceType: t.recurrenceType,
-        nextRecurrenceDate: t.nextRecurrenceDate,
-        startDate: t.startDate,
-        status: t.status,
-        hasNextRecurrenceDate: !!t.nextRecurrenceDate,
-        isDue: t.nextRecurrenceDate ? new Date(t.nextRecurrenceDate) <= now : false,
-      })),
+      message: `Processed recurring tasks. Created ${processResult.createdCount} instance(s).`,
+      scope: global ? 'global' : organizationId,
+      ...processResult,
+      ...(verbose ? { dueTasksBeforeRun: dueTasksCount } : {}),
       currentDate: now.toISOString(),
       timestamp: new Date().toISOString(),
     });
@@ -4749,21 +4852,19 @@ export const recoverDeletedRecurringParents = async (req: AuthRequest, res: Resp
   try {
     const userId = req.user!.userId;
 
-    // Only admins can recover deleted parents
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true, isSuperAdmin: true },
-    });
-
-    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
-      res.status(403).json({ error: 'Only admins can recover deleted parent tasks' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can recover deleted parent tasks' });
       return;
     }
+
+    const { organizationId, global } = recurringBulkOrgScope(req);
 
     // Find all child tasks that have a parentTaskId but the parent doesn't exist
     const allChildTasks = await prisma.task.findMany({
       where: {
         parentTaskId: { not: null },
+        ...(global || !organizationId ? {} : { organizationId }),
       },
       include: {
         creator: { select: { id: true, organizationId: true } },
@@ -4895,23 +4996,29 @@ export const softDeleteRecurringTask = async (req: AuthRequest, res: Response): 
     const { id } = req.params;
     const userId = req.user!.userId;
 
-    // Only admins can soft delete recurring tasks
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true, isSuperAdmin: true },
-    });
-
-    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
-      res.status(403).json({ error: 'Only admins can soft delete recurring tasks' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can soft delete recurring tasks' });
       return;
     }
 
     const task = await prisma.task.findUnique({
       where: { id },
+      include: {
+        creator: { select: { organizationId: true } },
+        department: { select: { organizationId: true } },
+        project: { select: { organizationId: true } },
+      },
     });
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    const orgAccess = await assertRecurringTaskOrgAccess(req, task);
+    if (!orgAccess.allowed) {
+      res.status(403).json({ error: orgAccess.error });
       return;
     }
 
@@ -4922,10 +5029,13 @@ export const softDeleteRecurringTask = async (req: AuthRequest, res: Response): 
         data: { recurrenceActive: false },
       });
 
+      const taskOrgId = resolveTaskOrganizationId(task);
+
       // Create activity log
       await prisma.taskActivity.create({
         data: {
           taskId: id,
+          organizationId: taskOrgId,
           userId,
           action: 'recurrence_deactivated',
           fieldName: 'recurrence',
@@ -4961,19 +5071,19 @@ export const restoreRecurringTask = async (req: AuthRequest, res: Response): Pro
     const { id } = req.params;
     const userId = req.user!.userId;
 
-    // Only admins can restore recurring tasks
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true, isSuperAdmin: true },
-    });
-
-    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
-      res.status(403).json({ error: 'Only admins can restore recurring tasks' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can restore recurring tasks' });
       return;
     }
 
     const task = await prisma.task.findUnique({
       where: { id },
+      include: {
+        creator: { select: { organizationId: true } },
+        department: { select: { organizationId: true } },
+        project: { select: { organizationId: true } },
+      },
     });
 
     if (!task) {
@@ -4981,29 +5091,63 @@ export const restoreRecurringTask = async (req: AuthRequest, res: Response): Pro
       return;
     }
 
+    const orgAccess = await assertRecurringTaskOrgAccess(req, task);
+    if (!orgAccess.allowed) {
+      res.status(403).json({ error: orgAccess.error });
+      return;
+    }
+
     if (!task.parentTaskId && task.recurrenceType && task.recurrenceType !== 'none') {
+      const restoreData: {
+        recurrenceActive: boolean;
+        nextRecurrenceDate?: Date | null;
+      } = { recurrenceActive: true };
+
+      if (!task.nextRecurrenceDate && task.startDate && task.recurrenceRule) {
+        const rule = parseRecurrenceRule(task.recurrenceRule);
+        if (rule) {
+          const orgId = resolveTaskOrganizationId(task);
+          restoreData.nextRecurrenceDate = await calculateNextRecurrenceDate(
+            task.startDate,
+            task.recurrenceType,
+            rule,
+            orgId
+          );
+        }
+      }
+
       await prisma.task.update({
         where: { id },
-        data: { recurrenceActive: true },
+        data: restoreData,
       });
+
+      const taskOrgId = resolveTaskOrganizationId(task);
 
       // Create activity log
       await prisma.taskActivity.create({
         data: {
           taskId: id,
+          organizationId: taskOrgId,
           userId,
           action: 'recurrence_activated',
           fieldName: 'recurrence',
           oldValue: 'inactive',
           newValue: 'active',
-          description: 'Recurring task restored (activated)',
+          description: restoreData.nextRecurrenceDate
+            ? 'Recurring task restored with recomputed schedule'
+            : 'Recurring task restored (activated)',
         },
       });
 
       res.json({ 
         success: true, 
         message: 'Recurring task restored successfully',
-        task: { id: task.id, title: task.title, recurrenceActive: true },
+        task: {
+          id: task.id,
+          title: task.title,
+          recurrenceActive: true,
+          nextRecurrenceDate: restoreData.nextRecurrenceDate ?? task.nextRecurrenceDate,
+        },
       });
     } else {
       res.status(400).json({ error: 'Task is not a parent recurring task' });
@@ -5025,31 +5169,36 @@ export const resetAllRecurringTasks = async (req: AuthRequest, res: Response): P
   try {
     const userId = req.user!.userId;
 
-    // Only admins can reset recurring tasks
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true, isSuperAdmin: true },
-    });
-
-    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
-      res.status(403).json({ error: 'Only admins can reset recurring tasks' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can reset recurring tasks' });
       return;
     }
 
-    // Find all parent recurring tasks
+    const { organizationId, global } = recurringBulkOrgScope(req);
+    if (!global && !organizationId) {
+      res.status(403).json({ error: 'Organization context required for bulk recurring reset' });
+      return;
+    }
+
+    const orgFilter = global || !organizationId ? {} : { organizationId };
+
+    // Find all parent recurring tasks in scope
     const parentRecurringTasks = await prisma.task.findMany({
       where: {
         parentTaskId: null,
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly'] },
+        ...orgFilter,
       },
       select: { id: true, title: true, recurrenceType: true, recurrenceActive: true },
     });
 
-    // Soft delete all parent recurring tasks
+    // Soft delete parent recurring tasks in scope
     const updateResult = await prisma.task.updateMany({
       where: {
         parentTaskId: null,
-        recurrenceType: { in: ['daily', 'weekly', 'monthly', 'yearly'] },
+        recurrenceType: { in: ['daily', 'weekly', 'monthly'] },
+        ...orgFilter,
       },
       data: {
         recurrenceActive: false,
@@ -5061,19 +5210,25 @@ export const resetAllRecurringTasks = async (req: AuthRequest, res: Response): P
       await prisma.taskActivity.create({
         data: {
           taskId: task.id,
+          organizationId: organizationId ?? null,
           userId,
           action: 'recurrence_deactivated',
           fieldName: 'recurrence',
           oldValue: 'active',
           newValue: 'inactive',
-          description: 'Recurring task deactivated via bulk reset',
+          description: global
+            ? 'Recurring task deactivated via bulk reset (global)'
+            : 'Recurring task deactivated via bulk reset',
         },
       });
     }
 
     res.json({
       success: true,
-      message: 'All recurring tasks have been soft deleted (deactivated)',
+      message: global
+        ? 'All recurring tasks have been soft deleted (deactivated)'
+        : 'Organization recurring tasks have been soft deleted (deactivated)',
+      scope: global ? 'global' : organizationId,
       summary: {
         tasksDeactivated: updateResult.count,
       },
@@ -5096,51 +5251,55 @@ export const resetAllRecurringTasks = async (req: AuthRequest, res: Response): P
 };
 
 /**
- * Force stop ALL recurring tasks - HARD DELETE (destructive, irreversible)
- * This clears all recurrence fields and parent-child relationships
+ * Force stop recurring tasks in scope — clears recurrence fields on parents and legacy child metadata.
+ * Preserves parentTaskId on child instances for recoverability.
  * Admin-only operation
  */
 export const forceStopAllRecurringTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
 
-    // Only admins can force stop recurring tasks
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true, isSuperAdmin: true },
-    });
-
-    if (user?.role !== 'admin' && !user?.isSuperAdmin) {
-      res.status(403).json({ error: 'Only admins can force stop all recurring tasks' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Only admins can force stop recurring tasks' });
       return;
     }
 
-    // Find all tasks with recurrence fields
-    const allRecurringTasks = await prisma.task.findMany({
+    const { organizationId, global } = recurringBulkOrgScope(req);
+    if (!global && !organizationId) {
+      res.status(403).json({ error: 'Organization context required for bulk force-stop' });
+      return;
+    }
+
+    const orgFilter = global || !organizationId ? {} : { organizationId };
+
+    const parentTasks = await prisma.task.findMany({
       where: {
-        OR: [
-          { recurrenceType: { not: null } },
-          { recurrenceRule: { not: null } },
-          { nextRecurrenceDate: { not: null } },
-        ],
+        parentTaskId: null,
+        recurrenceType: { in: ['daily', 'weekly', 'monthly'] },
+        ...orgFilter,
       },
-      select: { id: true, title: true, recurrenceType: true, parentTaskId: true },
+      select: { id: true, title: true, recurrenceType: true },
     });
 
-    // Find parent tasks (those with recurrenceType and no parentTaskId)
-    const parentTasks = allRecurringTasks.filter(t => t.recurrenceType && !t.parentTaskId);
+    const parentIds = parentTasks.map((t) => t.id);
 
-    // Find child tasks (those with parentTaskId)
-    const childTasks = await prisma.task.findMany({
+    const clearParents = await prisma.task.updateMany({
       where: {
-        parentTaskId: { not: null },
+        id: { in: parentIds.length > 0 ? parentIds : ['__none__'] },
       },
-      select: { id: true, title: true, parentTaskId: true },
+      data: {
+        recurrenceType: null,
+        recurrenceRule: null,
+        nextRecurrenceDate: null,
+        recurrenceActive: false,
+      },
     });
 
-    // Clear all recurrence fields from all tasks
-    const clearRecurrenceFields = await prisma.task.updateMany({
+    // Clear legacy recurrence metadata cloned onto child rows (keep parentTaskId)
+    const clearChildRecurrenceMetadata = await prisma.task.updateMany({
       where: {
+        parentTaskId: { in: parentIds.length > 0 ? parentIds : ['__none__'] },
         OR: [
           { recurrenceType: { not: null } },
           { recurrenceRule: { not: null } },
@@ -5151,50 +5310,39 @@ export const forceStopAllRecurringTasks = async (req: AuthRequest, res: Response
         recurrenceType: null,
         recurrenceRule: null,
         nextRecurrenceDate: null,
-        recurrenceActive: false, // Mark recurrence as inactive after hard stop
       },
     });
 
-    // Clear parentTaskId from all child tasks
-    const clearParentTaskIds = await prisma.task.updateMany({
-      where: {
-        parentTaskId: { not: null },
-      },
-      data: {
-        parentTaskId: null,
-      },
-    });
-
-    // Create activity logs for parent tasks
-    const activityLogs = [];
-    for (const task of parentTasks) {
-      activityLogs.push(
-        prisma.taskActivity.create({
-          data: {
-            taskId: task.id,
-            userId,
-            action: 'recurrence_stopped',
-            fieldName: 'recurrence',
-            oldValue: task.recurrenceType || 'unknown',
-            newValue: 'stopped',
-            description: 'Recurring task forcefully stopped - all recurrence data cleared',
-          },
-        })
-      );
-    }
+    const activityLogs = parentTasks.map((task) =>
+      prisma.taskActivity.create({
+        data: {
+          taskId: task.id,
+          organizationId: organizationId ?? null,
+          userId,
+          action: 'recurrence_stopped',
+          fieldName: 'recurrence',
+          oldValue: task.recurrenceType || 'unknown',
+          newValue: 'stopped',
+          description: global
+            ? 'Recurring task forcefully stopped (global)'
+            : 'Recurring task forcefully stopped',
+        },
+      })
+    );
 
     await Promise.all(activityLogs);
 
     res.json({
       success: true,
-      message: 'All recurring tasks have been forcefully stopped',
-      warning: 'This operation is irreversible. All recurrence relationships have been permanently removed.',
+      message: global
+        ? 'All recurring tasks in scope have been forcefully stopped'
+        : 'Organization recurring tasks have been forcefully stopped',
+      scope: global ? 'global' : organizationId,
+      warning: 'Recurrence scheduling was cleared. Child instances retain parentTaskId for audit/recovery.',
       summary: {
-        totalTasksFound: allRecurringTasks.length,
-        recurrenceFieldsCleared: clearRecurrenceFields.count,
-        parentTaskIdsCleared: clearParentTaskIds.count,
         parentTasksStopped: parentTasks.length,
-        childTasksMadeIndependent: clearParentTaskIds.count,
+        recurrenceFieldsCleared: clearParents.count,
+        childRecurrenceMetadataCleared: clearChildRecurrenceMetadata.count,
         activityLogsCreated: parentTasks.length,
       },
     });
@@ -6654,9 +6802,15 @@ export const duplicateTask = async (req: AuthRequest, res: Response): Promise<vo
  */
 export const cleanupDuplicateInstances = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    // Only admin can cleanup duplicates
-    if (req.user?.role !== 'admin') {
-      res.status(403).json({ error: 'Access denied: Admin only' });
+    const adminCheck = await requireRecurringAdmin(req);
+    if (!adminCheck.allowed) {
+      res.status(403).json({ error: adminCheck.error || 'Access denied: Admin only' });
+      return;
+    }
+
+    const { organizationId, global } = recurringBulkOrgScope(req);
+    if (!global && !organizationId) {
+      res.status(403).json({ error: 'Organization context required for duplicate cleanup' });
       return;
     }
 
@@ -6665,15 +6819,15 @@ export const cleanupDuplicateInstances = async (req: AuthRequest, res: Response)
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
-    // Find all recurring task instances created today
-    // Instances have parentTaskId set (they're children of recurring tasks)
+    // Find recurring task instances created today in scope
     const instancesCreatedToday = await prisma.task.findMany({
       where: {
-        parentTaskId: { not: null }, // Only child instances
+        parentTaskId: { not: null },
         createdAt: {
           gte: today,
           lt: tomorrow,
         },
+        ...(global || !organizationId ? {} : { organizationId }),
       },
       select: {
         id: true,

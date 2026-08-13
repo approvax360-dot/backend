@@ -29,16 +29,16 @@ model User {
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
-  createdTasks           Task[]          @relation("TaskCreator")
-  assignedTasks          Task[]          @relation("TaskAssignee")
-  reviewedTaskSubtasks   Task[]          @relation("TaskSubtasksReviewer")
-  taskNodesFrom          TaskNode[]      @relation("NodeFrom")
-  taskNodesTo            TaskNode[]      @relation("NodeTo")
-  taskApprovers          TaskApprover[]
-  comments               Comment[]
-  attachments            Attachment[]
-  checklistItems         ChecklistItem[]
-  assignedChecklistItems ChecklistItem[] @relation("ChecklistItemAssignee")
+  createdTasks            Task[]          @relation("TaskCreator")
+  assignedTasks           Task[]          @relation("TaskAssignee")
+  reviewedTaskSubtasks    Task[]          @relation("TaskSubtasksReviewer")
+  taskNodesFrom           TaskNode[]      @relation("NodeFrom")
+  taskNodesTo             TaskNode[]      @relation("NodeTo")
+  taskApprovers           TaskApprover[]
+  comments                Comment[]
+  attachments             Attachment[]
+  checklistItems          ChecklistItem[]
+  assignedChecklistItems  ChecklistItem[] @relation("ChecklistItemAssignee")
   completedChecklistItems ChecklistItem[] @relation("ChecklistItemCompletedBy")
 
   // Cheque Management Relations
@@ -78,10 +78,12 @@ model User {
   notifications Notification[]
 
   // Permission Relations
-  projectPermissions        ProjectPermission[] @relation("PermissionUser")
-  folderPermissions         FolderPermission[]  @relation("FolderPermissionUser")
-  grantedProjectPermissions ProjectPermission[] @relation("PermissionGrantedBy")
-  grantedFolderPermissions  FolderPermission[]  @relation("FolderPermissionGrantedBy")
+  projectPermissions        ProjectPermission[]    @relation("PermissionUser")
+  folderPermissions         FolderPermission[]     @relation("FolderPermissionUser")
+  grantedProjectPermissions ProjectPermission[]    @relation("PermissionGrantedBy")
+  grantedFolderPermissions  FolderPermission[]     @relation("FolderPermissionGrantedBy")
+  departmentMemberships     DepartmentMembership[]
+  authorizationAudits       AuthorizationAudit[]   @relation("AuthorizationAuditActor")
 
   // Chat Relations
   conversationsCreated Conversation[]            @relation("ConversationCreator")
@@ -105,26 +107,26 @@ model User {
   momentumBadges  MomentumBadge[]
 
   // Subtask Relations
-  assignedSubtasks     Subtask[]                @relation("SubtaskAssignee")
-  createdSubtasks      Subtask[]                @relation("SubtaskCreator")
-  reviewedSubtasks     Subtask[]                @relation("SubtaskReviewer")
-  subtaskComments      SubtaskComment[]         @relation("SubtaskCommentAuthor")
-  subtaskActivities    SubtaskActivity[]        @relation("SubtaskActivityUser")
-  dependenciesCreated  SubtaskDependency[]      @relation("DependencyCreator")
-  subtaskAttachments   SubtaskAttachment[]      @relation("SubtaskAttachmentUploader")
-  subtaskChecklistsCreated   SubtaskChecklistItem[] @relation("SubtaskChecklistCreator")
-  subtaskChecklistsAssigned  SubtaskChecklistItem[] @relation("SubtaskChecklistAssignee")
-  subtaskChecklistsCompleted SubtaskChecklistItem[] @relation("SubtaskChecklistCompleter")
+  assignedSubtasks           Subtask[]                @relation("SubtaskAssignee")
+  createdSubtasks            Subtask[]                @relation("SubtaskCreator")
+  reviewedSubtasks           Subtask[]                @relation("SubtaskReviewer")
+  subtaskComments            SubtaskComment[]         @relation("SubtaskCommentAuthor")
+  subtaskActivities          SubtaskActivity[]        @relation("SubtaskActivityUser")
+  dependenciesCreated        SubtaskDependency[]      @relation("DependencyCreator")
+  subtaskAttachments         SubtaskAttachment[]      @relation("SubtaskAttachmentUploader")
+  subtaskChecklistsCreated   SubtaskChecklistItem[]   @relation("SubtaskChecklistCreator")
+  subtaskChecklistsAssigned  SubtaskChecklistItem[]   @relation("SubtaskChecklistAssignee")
+  subtaskChecklistsCompleted SubtaskChecklistItem[]   @relation("SubtaskChecklistCompleter")
   subtaskBaselineRebaselines SubtaskBaselineHistory[] @relation("SubtaskRebaselinedBy")
 
   // InfoDesk Relations
-  infoDeskItemsCreated      InfoDeskItem[]        @relation("InfoDeskCreator")
-  infoDeskItemsPublished    InfoDeskItem[]        @relation("InfoDeskPublisher")
-  infoDeskContactItems      InfoDeskItem[]        @relation("InfoDeskContactUser")
-  infoDeskRecipients        InfoDeskRecipient[]   @relation("InfoDeskRecipientUser")
-  infoDeskAcknowledgments   InfoDeskAcknowledgment[] @relation("InfoDeskAcknowledgmentUser")
-  infoDeskAttachments       InfoDeskAttachment[]  @relation("InfoDeskAttachmentUploader")
-  infoDeskReminders         InfoDeskReminder[]    @relation("InfoDeskReminderUser")
+  infoDeskItemsCreated    InfoDeskItem[]           @relation("InfoDeskCreator")
+  infoDeskItemsPublished  InfoDeskItem[]           @relation("InfoDeskPublisher")
+  infoDeskContactItems    InfoDeskItem[]           @relation("InfoDeskContactUser")
+  infoDeskRecipients      InfoDeskRecipient[]      @relation("InfoDeskRecipientUser")
+  infoDeskAcknowledgments InfoDeskAcknowledgment[] @relation("InfoDeskAcknowledgmentUser")
+  infoDeskAttachments     InfoDeskAttachment[]     @relation("InfoDeskAttachmentUploader")
+  infoDeskReminders       InfoDeskReminder[]       @relation("InfoDeskReminderUser")
 
   // Calendar sync (Google / future providers)
   calendarConnections CalendarConnection[]
@@ -134,55 +136,56 @@ model User {
 }
 
 model Department {
-  id              String           @id @default(uuid()) @map("_id")
-  name            String
-  parentId        String?
-  parent          Department?      @relation("DepartmentHierarchy", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  children        Department[]     @relation("DepartmentHierarchy")
-  organizationId  String?
-  organization    Organization?    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  isDiscontinued  Boolean          @default(false)
-  users           User[]
-  tasks           Task[]
-  documentFolders DocumentFolder[]
-  documents       Document[] // Documents tagged with this department
-  infoDeskContactItems      InfoDeskItem[]        @relation("InfoDeskContactDepartment")
-  infoDeskRecipients        InfoDeskRecipient[]   @relation("InfoDeskRecipientDepartment")
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
+  id                   String                 @id @default(uuid()) @map("_id")
+  name                 String
+  parentId             String?
+  parent               Department?            @relation("DepartmentHierarchy", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children             Department[]           @relation("DepartmentHierarchy")
+  organizationId       String?
+  organization         Organization?          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  isDiscontinued       Boolean                @default(false)
+  users                User[]
+  tasks                Task[]
+  documentFolders      DocumentFolder[]
+  documents            Document[] // Documents tagged with this department
+  infoDeskContactItems InfoDeskItem[]         @relation("InfoDeskContactDepartment")
+  infoDeskRecipients   InfoDeskRecipient[]    @relation("InfoDeskRecipientDepartment")
+  accessMemberships    DepartmentMembership[]
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
 
   @@map("departments")
 }
 
 model Project {
-  id             String        @id @default(uuid()) @map("_id")
-  name           String
-  description    String?
-  color          String        @default("#6366f1")
-  isArchived     Boolean       @default(false)
-  createdById    String
-  createdBy      User          @relation("ProjectCreator", fields: [createdById], references: [id])
-  organizationId String?
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  id                      String        @id @default(uuid()) @map("_id")
+  name                    String
+  description             String?
+  color                   String        @default("#6366f1")
+  isArchived              Boolean       @default(false)
+  createdById             String
+  createdBy               User          @relation("ProjectCreator", fields: [createdById], references: [id])
+  organizationId          String?
+  organization            Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   // PCS (Project Control System)
-  pcsEnabled               Boolean   @default(false)
-  controlFrameworkVersion  String?
-  possessionTargetDate     DateTime?
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  pcsEnabled              Boolean       @default(false)
+  controlFrameworkVersion String?
+  possessionTargetDate    DateTime?
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
 
   folders     TaskFolder[]
   tasks       Task[]
   permissions ProjectPermission[]
   documents   Document[] // Documents associated with this project
 
-  pcsControlNodes           PcsControlNode[]
-  pcsWorkPackageInstances   PcsWorkPackageInstance[]
-  pcsDependencyBindings     PcsDependencyBinding[]
-  pcsWorkfronts             PcsWorkfront[]
-  pcsBudgetLines            PcsBudgetLine[]
-  pcsActualSpends           PcsActualSpend[]
-  pcsExternalAccessGrants   PcsExternalAccessGrant[]
+  pcsControlNodes         PcsControlNode[]
+  pcsWorkPackageInstances PcsWorkPackageInstance[]
+  pcsDependencyBindings   PcsDependencyBinding[]
+  pcsWorkfronts           PcsWorkfront[]
+  pcsBudgetLines          PcsBudgetLine[]
+  pcsActualSpends         PcsActualSpend[]
+  pcsExternalAccessGrants PcsExternalAccessGrant[]
 
   @@index([createdById])
   @@index([organizationId])
@@ -227,40 +230,40 @@ model Task {
   // Track B — direct tenant scope (nullable until backfill completes)
   organizationId String?
   organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
-  
+
   // Project & Folder (optional - existing tasks will have null)
   projectId String?
   project   Project?    @relation(fields: [projectId], references: [id], onDelete: SetNull)
   folderId  String?
   folder    TaskFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  
-  amount               Float?
-  approvalType         String // '360' | 'specific' | 'predefined'
-  approvalTemplateId   String?
-  approvalTemplate     ApprovalTemplate? @relation(fields: [approvalTemplateId], references: [id])
-  status               String            @default("open") // 'open' | 'in_progress' | 'pending_approval' | 'completed' | 'rejected'
-  statusId             String?
-  taskStatus           Status?           @relation(fields: [statusId], references: [id])
-  priority             String?           // 'low' | 'medium' | 'high' | 'urgent'
-  flagId               String?
-  flag                 Flag?             @relation(fields: [flagId], references: [id])
-  requiresResubmission Boolean           @default(false)
-  rejectionReason      String?
-  subtasksReviewed     Boolean           @default(false)
-  subtasksReviewedAt   DateTime?
-  subtasksReviewedBy   String?
-  subtasksReviewedByUser User?           @relation("TaskSubtasksReviewer", fields: [subtasksReviewedBy], references: [id], onDelete: SetNull)
-  startDate            DateTime?
-  dueDate              DateTime?
-  recurrenceType       String? // 'none' | 'daily' | 'weekly' | 'monthly'
-  recurrenceRule       String? // JSON string with recurrence configuration
-  nextRecurrenceDate   DateTime? // When to create the next instance
+
+  amount                   Float?
+  approvalType             String // '360' | 'specific' | 'predefined'
+  approvalTemplateId       String?
+  approvalTemplate         ApprovalTemplate? @relation(fields: [approvalTemplateId], references: [id])
+  status                   String            @default("open") // 'open' | 'in_progress' | 'pending_approval' | 'completed' | 'rejected'
+  statusId                 String?
+  taskStatus               Status?           @relation(fields: [statusId], references: [id])
+  priority                 String? // 'low' | 'medium' | 'high' | 'urgent'
+  flagId                   String?
+  flag                     Flag?             @relation(fields: [flagId], references: [id])
+  requiresResubmission     Boolean           @default(false)
+  rejectionReason          String?
+  subtasksReviewed         Boolean           @default(false)
+  subtasksReviewedAt       DateTime?
+  subtasksReviewedBy       String?
+  subtasksReviewedByUser   User?             @relation("TaskSubtasksReviewer", fields: [subtasksReviewedBy], references: [id], onDelete: SetNull)
+  startDate                DateTime?
+  dueDate                  DateTime?
+  recurrenceType           String? // 'none' | 'daily' | 'weekly' | 'monthly'
+  recurrenceRule           String? // JSON string with recurrence configuration
+  nextRecurrenceDate       DateTime? // When to create the next instance
   recurrenceOccurrenceDate DateTime? // Canonical occurrence slot (child instances)
-  parentTaskId         String? // Reference to parent recurring task
-  recurrenceActive     Boolean           @default(true) // Soft delete for recurring tasks
-  parentTask           Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  childTasks           Task[]            @relation("RecurringTasks")
-  
+  parentTaskId             String? // Reference to parent recurring task
+  recurrenceActive         Boolean           @default(true) // Soft delete for recurring tasks
+  parentTask               Task?             @relation("RecurringTasks", fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  childTasks               Task[]            @relation("RecurringTasks")
+
   // Reminder fields (mutually exclusive with recurrence)
   reminderType           String? // 'none' | 'daily' | 'weekly' | 'biweekly' | 'monthly'
   reminderFrequency      Int       @default(1) // e.g., every 2 weeks
@@ -271,18 +274,18 @@ model Task {
   lastReminderSentAt     DateTime? // Last reminder sent timestamp
   reminderAcknowledgedAt DateTime? // Last acknowledgment timestamp
   reminderCount          Int       @default(0) // Total reminders sent
-  
+
   // Document Integration
   sourceDocumentId   String?
   sourceDocument     Document? @relation("MOMActionItem", fields: [sourceDocumentId], references: [id])
   sourceAgendaItemId String? // Foreign key to AgendaItem - one-to-one enforced at application level
   // Note: No explicit Prisma relation to avoid unique constraint on nullable field
-  
+
   // Task Duplication
   duplicatedFromTaskId String? // Reference to original task if this is a duplicate
-  duplicatedFromTask    Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  duplicatedFromTask   Task?   @relation("TaskDuplication", fields: [duplicatedFromTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   duplicatedTasks      Task[]  @relation("TaskDuplication")
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -302,6 +305,8 @@ model Task {
   @@index([organizationId])
   @@index([organizationId, assigneeId, status])
   @@index([organizationId, status, createdAt])
+  @@index([parentTaskId, recurrenceOccurrenceDate])
+  @@index([recurrenceActive, nextRecurrenceDate])
   @@map("tasks")
 }
 
@@ -317,82 +322,82 @@ enum SubtaskStatus {
 }
 
 enum DependencyType {
-  finish_to_start  // FS: Sequential work (blocking) - successor starts after predecessor completes
-  start_to_start   // SS: Parallel work - successor can start when predecessor starts
+  finish_to_start // FS: Sequential work (blocking) - successor starts after predecessor completes
+  start_to_start // SS: Parallel work - successor can start when predecessor starts
   finish_to_finish // FF: Parallel work with finish sync - successor finishes after predecessor finishes
-  start_to_finish  // SF: Rare - successor finishes when predecessor starts
+  start_to_finish // SF: Rare - successor finishes when predecessor starts
 }
 
 model Subtask {
-  id                String         @id @default(uuid()) @map("_id")
-  
+  id String @id @default(uuid()) @map("_id")
+
   // Parent relationship
-  parentTaskId      String
-  parentTask        Task           @relation(fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
+  parentTaskId String
+  parentTask   Task   @relation(fields: [parentTaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
   // Core fields
-  title             String
-  description       String?
-  status            SubtaskStatus  @default(pending)
-  priority          String?        // Optional: "low", "medium", "high"
-  
+  title       String
+  description String?
+  status      SubtaskStatus @default(pending)
+  priority    String? // Optional: "low", "medium", "high"
+
   // Assignment & ownership
-  assigneeId        String?
-  assignee          User?          @relation("SubtaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
-  
-  createdById       String
-  createdBy         User           @relation("SubtaskCreator", fields: [createdById], references: [id])
-  
+  assigneeId String?
+  assignee   User?   @relation("SubtaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+
+  createdById String
+  createdBy   User   @relation("SubtaskCreator", fields: [createdById], references: [id])
+
   // Timing & scheduling
-  startDate         DateTime?      // User-defined start date
-  dueDate           DateTime?      // User-defined due date
-  baselineStartDate DateTime?      // Frozen plan baseline (set on create / schedule lock)
-  baselineDueDate   DateTime?      // Frozen plan baseline
-  forecastStartDate DateTime?      // Computed from dependencies + progress
-  forecastDueDate   DateTime?      // Computed from dependencies + progress
-  completedAt       DateTime?      // Auto-set when status → completed
-  estimatedHours    Float?         // Estimated effort
-  actualHours       Float?         // Actual time spent (future: time tracking)
-  
+  startDate         DateTime? // User-defined start date
+  dueDate           DateTime? // User-defined due date
+  baselineStartDate DateTime? // Frozen plan baseline (set on create / schedule lock)
+  baselineDueDate   DateTime? // Frozen plan baseline
+  forecastStartDate DateTime? // Computed from dependencies + progress
+  forecastDueDate   DateTime? // Computed from dependencies + progress
+  completedAt       DateTime? // Auto-set when status → completed
+  estimatedHours    Float? // Estimated effort
+  actualHours       Float? // Actual time spent (future: time tracking)
+
   // Individual Review fields
   reviewStatus         String    @default("not_submitted") // not_submitted, pending_review, approved, revision_needed
   reviewedBy           String?
   reviewedByUser       User?     @relation("SubtaskReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull)
   reviewedAt           DateTime?
-  reviewComments       String?   // Feedback from reviewer
+  reviewComments       String? // Feedback from reviewer
   revisionCount        Int       @default(0) // Track how many times sent back
   submittedForReviewAt DateTime? // When assignee submitted for review
   reviewHistory        Json[]    @default([]) // Array of review events
-  
+
   // Ordering & display
-  orderIndex        Int            @default(0)  // For manual reordering
-  
+  orderIndex Int @default(0) // For manual reordering
+
   // Dependencies
-  blockedBy         SubtaskDependency[] @relation("BlockedSubtask")
-  blocking          SubtaskDependency[] @relation("BlockingSubtask")
-  
+  blockedBy SubtaskDependency[] @relation("BlockedSubtask")
+  blocking  SubtaskDependency[] @relation("BlockingSubtask")
+
   // Comments & discussions
-  comments          SubtaskComment[]
-  
+  comments SubtaskComment[]
+
   // Activity history
-  activities        SubtaskActivity[]
-  
+  activities SubtaskActivity[]
+
   // Attachments (future)
-  attachments       SubtaskAttachment[]
-  
+  attachments SubtaskAttachment[]
+
   // Checklist items
-  checklistItems    SubtaskChecklistItem[]
+  checklistItems SubtaskChecklistItem[]
 
   // Baseline change audit
-  baselineHistory   SubtaskBaselineHistory[]
-  
+  baselineHistory SubtaskBaselineHistory[]
+
   // Metadata
-  organizationId    String?
-  organization      Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  
-  createdAt         DateTime       @default(now())
-  updatedAt         DateTime       @updatedAt
-  
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   // Indexes for performance
   @@index([parentTaskId])
   @@index([assigneeId])
@@ -407,51 +412,51 @@ model Subtask {
 }
 
 model SubtaskDependency {
-  id                String         @id @default(uuid()) @map("_id")
-  
+  id String @id @default(uuid()) @map("_id")
+
   // The subtask that has the dependency (successor)
-  subtaskId         String
-  subtask           Subtask        @relation("BlockedSubtask", fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
+  subtaskId String
+  subtask   Subtask @relation("BlockedSubtask", fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
   // The subtask it depends on (predecessor)
-  dependsOnId       String
-  dependsOn         Subtask        @relation("BlockingSubtask", fields: [dependsOnId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
+  dependsOnId String
+  dependsOn   Subtask @relation("BlockingSubtask", fields: [dependsOnId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
   // Type of dependency
-  type              DependencyType @default(finish_to_start)
-  
+  type DependencyType @default(finish_to_start)
+
   // Metadata
-  createdById       String
-  createdBy         User           @relation("DependencyCreator", fields: [createdById], references: [id])
-  createdAt         DateTime       @default(now())
-  
-  @@unique([subtaskId, dependsOnId])  // Prevent duplicates
+  createdById String
+  createdBy   User     @relation("DependencyCreator", fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+
+  @@unique([subtaskId, dependsOnId]) // Prevent duplicates
   @@index([subtaskId])
   @@index([dependsOnId])
   @@map("subtask_dependencies")
 }
 
 model SubtaskComment {
-  id          String   @id @default(uuid()) @map("_id")
-  subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
-  userId      String
-  user        User     @relation("SubtaskCommentAuthor", fields: [userId], references: [id])
-  
-  content     String
-  
+  id        String  @id @default(uuid()) @map("_id")
+  subtaskId String
+  subtask   Subtask @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  userId String
+  user   User   @relation("SubtaskCommentAuthor", fields: [userId], references: [id])
+
+  content String
+
   // Reply to another comment (threaded comments - future)
-  parentCommentId  String?
-  parentComment    SubtaskComment?  @relation("CommentReplies", fields: [parentCommentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  replies          SubtaskComment[] @relation("CommentReplies")
-  
+  parentCommentId String?
+  parentComment   SubtaskComment?  @relation("CommentReplies", fields: [parentCommentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replies         SubtaskComment[] @relation("CommentReplies")
+
   // Mentions (future: @username notifications)
-  mentions    String?  // JSON array of user IDs
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+  mentions String? // JSON array of user IDs
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   @@index([subtaskId])
   @@index([userId])
   @@index([createdAt])
@@ -459,71 +464,71 @@ model SubtaskComment {
 }
 
 model SubtaskActivity {
-  id          String   @id @default(uuid()) @map("_id")
-  subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
-  userId      String
-  user        User     @relation("SubtaskActivityUser", fields: [userId], references: [id])
-  
+  id        String  @id @default(uuid()) @map("_id")
+  subtaskId String
+  subtask   Subtask @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  userId String
+  user   User   @relation("SubtaskActivityUser", fields: [userId], references: [id])
+
   // Action types:
   // "created", "status_changed", "assigned", "completed",
   // "dependency_added", "dependency_removed", "comment_added",
   // "due_date_changed", "description_updated", etc.
-  action      String
-  
+  action String
+
   // JSON details specific to action type
-  details     String?  // JSON string
-  
-  createdAt   DateTime @default(now())
-  
+  details String? // JSON string
+
+  createdAt DateTime @default(now())
+
   @@index([subtaskId])
   @@index([createdAt])
   @@map("subtask_activities")
 }
 
 model SubtaskAttachment {
-  id          String   @id @default(uuid()) @map("_id")
-  subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
-  fileName    String
-  fileUrl     String
-  fileSize    Int      // bytes
-  mimeType    String
-  
+  id        String  @id @default(uuid()) @map("_id")
+  subtaskId String
+  subtask   Subtask @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  fileName String
+  fileUrl  String
+  fileSize Int // bytes
+  mimeType String
+
   uploadedById String
-  uploadedBy   User    @relation("SubtaskAttachmentUploader", fields: [uploadedById], references: [id])
-  
-  createdAt   DateTime @default(now())
-  
+  uploadedBy   User   @relation("SubtaskAttachmentUploader", fields: [uploadedById], references: [id])
+
+  createdAt DateTime @default(now())
+
   @@index([subtaskId])
   @@map("subtask_attachments")
 }
 
 model SubtaskChecklistItem {
-  id          String   @id @default(uuid()) @map("_id")
-  subtaskId   String
-  subtask     Subtask  @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  
+  id        String  @id @default(uuid()) @map("_id")
+  subtaskId String
+  subtask   Subtask @relation(fields: [subtaskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
   title       String
   description String?
-  completed   Boolean  @default(false)
+  completed   Boolean   @default(false)
   completedAt DateTime?
-  
-  completedBy String?
-  completedByUser User? @relation("SubtaskChecklistCompleter", fields: [completedBy], references: [id], onDelete: SetNull)
-  
-  assigneeId  String?
-  assignee    User?    @relation("SubtaskChecklistAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
-  
+
+  completedBy     String?
+  completedByUser User?   @relation("SubtaskChecklistCompleter", fields: [completedBy], references: [id], onDelete: SetNull)
+
+  assigneeId String?
+  assignee   User?   @relation("SubtaskChecklistAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+
   createdById String
-  createdBy   User     @relation("SubtaskChecklistCreator", fields: [createdById], references: [id])
-  
-  orderIndex  Int      @default(0)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  
+  createdBy   User   @relation("SubtaskChecklistCreator", fields: [createdById], references: [id])
+
+  orderIndex Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
   @@index([subtaskId])
   @@index([assigneeId])
   @@index([createdById])
@@ -539,22 +544,22 @@ model SubtaskChecklistItem {
 // the previous and new baseline dates, who did it, and an optional reason.
 // This lets PMs prove "what was the committed plan as of date X" months later.
 model SubtaskBaselineHistory {
-  id                  String   @id @default(uuid()) @map("_id")
-  subtaskId           String
-  subtask             Subtask  @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
+  id        String  @id @default(uuid()) @map("_id")
+  subtaskId String
+  subtask   Subtask @relation(fields: [subtaskId], references: [id], onDelete: Cascade)
 
   // What changed
-  previousStartDate   DateTime?
-  previousDueDate     DateTime?
-  newStartDate        DateTime?
-  newDueDate          DateTime?
+  previousStartDate DateTime?
+  previousDueDate   DateTime?
+  newStartDate      DateTime?
+  newDueDate        DateTime?
 
   // Who and why
-  rebaselinedById     String
-  rebaselinedBy       User     @relation("SubtaskRebaselinedBy", fields: [rebaselinedById], references: [id])
-  reason              String?
+  rebaselinedById String
+  rebaselinedBy   User    @relation("SubtaskRebaselinedBy", fields: [rebaselinedById], references: [id])
+  reason          String?
 
-  createdAt           DateTime @default(now())
+  createdAt DateTime @default(now())
 
   @@index([subtaskId, createdAt])
   @@map("subtask_baseline_history")
@@ -645,10 +650,10 @@ model ApprovalTemplateStage {
 }
 
 model Comment {
-  id             String   @id @default(uuid()) @map("_id")
-  taskId         String
-  task           Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
-  userId         String
+  id               String   @id @default(uuid()) @map("_id")
+  taskId           String
+  task             Task     @relation(fields: [taskId], references: [id], onUpdate: NoAction)
+  userId           String
   user             User     @relation(fields: [userId], references: [id])
   content          String
   mentionedUserIds String?
@@ -721,10 +726,10 @@ model ChecklistItem {
   assigneeId      String?
   assignee        User?     @relation("ChecklistItemAssignee", fields: [assigneeId], references: [id])
   title           String
-  description     String?   // Description/notes for the checklist item
+  description     String? // Description/notes for the checklist item
   completed       Boolean   @default(false)
   completedAt     DateTime? // When the item was completed/acknowledged
-  completedBy     String?   // User who completed/acknowledged it
+  completedBy     String? // User who completed/acknowledged it
   completedByUser User?     @relation("ChecklistItemCompletedBy", fields: [completedBy], references: [id])
   organizationId  String?
   createdAt       DateTime  @default(now())
@@ -1018,26 +1023,26 @@ model PersonalTask {
 // ============================================
 
 model CalendarConnection {
-  id                 String    @id @default(uuid()) @map("_id")
-  userId             String
-  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  provider           String    @default("google") // 'google' | 'outlook' | 'apple' (future)
-  accountEmail       String?
-  accessTokenEnc     String
-  refreshTokenEnc    String?
-  tokenExpiresAt     DateTime?
-  appCalendarId      String? // Dedicated "ApprovaX" calendar in the provider account
-  syncToken          String? // Incremental sync cursor (Google events.list)
-  channelId          String? // Google push notification channel id
-  channelResourceId  String?
-  channelToken       String? // Secret validated on webhook delivery
-  channelExpiresAt   DateTime?
-  status             String    @default("active") // 'active' | 'needs_reauth' | 'error'
-  lastSyncedAt       DateTime?
+  id                String    @id @default(uuid()) @map("_id")
+  userId            String
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider          String    @default("google") // 'google' | 'outlook' | 'apple' (future)
+  accountEmail      String?
+  accessTokenEnc    String
+  refreshTokenEnc   String?
+  tokenExpiresAt    DateTime?
+  appCalendarId     String? // Dedicated "ApprovaX" calendar in the provider account
+  syncToken         String? // Incremental sync cursor (Google events.list)
+  channelId         String? // Google push notification channel id
+  channelResourceId String?
+  channelToken      String? // Secret validated on webhook delivery
+  channelExpiresAt  DateTime?
+  status            String    @default("active") // 'active' | 'needs_reauth' | 'error'
+  lastSyncedAt      DateTime?
   /// JSON: { syncMeetings: boolean, syncPlanner: boolean }
-  settings           String?
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
+  settings          String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   eventLinks CalendarEventLink[]
 
@@ -1047,20 +1052,20 @@ model CalendarConnection {
 }
 
 model CalendarEventLink {
-  id             String             @id @default(uuid()) @map("_id")
-  connectionId   String
-  connection     CalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  userId         String
-  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  sourceType     String // 'meeting' | 'personal_task'
-  sourceId       String
-  googleEventId  String
-  contentHash    String?
-  lastPushedAt   DateTime?
-  lastPulledAt   DateTime?
-  status         String             @default("synced") // 'synced' | 'orphaned'
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+  id            String             @id @default(uuid()) @map("_id")
+  connectionId  String
+  connection    CalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceType    String // 'meeting' | 'personal_task'
+  sourceId      String
+  googleEventId String
+  contentHash   String?
+  lastPushedAt  DateTime?
+  lastPulledAt  DateTime?
+  status        String             @default("synced") // 'synced' | 'orphaned'
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
 
   @@unique([connectionId, sourceType, sourceId])
   @@index([connectionId, googleEventId])
@@ -1133,7 +1138,7 @@ model DocumentFolder {
 
 model Document {
   id String @id @default(uuid()) @map("_id")
-  
+
   // Project & Organization
   projectId      String // Direct link to project
   project        Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
@@ -1141,20 +1146,20 @@ model Document {
   documentType   DocumentType @relation(fields: [documentTypeId], references: [id])
   departmentId   String? // Optional: Department tag for filtering
   department     Department?  @relation(fields: [departmentId], references: [id])
-  
+
   // Legacy folder support (optional for backward compatibility)
   folderId String?
   folder   DocumentFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  
+
   // Template
   templateId String?
   template   DocumentTemplate? @relation("DocumentTemplate", fields: [templateId], references: [id])
-  
+
   // Basic Info
   title          String
   sequenceNumber Int // Auto-increment per (project + documentType)
   version        Int    @default(1)
-  
+
   // MOM Specific Fields
   meetingDate     DateTime?
   meetingTime     String? // "14:00" format
@@ -1162,36 +1167,36 @@ model Document {
   meetingDuration String? // "2 hours"
   /// IANA timezone for meetingDate + meetingTime (e.g. Asia/Kolkata). Used by calendar sync.
   meetingTimezone String?
-  
+
   // === Phase 1: Meeting Identity ===
-  meetingType      String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
-  meetingPriority  String? // 'critical' | 'high' | 'normal'
-  confidentiality  String? // 'open' | 'restricted' | 'leadership'
-  chairUserId      String?
-  chair            User?   @relation("DocumentChair", fields: [chairUserId], references: [id])
-  
+  meetingType     String? // 'review' | 'planning' | 'vendor' | 'escalation' | 'board' | 'other'
+  meetingPriority String? // 'critical' | 'high' | 'normal'
+  confidentiality String? // 'open' | 'restricted' | 'leadership'
+  chairUserId     String?
+  chair           User?   @relation("DocumentChair", fields: [chairUserId], references: [id])
+
   // === Phase 1: Recurrence / Series ===
-  recurrenceType   String? // 'one_time' | 'weekly' | 'monthly' | 'quarterly' | 'custom'
-  recurrenceRule   String? // JSON: { interval, weekday, monthDay, etc. }
-  meetingSeriesId  String? // Common ID grouping recurring meetings
-  nextMeetingDate  DateTime? // When to plan/create next instance
-  
+  recurrenceType  String? // 'one_time' | 'weekly' | 'monthly' | 'quarterly' | 'custom'
+  recurrenceRule  String? // JSON: { interval, weekday, monthDay, etc. }
+  meetingSeriesId String? // Common ID grouping recurring meetings
+  nextMeetingDate DateTime? // When to plan/create next instance
+
   // === Phase 1: Continuation From Previous Meeting ===
   parentMeetingId  String?
   parentMeeting    Document?  @relation("MeetingContinuation", fields: [parentMeetingId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childMeetings    Document[] @relation("MeetingContinuation")
   continuationType String? // 'follow_up' | 'periodic_review' | 'board_continuation'
-  
+
   // Content Sections
   summary    String? // Executive summary
   notes      String? // General notes/observations
   conclusion String? // Meeting conclusion
-  
+
   // Status & Workflow
-  status          String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
-  meetingPhase    String    @default("prepare") // 'prepare' | 'live' | 'finalized'
-  meetingStartedAt  DateTime?
-  meetingFinishedAt DateTime?
+  status                   String    @default("draft") // 'draft' | 'submitted' | 'approved' | 'rejected' | 'changes_requested'
+  meetingPhase             String    @default("prepare") // 'prepare' | 'live' | 'finalized'
+  meetingStartedAt         DateTime?
+  meetingFinishedAt        DateTime?
   /// Live session: append-only event stream [{ id, type, at, payload, agendaItemId?, userId? }]
   sessionEvents            Json?
   /// Live session: parked topics [{ id, title, notes?, createdAt, sourceAgendaItemId?, promotedAt? }]
@@ -1200,17 +1205,17 @@ model Document {
   sessionTaskReviews       Json?
   /// Topics/actions to pre-select when creating the next MOM in series
   pendingCarryForwardItems Json?
-  submittedAt     DateTime?
-  approvedAt      DateTime?
-  rejectedAt      DateTime?
-  rejectionReason String?
-  
+  submittedAt              DateTime?
+  approvedAt               DateTime?
+  rejectedAt               DateTime?
+  rejectionReason          String?
+
   // Metadata
   createdById String
   createdBy   User    @relation("DocumentCreator", fields: [createdById], references: [id])
   updatedById String?
   updatedBy   User?   @relation("DocumentUpdater", fields: [updatedById], references: [id])
-  
+
   // Relations
   agendaItems  AgendaItem[]
   participants DocumentParticipant[]
@@ -1219,7 +1224,7 @@ model Document {
   versions     DocumentVersion[]
   comments     DocumentComment[]
   sourceTasks  Task[]                @relation("MOMActionItem")
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1236,18 +1241,18 @@ model AgendaItem {
   id         String   @id @default(uuid()) @map("_id")
   documentId String
   document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  
+
   itemNumber    Int // For sorting: 1, 2, 3 for agenda items; 11, 12, 13 for action items under #1
   displayNumber String? // For display: "1", "2", "1.1", "1.2", etc. (computed from itemNumber and parent)
   title         String
   description   String?
   category      String  @default("discussion") // 'discussion' | 'decision' | 'action_item' | 'information'
-  
+
   // Parent-Child Relationship (for action items linked to agenda items)
   parentAgendaItemId String?
   parentAgendaItem   AgendaItem?  @relation("AgendaItemHierarchy", fields: [parentAgendaItemId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   childActionItems   AgendaItem[] @relation("AgendaItemHierarchy")
-  
+
   // Action Item Fields (only for action_item category)
   assignedToId String?
   assignedTo   User?     @relation("ActionItemAssignee", fields: [assignedToId], references: [id])
@@ -1256,31 +1261,31 @@ model AgendaItem {
   dueDate      DateTime?
   status       String    @default("open") // 'open' | 'in_progress' | 'completed' | 'cancelled'
   priority     String? // 'low' | 'medium' | 'high' | 'urgent'
-  
+
   // Task Integration
   autoCreateTask Boolean @default(true)
   taskId         String? // Foreign key to Task - one-to-one enforced at application level to allow multiple null values
   // Note: No explicit Prisma relation to avoid unique constraint on nullable field
-  
+
   // Decision Fields (only for decision category)
   decision        String?
   decisionMakerId String?
   decisionMaker   User?     @relation("DecisionMaker", fields: [decisionMakerId], references: [id])
   decisionDate    DateTime?
-  
+
   // Follow-up
   followUpRequired Boolean   @default(false)
   followUpDate     DateTime?
-  
+
   // === Phase 1: Carry-forward traceability ===
   isCarriedForward        Boolean @default(false)
   carriedFromAgendaItemId String?
   carriedFromDocumentId   String?
-  
+
   // Live meeting session
   discussedAt     DateTime?
   discussionNotes String?
-  
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1435,12 +1440,12 @@ model MomentumSignal {
 }
 
 model MomentumBadge {
-  id          String   @id @default(uuid()) @map("_id")
+  id          String    @id @default(uuid()) @map("_id")
   userId      String
-  user        User     @relation(fields: [userId], references: [id])
+  user        User      @relation(fields: [userId], references: [id])
   badgeKey    String
   badgeName   String
-  earnedAt    DateTime @default(now())
+  earnedAt    DateTime  @default(now())
   lastShownAt DateTime?
   metadata    String?
 
@@ -1488,6 +1493,112 @@ model FolderPermission {
 }
 
 // ============================================
+// ApprovaX Access & Rights
+// ============================================
+
+model AccessProfile {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  description    String?
+  legacyRole     String?
+  isSystem       Boolean      @default(false)
+  active         Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  capabilities AccessProfileCapability[]
+  memberships  DepartmentMembership[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, active])
+  @@index([organizationId, legacyRole])
+  @@map("access_profiles")
+}
+
+model AccessProfileCapability {
+  id           String        @id @default(uuid()) @map("_id")
+  profileId    String
+  profile      AccessProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  resourceType String
+  action       String
+  scope        String // 'none' | 'own' | 'all'
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@unique([profileId, resourceType, action])
+  @@index([profileId])
+  @@index([resourceType, action])
+  @@map("access_profile_capabilities")
+}
+
+model DepartmentMembership {
+  id              String        @id @default(uuid()) @map("_id")
+  organizationId  String
+  organization    Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  departmentId    String
+  department      Department    @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  accessProfileId String
+  accessProfile   AccessProfile @relation(fields: [accessProfileId], references: [id])
+  isPrimary       Boolean       @default(false)
+  grantedById     String?
+  grantedAt       DateTime      @default(now())
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  overrides MembershipCapabilityOverride[]
+
+  @@unique([userId, departmentId])
+  @@index([organizationId, userId])
+  @@index([organizationId, departmentId])
+  @@index([accessProfileId])
+  @@map("department_memberships")
+}
+
+model MembershipCapabilityOverride {
+  id           String               @id @default(uuid()) @map("_id")
+  membershipId String
+  membership   DepartmentMembership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  resourceType String
+  action       String
+  scope        String // 'none' | 'own' | 'all'
+  reason       String?
+  expiresAt    DateTime?
+  createdById  String?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  @@unique([membershipId, resourceType, action])
+  @@index([membershipId])
+  @@index([expiresAt])
+  @@map("membership_capability_overrides")
+}
+
+model AuthorizationAudit {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actorId        String?
+  actor          User?        @relation("AuthorizationAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  eventType      String // 'decision' | 'profile_change' | 'membership_change'
+  resourceType   String?
+  resourceId     String?
+  action         String?
+  decision       String? // 'allow' | 'deny'
+  reason         String?
+  metadata       String?
+  createdAt      DateTime     @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([resourceType, resourceId])
+  @@map("authorization_audits")
+}
+
+// ============================================
 // Organization & Subscription Models
 // ============================================
 
@@ -1513,22 +1624,25 @@ model Organization {
   billingEmail        String?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
-  
-  users                User[]
-  subscriptions        Subscription[]
-  projects             Project[]
-  departments          Department[]
-  organizationFeatures OrganizationFeature[]
-  bankHolidays         BankHoliday[]
-  cheques              Cheque[]              @relation("ChequeOrganization")
-  chequeBatches        ChequeBatch[]         @relation("ChequeBatchOrganization")
-  vendors              Vendor[]              @relation("VendorOrganization")
-  workflowTemplates    WorkflowTemplate[]    @relation("WorkflowTemplateOrganization")
-  broadcastMessages    BroadcastMessage[]
-  infoDeskItems        InfoDeskItem[]
-  subtasks             Subtask[]
-  tasks                Task[]
-  momentumSignals      MomentumSignal[]
+
+  users                 User[]
+  subscriptions         Subscription[]
+  projects              Project[]
+  departments           Department[]
+  organizationFeatures  OrganizationFeature[]
+  bankHolidays          BankHoliday[]
+  cheques               Cheque[]               @relation("ChequeOrganization")
+  chequeBatches         ChequeBatch[]          @relation("ChequeBatchOrganization")
+  vendors               Vendor[]               @relation("VendorOrganization")
+  workflowTemplates     WorkflowTemplate[]     @relation("WorkflowTemplateOrganization")
+  broadcastMessages     BroadcastMessage[]
+  infoDeskItems         InfoDeskItem[]
+  subtasks              Subtask[]
+  tasks                 Task[]
+  momentumSignals       MomentumSignal[]
+  accessProfiles        AccessProfile[]
+  departmentMemberships DepartmentMembership[]
+  authorizationAudits   AuthorizationAudit[]
 
   // PCS org registries & library
   pcsPlanningUnitTypes         PcsPlanningUnitType[]
@@ -1538,7 +1652,7 @@ model Organization {
   pcsDependencyRuleDefinitions PcsDependencyRuleDefinition[]
   pcsWorkPackages              PcsWorkPackage[]
   pcsExternalParties           PcsExternalParty[]
-  
+
   @@index([status])
   @@index([plan])
   @@index([planId])
@@ -1559,7 +1673,7 @@ model Subscription {
   stripeSubscriptionId String?      @unique
   createdAt            DateTime     @default(now())
   updatedAt            DateTime     @updatedAt
-  
+
   @@index([organizationId])
   @@index([status])
   @@map("subscriptions")
@@ -1573,7 +1687,7 @@ model OrganizationFeature {
   enabled        Boolean      @default(true)
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
-  
+
   @@unique([organizationId, featureKey])
   @@index([organizationId])
   @@map("organization_features")
@@ -1764,54 +1878,54 @@ model DueDateChangeRequest {
 // ============================================
 
 model InfoDeskItem {
-  id                    String   @id @default(uuid()) @map("_id")
-  title                 String
-  informationType       String   // 'announcement' | 'policy_update' | 'operational_instruction' | 'urgent_notice' | 'reference_fyi'
-  content               String   // Rich text HTML
-  status                String   @default("draft") // 'draft' | 'published' | 'archived'
-  
+  id              String @id @default(uuid()) @map("_id")
+  title           String
+  informationType String // 'announcement' | 'policy_update' | 'operational_instruction' | 'urgent_notice' | 'reference_fyi'
+  content         String // Rich text HTML
+  status          String @default("draft") // 'draft' | 'published' | 'archived'
+
   // Target Audience
-  targetAudience        String   // 'specific_persons' | 'group_role' | 'department' | 'entire_organisation'
-  targetUserIds         String[] @default([])
-  targetRoleIds         String[] @default([])
-  targetDepartmentIds   String[] @default([])
-  
+  targetAudience      String // 'specific_persons' | 'group_role' | 'department' | 'entire_organisation'
+  targetUserIds       String[] @default([])
+  targetRoleIds       String[] @default([])
+  targetDepartmentIds String[] @default([])
+
   // Acknowledgment Settings
-  acknowledgmentRequired String @default("optional") // 'mandatory' | 'optional' | 'none'
+  acknowledgmentRequired String    @default("optional") // 'mandatory' | 'optional' | 'none'
   acknowledgeBy          DateTime?
-  autoReminderEnabled    Boolean @default(false)
-  autoReminderInterval   Int?    // Hours (24, 48, or custom)
-  
+  autoReminderEnabled    Boolean   @default(false)
+  autoReminderInterval   Int? // Hours (24, 48, or custom)
+
   // Contact for Clarification
-  contactUserId         String?
-  contactUser           User?    @relation("InfoDeskContactUser", fields: [contactUserId], references: [id])
-  contactDepartmentId   String?
-  contactDepartment     Department? @relation("InfoDeskContactDepartment", fields: [contactDepartmentId], references: [id])
-  contactNote           String?
-  
+  contactUserId       String?
+  contactUser         User?       @relation("InfoDeskContactUser", fields: [contactUserId], references: [id])
+  contactDepartmentId String?
+  contactDepartment   Department? @relation("InfoDeskContactDepartment", fields: [contactDepartmentId], references: [id])
+  contactNote         String?
+
   // Visibility & Control
-  editableAfterPublish  Boolean @default(false)
-  pinned                 Boolean @default(false)
-  expiryDate            DateTime?
-  
+  editableAfterPublish Boolean   @default(false)
+  pinned               Boolean   @default(false)
+  expiryDate           DateTime?
+
   // Metadata
-  organizationId        String?
-  organization         Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  createdById          String
-  creator              User     @relation("InfoDeskCreator", fields: [createdById], references: [id])
-  publishedAt          DateTime?
-  publishedById        String?
-  publishedBy          User?    @relation("InfoDeskPublisher", fields: [publishedById], references: [id])
-  
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
-  
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdById    String
+  creator        User          @relation("InfoDeskCreator", fields: [createdById], references: [id])
+  publishedAt    DateTime?
+  publishedById  String?
+  publishedBy    User?         @relation("InfoDeskPublisher", fields: [publishedById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   // Relations
-  recipients           InfoDeskRecipient[]
-  acknowledgments     InfoDeskAcknowledgment[]
-  attachments         InfoDeskAttachment[]
-  reminders            InfoDeskReminder[]
-  
+  recipients      InfoDeskRecipient[]
+  acknowledgments InfoDeskAcknowledgment[]
+  attachments     InfoDeskAttachment[]
+  reminders       InfoDeskReminder[]
+
   @@index([organizationId])
   @@index([status, publishedAt])
   @@index([pinned, publishedAt])
@@ -1820,18 +1934,18 @@ model InfoDeskItem {
 }
 
 model InfoDeskRecipient {
-  id              String        @id @default(uuid()) @map("_id")
-  infoDeskItemId  String
-  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
-  userId          String?
-  user            User?         @relation("InfoDeskRecipientUser", fields: [userId], references: [id])
-  departmentId    String?
-  department      Department?   @relation("InfoDeskRecipientDepartment", fields: [departmentId], references: [id])
-  role            String?       // For role-based recipients
-  isRead          Boolean       @default(false)
-  readAt          DateTime?
-  createdAt       DateTime      @default(now())
-  
+  id             String       @id @default(uuid()) @map("_id")
+  infoDeskItemId String
+  infoDeskItem   InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId         String?
+  user           User?        @relation("InfoDeskRecipientUser", fields: [userId], references: [id])
+  departmentId   String?
+  department     Department?  @relation("InfoDeskRecipientDepartment", fields: [departmentId], references: [id])
+  role           String? // For role-based recipients
+  isRead         Boolean      @default(false)
+  readAt         DateTime?
+  createdAt      DateTime     @default(now())
+
   @@unique([infoDeskItemId, userId, departmentId, role])
   @@index([infoDeskItemId])
   @@index([userId])
@@ -1839,15 +1953,15 @@ model InfoDeskRecipient {
 }
 
 model InfoDeskAcknowledgment {
-  id              String        @id @default(uuid()) @map("_id")
-  infoDeskItemId  String
-  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
-  userId          String
-  user            User          @relation("InfoDeskAcknowledgmentUser", fields: [userId], references: [id])
-  acknowledgedAt  DateTime      @default(now())
-  comment         String?       // Optional comment
-  createdAt       DateTime      @default(now())
-  
+  id             String       @id @default(uuid()) @map("_id")
+  infoDeskItemId String
+  infoDeskItem   InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation("InfoDeskAcknowledgmentUser", fields: [userId], references: [id])
+  acknowledgedAt DateTime     @default(now())
+  comment        String? // Optional comment
+  createdAt      DateTime     @default(now())
+
   @@unique([infoDeskItemId, userId])
   @@index([infoDeskItemId])
   @@index([userId])
@@ -1855,31 +1969,31 @@ model InfoDeskAcknowledgment {
 }
 
 model InfoDeskAttachment {
-  id              String        @id @default(uuid()) @map("_id")
-  infoDeskItemId  String
-  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
-  filename        String
-  filepath        String
-  fileSize        Int
-  mimeType        String?
-  uploadedById    String
-  uploadedBy      User          @relation("InfoDeskAttachmentUploader", fields: [uploadedById], references: [id])
-  createdAt       DateTime      @default(now())
-  
+  id             String       @id @default(uuid()) @map("_id")
+  infoDeskItemId String
+  infoDeskItem   InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  filename       String
+  filepath       String
+  fileSize       Int
+  mimeType       String?
+  uploadedById   String
+  uploadedBy     User         @relation("InfoDeskAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt      DateTime     @default(now())
+
   @@index([infoDeskItemId])
   @@map("infodesk_attachments")
 }
 
 model InfoDeskReminder {
-  id              String        @id @default(uuid()) @map("_id")
-  infoDeskItemId  String
-  infoDeskItem    InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
-  userId          String
-  user            User          @relation("InfoDeskReminderUser", fields: [userId], references: [id])
-  reminderSentAt  DateTime      @default(now())
-  reminderType    String        // 'auto_24h' | 'auto_48h' | 'custom'
-  createdAt       DateTime      @default(now())
-  
+  id             String       @id @default(uuid()) @map("_id")
+  infoDeskItemId String
+  infoDeskItem   InfoDeskItem @relation(fields: [infoDeskItemId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation("InfoDeskReminderUser", fields: [userId], references: [id])
+  reminderSentAt DateTime     @default(now())
+  reminderType   String // 'auto_24h' | 'auto_48h' | 'custom'
+  createdAt      DateTime     @default(now())
+
   @@index([infoDeskItemId, userId])
   @@map("infodesk_reminders")
 }
@@ -1971,9 +2085,9 @@ model PcsDependencyRuleDefinition {
   organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   code               String
   name               String
-  ruleType           String       // finish_to_start | start_to_start | approval_gate | constraint_gate | lag
+  ruleType           String // finish_to_start | start_to_start | approval_gate | constraint_gate | lag
   lagDays            Int?
-  lagType            String?      // calendar | working
+  lagType            String? // calendar | working
   condition          String?
   violationBehavior  String       @default("block") // block | warn | escalate
   escalationPolicyId String?
@@ -2020,9 +2134,9 @@ model PcsControlNode {
 }
 
 model PcsWorkPackage {
-  id                  String                @id @default(uuid()) @map("_id")
+  id                  String                  @id @default(uuid()) @map("_id")
   organizationId      String
-  organization        Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization        Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   categoryId          String?
   category            PcsWorkPackageCategory? @relation(fields: [categoryId], references: [id])
   code                String
@@ -2033,12 +2147,12 @@ model PcsWorkPackage {
   defaultBudgetAmount Float?
   checklistSchema     String?
   metadata            String?
-  version             Int                   @default(1)
-  libraryStatus       String                @default("draft") // draft | active | archived
+  version             Int                     @default(1)
+  libraryStatus       String                  @default("draft") // draft | active | archived
   externalRef         String?
-  tags                String[]              @default([])
-  createdAt           DateTime              @default(now())
-  updatedAt           DateTime              @updatedAt
+  tags                String[]                @default([])
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
 
   instances PcsWorkPackageInstance[]
 
@@ -2048,12 +2162,12 @@ model PcsWorkPackage {
 }
 
 model PcsWorkPackageInstance {
-  id              String         @id @default(uuid()) @map("_id")
+  id              String          @id @default(uuid()) @map("_id")
   organizationId  String
   projectId       String
-  project         Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project         Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
   workPackageId   String
-  workPackage     PcsWorkPackage @relation(fields: [workPackageId], references: [id])
+  workPackage     PcsWorkPackage  @relation(fields: [workPackageId], references: [id])
   controlNodeId   String?
   controlNode     PcsControlNode? @relation(fields: [controlNodeId], references: [id], onDelete: SetNull)
   instanceCode    String
@@ -2062,17 +2176,17 @@ model PcsWorkPackageInstance {
   plannedFinish   DateTime?
   actualStart     DateTime?
   actualFinish    DateTime?
-  lifecycleStatus String         @default("draft") // draft | planned | ready | in_progress | blocked | completed | verified
-  readinessState  String         @default("not_evaluated") // not_evaluated | not_ready | ready | at_risk
+  lifecycleStatus String          @default("draft") // draft | planned | ready | in_progress | blocked | completed | verified
+  readinessState  String          @default("not_evaluated") // not_evaluated | not_ready | ready | at_risk
   metadata        String?
   externalRef     String?
-  tags            String[]       @default([])
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  tags            String[]        @default([])
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
 
-  workItems     PcsWorkItem[]
+  workItems      PcsWorkItem[]
   progressEvents PcsProgressEvent[]
-  actualSpends  PcsActualSpend[]
+  actualSpends   PcsActualSpend[]
 
   @@unique([projectId, instanceCode])
   @@index([organizationId])
@@ -2083,26 +2197,26 @@ model PcsWorkPackageInstance {
 }
 
 model PcsWorkItem {
-  id                      String                 @id @default(uuid()) @map("_id")
-  organizationId          String
-  projectId               String
-  workPackageInstanceId   String
-  workPackageInstance     PcsWorkPackageInstance @relation(fields: [workPackageInstanceId], references: [id], onDelete: Cascade)
-  code                    String
-  name                    String
-  itemType                String                 @default("work") // work | checklist | inspection | quantity
-  plannedStart            DateTime?
-  plannedFinish           DateTime?
-  actualStart             DateTime?
-  actualFinish            DateTime?
-  durationDays            Int?
-  percentComplete         Float?
-  lifecycleStatus         String                 @default("draft")
-  metadata                String?
-  externalRef             String?
-  tags                    String[]               @default([])
-  createdAt               DateTime               @default(now())
-  updatedAt               DateTime               @updatedAt
+  id                    String                 @id @default(uuid()) @map("_id")
+  organizationId        String
+  projectId             String
+  workPackageInstanceId String
+  workPackageInstance   PcsWorkPackageInstance @relation(fields: [workPackageInstanceId], references: [id], onDelete: Cascade)
+  code                  String
+  name                  String
+  itemType              String                 @default("work") // work | checklist | inspection | quantity
+  plannedStart          DateTime?
+  plannedFinish         DateTime?
+  actualStart           DateTime?
+  actualFinish          DateTime?
+  durationDays          Int?
+  percentComplete       Float?
+  lifecycleStatus       String                 @default("draft")
+  metadata              String?
+  externalRef           String?
+  tags                  String[]               @default([])
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
 
   progressEvents PcsProgressEvent[]
 
@@ -2120,7 +2234,7 @@ model PcsDependencyBinding {
   project          Project                     @relation(fields: [projectId], references: [id], onDelete: Cascade)
   ruleDefinitionId String
   ruleDefinition   PcsDependencyRuleDefinition @relation(fields: [ruleDefinitionId], references: [id])
-  predecessorType  String                      // work_package_instance | work_item | milestone | constraint
+  predecessorType  String // work_package_instance | work_item | milestone | constraint
   predecessorId    String
   successorType    String
   successorId      String
@@ -2151,7 +2265,7 @@ model PcsWorkfront {
   workfrontType        String
   status               String          @default("active")
   responsiblePartyId   String?
-  responsiblePartyType String?         // internal | external_party | department
+  responsiblePartyType String? // internal | external_party | department
   metadata             String?
   externalRef          String?
   tags                 String[]        @default([])
@@ -2174,7 +2288,7 @@ model PcsWorkfrontAssignment {
   projectId      String
   workfrontId    String
   workfront      PcsWorkfront @relation(fields: [workfrontId], references: [id], onDelete: Cascade)
-  assignableType String       // work_package_instance | work_item
+  assignableType String // work_package_instance | work_item
   assignableId   String
   status         String       @default("active")
   metadata       String?
@@ -2189,23 +2303,23 @@ model PcsWorkfrontAssignment {
 }
 
 model PcsProgressEvent {
-  id                      String                  @id @default(uuid()) @map("_id")
-  organizationId          String
-  projectId               String
-  workfrontId             String
-  workfront               PcsWorkfront            @relation(fields: [workfrontId], references: [id], onDelete: Cascade)
-  workItemId              String?
-  workItem                PcsWorkItem?            @relation(fields: [workItemId], references: [id], onDelete: SetNull)
-  workPackageInstanceId   String?
-  workPackageInstance     PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
-  eventDate               DateTime
-  percentComplete         Float?
-  note                    String?
-  reportedById            String
-  signalId                String?                 // Workflow OS / PCS Signal ref (ID+type only; no FK)
-  metadata                String?
-  createdAt               DateTime                @default(now())
-  updatedAt               DateTime                @updatedAt
+  id                    String                  @id @default(uuid()) @map("_id")
+  organizationId        String
+  projectId             String
+  workfrontId           String
+  workfront             PcsWorkfront            @relation(fields: [workfrontId], references: [id], onDelete: Cascade)
+  workItemId            String?
+  workItem              PcsWorkItem?            @relation(fields: [workItemId], references: [id], onDelete: SetNull)
+  workPackageInstanceId String?
+  workPackageInstance   PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
+  eventDate             DateTime
+  percentComplete       Float?
+  note                  String?
+  reportedById          String
+  signalId              String? // Workflow OS / PCS Signal ref (ID+type only; no FK)
+  metadata              String?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
 
   @@index([organizationId])
   @@index([projectId])
@@ -2218,7 +2332,7 @@ model PcsBudgetLine {
   organizationId  String
   projectId       String
   project         Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  allocatableType String   // work_package_instance | work_item | control_node
+  allocatableType String // work_package_instance | work_item | control_node
   allocatableId   String
   description     String?
   budgetAmount    Float
@@ -2241,27 +2355,27 @@ model PcsBudgetLine {
 }
 
 model PcsActualSpend {
-  id                      String                  @id @default(uuid()) @map("_id")
-  organizationId          String
-  projectId               String
-  project                 Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  budgetLineId            String?
-  budgetLine              PcsBudgetLine?          @relation(fields: [budgetLineId], references: [id], onDelete: SetNull)
-  workPackageInstanceId   String?
-  workPackageInstance     PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
-  workfrontId             String?
-  workfront               PcsWorkfront?           @relation(fields: [workfrontId], references: [id], onDelete: SetNull)
-  amount                  Float
-  currency                String                  @default("INR")
-  spendDate               DateTime
-  description             String?
-  reportedById            String
-  source                  String                  @default("site_report") // site_report | supervisor_entry | import
-  signalId                String?
-  metadata                String?
-  externalRef             String?
-  createdAt               DateTime                @default(now())
-  updatedAt               DateTime                @updatedAt
+  id                    String                  @id @default(uuid()) @map("_id")
+  organizationId        String
+  projectId             String
+  project               Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  budgetLineId          String?
+  budgetLine            PcsBudgetLine?          @relation(fields: [budgetLineId], references: [id], onDelete: SetNull)
+  workPackageInstanceId String?
+  workPackageInstance   PcsWorkPackageInstance? @relation(fields: [workPackageInstanceId], references: [id], onDelete: SetNull)
+  workfrontId           String?
+  workfront             PcsWorkfront?           @relation(fields: [workfrontId], references: [id], onDelete: SetNull)
+  amount                Float
+  currency              String                  @default("INR")
+  spendDate             DateTime
+  description           String?
+  reportedById          String
+  source                String                  @default("site_report") // site_report | supervisor_entry | import
+  signalId              String?
+  metadata              String?
+  externalRef           String?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
 
   @@index([organizationId])
   @@index([projectId])
@@ -2273,7 +2387,7 @@ model PcsExternalParty {
   id                 String       @id @default(uuid()) @map("_id")
   organizationId     String
   organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  partyType          String       // consultant | contractor | authority | vendor
+  partyType          String // consultant | contractor | authority | vendor
   name               String
   contactEmail       String?
   contactPhone       String?

@@ -37,6 +37,7 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
         name: true,
         email: true,
         role: true,
+        additionalRoles: true,
         departmentId: true,
         active: true,
         createdAt: true,
@@ -47,6 +48,17 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
             name: true,
           },
         },
+        ...(req.user?.role === 'admin'
+          ? {
+              departmentMemberships: {
+                include: {
+                  department: { select: { id: true, name: true } },
+                  accessProfile: { select: { id: true, name: true } },
+                  overrides: true,
+                },
+              },
+            }
+          : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -69,6 +81,7 @@ export const getUserById = async (req: AuthRequest, res: Response): Promise<void
         name: true,
         email: true,
         role: true,
+        additionalRoles: true,
         departmentId: true,
         organizationId: true,
         active: true,
@@ -80,6 +93,17 @@ export const getUserById = async (req: AuthRequest, res: Response): Promise<void
             name: true,
           },
         },
+        ...(req.user?.role === 'admin'
+          ? {
+              departmentMemberships: {
+                include: {
+                  department: { select: { id: true, name: true } },
+                  accessProfile: { select: { id: true, name: true } },
+                  overrides: true,
+                },
+              },
+            }
+          : {}),
       },
     });
 
@@ -104,7 +128,16 @@ export const getUserById = async (req: AuthRequest, res: Response): Promise<void
 
 export const createUser = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { name, email, password, role, departmentId, active } = req.body;
+    const {
+      name,
+      email,
+      password,
+      role,
+      additionalRoles,
+      departmentId,
+      active,
+      departmentMemberships,
+    } = req.body;
 
     if (!name || !email || !password) {
       res.status(400).json({ error: 'Name, email, and password are required' });
@@ -175,27 +208,101 @@ export const createUser = async (req: AuthRequest, res: Response): Promise<void>
 
     const passwordHash = await hashPassword(password);
 
-    const user = await prisma.user.create({
-      data: {
-        name,
-        email,
-        password: passwordHash,
-        role: role || 'assignee',
-        departmentId,
-        organizationId: finalOrganizationId,
-        active: active !== undefined ? active : true,
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        departmentId: true,
-        organizationId: true, // ← Include in response
-        active: true,
-        createdAt: true,
-        updatedAt: true,
-      },
+    const requestedMemberships = Array.isArray(departmentMemberships)
+      ? departmentMemberships
+      : [];
+    const referencedDepartmentIds = Array.from(
+      new Set([
+        ...(departmentId ? [departmentId] : []),
+        ...requestedMemberships.map((item: any) => item.departmentId).filter(Boolean),
+      ]),
+    ) as string[];
+    const referencedProfileIds = Array.from(
+      new Set(requestedMemberships.map((item: any) => item.accessProfileId).filter(Boolean)),
+    ) as string[];
+    const [validDepartments, validProfiles] = await Promise.all([
+      prisma.department.findMany({
+        where: { id: { in: referencedDepartmentIds }, organizationId: finalOrganizationId },
+        select: { id: true },
+      }),
+      prisma.accessProfile.findMany({
+        where: { id: { in: referencedProfileIds }, organizationId: finalOrganizationId, active: true },
+        select: { id: true },
+      }),
+    ]);
+    if (
+      validDepartments.length !== referencedDepartmentIds.length ||
+      validProfiles.length !== referencedProfileIds.length
+    ) {
+      res.status(400).json({ error: 'Department memberships must belong to this organization' });
+      return;
+    }
+
+    const user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          name,
+          email,
+          password: passwordHash,
+          role: role || 'assignee',
+          additionalRoles: Array.isArray(additionalRoles) ? additionalRoles : [],
+          departmentId,
+          organizationId: finalOrganizationId,
+          active: active !== undefined ? active : true,
+        },
+      });
+
+      let memberships = requestedMemberships;
+      if (memberships.length === 0 && departmentId) {
+        const compatibilityProfile = await tx.accessProfile.findFirst({
+          where: {
+            organizationId: finalOrganizationId,
+            legacyRole: role || 'assignee',
+            active: true,
+          },
+        });
+        if (compatibilityProfile) {
+          memberships = [{
+            departmentId,
+            accessProfileId: compatibilityProfile.id,
+            isPrimary: true,
+          }];
+        }
+      }
+      for (const membership of memberships) {
+        await tx.departmentMembership.create({
+          data: {
+            organizationId: finalOrganizationId,
+            userId: created.id,
+            departmentId: membership.departmentId,
+            accessProfileId: membership.accessProfileId,
+            isPrimary: membership.departmentId === departmentId || membership.isPrimary === true,
+            grantedById: req.user!.userId,
+          },
+        });
+      }
+
+      return tx.user.findUnique({
+        where: { id: created.id },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          additionalRoles: true,
+          departmentId: true,
+          organizationId: true,
+          active: true,
+          createdAt: true,
+          updatedAt: true,
+          departmentMemberships: {
+            include: {
+              department: { select: { id: true, name: true } },
+              accessProfile: { select: { id: true, name: true } },
+            },
+          },
+        },
+      });
     });
 
     res.status(201).json(user);
@@ -208,7 +315,16 @@ export const createUser = async (req: AuthRequest, res: Response): Promise<void>
 export const updateUser = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, email, role, departmentId, active, password } = req.body;
+    const {
+      name,
+      email,
+      role,
+      additionalRoles,
+      departmentId,
+      active,
+      password,
+      departmentMemberships,
+    } = req.body;
 
     // First, verify the user exists and belongs to the same organization
     // Also get the old departmentId to update related tasks
@@ -236,9 +352,12 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
     if (name !== undefined) updateData.name = name;
     if (email !== undefined) updateData.email = email;
     if (role !== undefined) updateData.role = role;
+    if (additionalRoles !== undefined) {
+      updateData.additionalRoles = Array.isArray(additionalRoles) ? additionalRoles : [];
+    }
     if (departmentId !== undefined) updateData.departmentId = departmentId;
     if (active !== undefined) updateData.active = active;
-    if (password !== undefined) {
+    if (password !== undefined && password !== '') {
       if (typeof password !== 'string' || password.length < 8) {
         res.status(400).json({ error: 'Password must be at least 8 characters long' });
         return;
@@ -258,12 +377,45 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
           name: true,
           email: true,
           role: true,
+          additionalRoles: true,
           departmentId: true,
           active: true,
           createdAt: true,
           updatedAt: true,
         },
       });
+
+      if (Array.isArray(departmentMemberships)) {
+        const departmentIds = departmentMemberships.map((item: any) => item.departmentId);
+        const profileIds = departmentMemberships.map((item: any) => item.accessProfileId);
+        const [departmentCount, profileCount] = await Promise.all([
+          tx.department.count({
+            where: { id: { in: departmentIds }, organizationId: existingUser.organizationId ?? undefined },
+          }),
+          tx.accessProfile.count({
+            where: { id: { in: profileIds }, organizationId: existingUser.organizationId ?? undefined, active: true },
+          }),
+        ]);
+        if (
+          departmentCount !== new Set(departmentIds).size ||
+          profileCount !== new Set(profileIds).size
+        ) {
+          throw new Error('Invalid department membership');
+        }
+        await tx.departmentMembership.deleteMany({ where: { userId: id } });
+        for (const membership of departmentMemberships) {
+          await tx.departmentMembership.create({
+            data: {
+              organizationId: existingUser.organizationId!,
+              userId: id,
+              departmentId: membership.departmentId,
+              accessProfileId: membership.accessProfileId,
+              isPrimary: membership.departmentId === departmentId || membership.isPrimary === true,
+              grantedById: req.user!.userId,
+            },
+          });
+        }
+      }
 
       // If department changed, update related tasks
       if (departmentId !== undefined && 

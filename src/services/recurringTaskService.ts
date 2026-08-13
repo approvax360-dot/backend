@@ -1,6 +1,7 @@
 import prisma from '../database';
 import { Task } from '@prisma/client';
-import { addDays, addWeeks, addMonths, isBefore, parseISO, format, differenceInDays } from 'date-fns';
+import { addDays, addWeeks, addMonths, parseISO, format, differenceInDays } from 'date-fns';
+import { notifyTaskAssigned } from './notificationService';
 import {
   addOrganizationWorkingDays,
   adjustDateForRecurrence,
@@ -259,14 +260,19 @@ export const repairBrokenRecurringTasks = async (options?: {
       // Non-fatal — proceed with repair if activity log is unavailable
     }
 
-    if (
-      task.recurrenceActive === false &&
-      latestRecurrenceActivity?.action === 'recurrence_deactivated'
-    ) {
-      detail.reason = 'intentionally deactivated';
-      result.skipped++;
-      result.details.push(detail);
-      continue;
+    if (task.recurrenceActive === false) {
+      if (latestRecurrenceActivity?.action === 'recurrence_deactivated') {
+        detail.reason = 'intentionally deactivated';
+        result.skipped++;
+        result.details.push(detail);
+        continue;
+      }
+      if (latestRecurrenceActivity?.action === 'recurrence_stopped') {
+        detail.reason = 'intentionally stopped';
+        result.skipped++;
+        result.details.push(detail);
+        continue;
+      }
     }
 
     const organizationId =
@@ -530,19 +536,20 @@ export const shouldContinueRecurrence = (
 ): boolean => {
   if (!rule) return false;
 
-  if (rule.ends === 'never') {
+  const ends = rule.ends ?? 'never';
+
+  if (ends === 'never') {
     return true;
   }
 
-  if (rule.ends === 'after' && rule.occurrences) {
+  if (ends === 'after' && rule.occurrences) {
     return occurrenceCount < rule.occurrences;
   }
 
-  if (rule.ends === 'on_date' && rule.endDate) {
-    const endDate = parseISO(rule.endDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return isBefore(today, endDate) || format(today, 'yyyy-MM-dd') === format(endDate, 'yyyy-MM-dd');
+  if (ends === 'on_date' && rule.endDate) {
+    const endDate = normalizeUtcMidnight(parseISO(rule.endDate));
+    const today = normalizeUtcMidnight(new Date());
+    return today.getTime() <= endDate.getTime();
   }
 
   return false;
@@ -613,10 +620,18 @@ export const createRecurringTaskInstance = async (
       );
     }
     
-    // For weekly/monthly/yearly: if still no durationDays, throw error
-    // This should be caught by frontend validation, but backend should also enforce it
-    if (!durationDays && parentTask.recurrenceType && parentTask.recurrenceType !== 'daily' && parentTask.recurrenceType !== 'none') {
-      throw new Error(`Task Completion Duration is required for ${parentTask.recurrenceType} recurring tasks. Please specify durationDays in the recurrence rule.`);
+    // Weekly/monthly: default to 1 day when missing so legacy rows remain executable.
+    // New tasks are rejected at the API layer if durationDays is absent.
+    if (
+      !durationDays &&
+      parentTask.recurrenceType &&
+      parentTask.recurrenceType !== 'daily' &&
+      parentTask.recurrenceType !== 'none'
+    ) {
+      durationDays = 1;
+      console.warn(
+        `[Recurring Tasks] Task ${parentTask.id} missing durationDays; defaulting to 1 for ${parentTask.recurrenceType}`
+      );
     }
 
     // Get organizationId from relations (creator might not be included, but getTaskOrganizationId handles that)
@@ -820,7 +835,7 @@ export const createRecurringTaskInstance = async (
       }
     }
 
-    // Create activity log
+    // Create activity log on child
     await prisma.taskActivity.create({
       data: {
         taskId: newTask.id,
@@ -833,6 +848,33 @@ export const createRecurringTaskInstance = async (
         description: `Recurring task instance created from parent task`,
       },
     });
+
+    // Observable parent-side audit trail
+    await prisma.taskActivity.create({
+      data: {
+        taskId: parentTask.id,
+        organizationId: organizationId,
+        userId: parentTask.creatorId,
+        action: 'recurrence_instance_created',
+        fieldName: 'recurrence',
+        oldValue: null,
+        newValue: newTask.id,
+        description: `Recurring instance created for ${format(normalizedOccurrence, 'yyyy-MM-dd')}`,
+      },
+    });
+
+    if (parentTask.assigneeId && parentTask.assigneeId !== parentTask.creatorId) {
+      try {
+        await notifyTaskAssigned(
+          parentTask.assigneeId,
+          newTask.id,
+          newTask.title,
+          parentTask.creatorId
+        );
+      } catch (notifyError) {
+        console.error('[Recurring Tasks] Failed to notify assignee for new instance:', notifyError);
+      }
+    }
 
     return newTask;
   } catch (error) {
@@ -898,11 +940,32 @@ const instanceExistsForOccurrence = async (
   return !!existing;
 };
 
+export interface ProcessRecurringTasksResult {
+  createdCount: number;
+  skippedCount: number;
+  errorCount: number;
+  advancedCount: number;
+}
+
+export interface ProcessRecurringTasksOptions {
+  /** When set, only process parent tasks in this organization. */
+  organizationId?: string | null;
+}
+
 /**
  * Process all recurring tasks that are due
  * This should be called by a cron job daily
  */
-export const processRecurringTasks = async (): Promise<number> => {
+export const processRecurringTasks = async (
+  options?: ProcessRecurringTasksOptions
+): Promise<ProcessRecurringTasksResult> => {
+  const result: ProcessRecurringTasksResult = {
+    createdCount: 0,
+    skippedCount: 0,
+    errorCount: 0,
+    advancedCount: 0,
+  };
+
   try {
     const now = new Date();
     // Normalize to UTC midnight for consistency
@@ -914,7 +977,8 @@ export const processRecurringTasks = async (): Promise<number> => {
     // Find all tasks with recurrence that are due today or in the past
     // Only process parent tasks (not child instances)
     // Note: Fetch all and filter in JavaScript because Prisma queries don't work well with MongoDB
-    const validRecurrenceTypes = ['daily', 'weekly', 'monthly', 'yearly'];
+    const validRecurrenceTypes = ['daily', 'weekly', 'monthly'];
+    const scopeOrgId = options?.organizationId ?? null;
     // Fetch all tasks with recurrenceType (without creator include to avoid null errors)
     const allRecurringTasksRaw = await prisma.task.findMany({
       where: {
@@ -951,6 +1015,13 @@ export const processRecurringTasks = async (): Promise<number> => {
       if ((task as any).recurrenceActive === false) {
         return false;
       }
+      if (scopeOrgId) {
+        const taskOrgId =
+          task.organizationId ?? getTaskOrganizationId(task as any);
+        if (taskOrgId !== scopeOrgId) {
+          return false;
+        }
+      }
       // Filter out tasks with null creatorId (can't create instances without a creator)
       if (!task.creatorId) {
         return false;
@@ -967,17 +1038,13 @@ export const processRecurringTasks = async (): Promise<number> => {
       return normalizedNext <= normalizedNow;
     });
 
-    let createdCount = 0;
-    let skippedCount = 0;
-    let errorCount = 0;
-
     for (const task of recurringTasks) {
       try {
         const rule = parseRecurrenceRule(task.recurrenceRule || null);
         
         if (!rule) {
           console.warn(`[Recurring Tasks] Task ${task.id} has invalid recurrenceRule. Skipping.`);
-          skippedCount++;
+          result.skippedCount++;
           continue;
         }
 
@@ -999,7 +1066,7 @@ export const processRecurringTasks = async (): Promise<number> => {
         }
 
         if (!readyToCreate) {
-          skippedCount++;
+          result.skippedCount++;
           continue;
         }
 
@@ -1025,7 +1092,7 @@ export const processRecurringTasks = async (): Promise<number> => {
           continue;
         }
 
-        if (await instanceExistsForOccurrence(task.id, occurrenceDate)) {
+        const advanceSchedule = async (): Promise<void> => {
           const futureNext = await findNextFutureRecurrenceDate(
             occurrenceDate,
             task.recurrenceType || 'none',
@@ -1035,42 +1102,46 @@ export const processRecurringTasks = async (): Promise<number> => {
           );
           if (futureNext) {
             await updateParentSchedule(task.id, futureNext);
+            result.advancedCount++;
+          } else {
+            console.warn(
+              `[Recurring Tasks] Could not compute future nextRecurrenceDate for task ${task.id}`
+            );
           }
+        };
+
+        if (await instanceExistsForOccurrence(task.id, occurrenceDate)) {
+          await advanceSchedule();
+          result.skippedCount++;
           continue;
         }
 
         const newTask = await createRecurringTaskInstance(task as any, occurrenceDate);
 
         if (newTask) {
-          createdCount++;
-
-          const futureNext = await findNextFutureRecurrenceDate(
-            occurrenceDate,
-            task.recurrenceType || 'none',
-            rule,
-            organizationId,
-            normalizedNow
+          result.createdCount++;
+          await advanceSchedule();
+        } else if (await instanceExistsForOccurrence(task.id, occurrenceDate)) {
+          // Idempotent: another worker or race created the slot
+          await advanceSchedule();
+          result.skippedCount++;
+        } else {
+          result.errorCount++;
+          console.error(
+            `[Recurring Tasks] Failed to create instance for task ${task.id} on ${format(occurrenceDate, 'yyyy-MM-dd')}`
           );
-
-          if (futureNext) {
-            await updateParentSchedule(task.id, futureNext);
-          } else {
-            console.warn(
-              `[Recurring Tasks] Could not compute future nextRecurrenceDate for task ${task.id}`
-            );
-          }
         }
       } catch (error) {
         console.error(`[Recurring Tasks] Error processing task ${task.id}:`, error);
-        errorCount++;
+        result.errorCount++;
         // Continue processing other tasks even if one fails
       }
     }
 
-    return createdCount;
+    return result;
   } catch (error) {
     console.error('Error processing recurring tasks:', error);
-    return 0;
+    return result;
   }
 };
 

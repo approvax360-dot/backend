@@ -14,6 +14,7 @@ import {
   findTaskSummaryPage,
   TaskSummaryListParams,
 } from '../../repositories/task/taskSummaryRepository';
+import { buildTaskCapabilityMap } from '../../../access/taskAccess';
 
 const CACHE_NS = 'task-summary';
 
@@ -81,9 +82,10 @@ export class TaskSummaryProvider {
     const { rows, total } = await findTaskSummaryPage(req, { page, pageSize });
     const taskIds = rows.map((r) => r.id);
 
-    const [latestComments, pendingApproversMap] = await Promise.all([
+    const [latestComments, pendingApproversMap, capabilityMap] = await Promise.all([
       findLatestCommentsByTaskIds(taskIds),
       countPendingApproversByTaskIds(taskIds),
+      buildTaskCapabilityMap(ctx, rows),
     ]);
 
     const latestByTaskId = new Map(latestComments.map((c) => [c.taskId, c]));
@@ -93,6 +95,7 @@ export class TaskSummaryProvider {
         mapTaskToSummaryItem(row, {
           latestComment: mapLatestComment(latestByTaskId.get(row.id)),
           pendingApprovers: pendingApproversMap.get(row.id) ?? 0,
+          permissions: capabilityMap.get(row.id),
         }),
       ),
     );

@@ -7,6 +7,7 @@ import {
   findTaskWorkspaceRaw,
   loadTaskWorkspaceExtras,
 } from '../../repositories/task/taskWorkspaceRepository';
+import { authorizeTask } from '../../../access/taskAccess';
 
 export class TaskWorkspaceProvider {
   async getP0(
@@ -21,7 +22,14 @@ export class TaskWorkspaceProvider {
     }
 
     const extras = await loadTaskWorkspaceExtras(taskId);
-    return mapTaskWorkspaceP0(ctx, row!, extras);
+    const [editDecision, deleteDecision] = await Promise.all([
+      authorizeTask(ctx, taskId, 'edit'),
+      authorizeTask(ctx, taskId, 'delete'),
+    ]);
+    const dto = mapTaskWorkspaceP0(ctx, row!, extras);
+    dto.actions.canEdit = editDecision.allowed;
+    dto.actions.canDelete = deleteDecision.allowed;
+    return dto;
   }
 }
 

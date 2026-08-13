@@ -15,6 +15,8 @@ const SLIM_TASK_SELECT = {
   updatedAt: true,
   creatorId: true,
   assigneeId: true,
+  organizationId: true,
+  departmentId: true,
   project: { select: { id: true, name: true, color: true } },
   folder: { select: { id: true, name: true, color: true } },
   flag: { select: { id: true, name: true, color: true } },

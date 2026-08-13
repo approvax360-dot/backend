@@ -38,6 +38,7 @@ import taskFolderRoutes from './routes/taskFolders';
 import notificationRoutes from './routes/notifications';
 import projectPermissionRoutes from './routes/projectPermissions';
 import folderPermissionRoutes from './routes/folderPermissions';
+import accessRightsRoutes from './routes/accessRights';
 import organizationRoutes from './routes/organizations';
 import superAdminRoutes from './routes/superAdmin';
 import subscriptionPlanRoutes from './routes/subscriptionPlans';
@@ -474,6 +475,7 @@ app.get('/api/routes', (req, res) => {
 app.use('/api/auth', authLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/access-rights', accessRightsRoutes);
 app.use('/api/departments', departmentRoutes);
 app.use('/api/roles', roleRoutes);
 app.use('/api/tasks', taskRoutes);
@@ -596,8 +598,11 @@ cron.schedule('0 2 * * *', async () => {
   console.log('[Cron] Starting recurring tasks processing...');
   console.log('[Cron] Current time:', new Date().toISOString());
   try {
-    const createdCount = await processRecurringTasks();
-    console.log(`[Cron] Recurring tasks processed. Created ${createdCount} new instances.`);
+    const processResult = await processRecurringTasks();
+    console.log(
+      `[Cron] Recurring tasks processed. Created ${processResult.createdCount} new instance(s); ` +
+      `skipped ${processResult.skippedCount}, errors ${processResult.errorCount}, advanced ${processResult.advancedCount}.`
+    );
   } catch (error: any) {
     console.error('[Cron] Error processing recurring tasks:', error);
     console.error('[Cron] Error stack:', error?.stack);
