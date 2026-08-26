@@ -159,84 +159,49 @@ const overdueWhere = (
   ],
 });
 
-/** Fast count — loads ids only when OR branches may overlap. */
+/** Fast KPI count — DB count only (no findMany + JS filter). */
 export async function countOpenBeyondSla(
   taskFilter: Record<string, unknown>,
   slaConfig: ExecutiveSlaConfig
 ): Promise<number> {
   const slaThreshold = startOfDay(subDays(new Date(), slaConfig.openSlaDays));
-  const rows = await prisma.task.findMany({
+  return prisma.task.count({
     where: openBeyondSlaWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold),
-    select: {
-      id: true,
-      status: true,
-      createdAt: true,
-      subtasks: {
-        where: { status: SubtaskStatus.pending, createdAt: { lt: slaThreshold } },
-        select: { id: true },
-      },
-    },
   });
-
-  const now = new Date();
-  return rows.filter((task) => {
-    const taskOpenSince = differenceInDays(now, task.createdAt);
-    const taskQualifies = task.status === 'open' && taskOpenSince > slaConfig.openSlaDays;
-    const hasSubtaskOpenBeyondSla = (task.subtasks?.length ?? 0) > 0;
-    return taskQualifies || hasSubtaskOpenBeyondSla;
-  }).length;
 }
 
+/**
+ * Fast overdue KPI — count via where clause; severity from dueDate/createdAt only
+ * (no nested subtask payload on the snapshot hot path).
+ */
 export async function countOverdueBeyondSla(
   taskFilter: Record<string, unknown>,
   slaConfig: ExecutiveSlaConfig
 ): Promise<{ count: number; topSeverity?: 'critical' | 'high' | 'medium' }> {
   const now = new Date();
   const slaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
+  const where = overdueWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold);
 
-  const rows = await prisma.task.findMany({
-    where: overdueWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold),
-    select: {
-      id: true,
-      dueDate: true,
-      createdAt: true,
-      subtasks: {
-        where: {
-          AND: [
-            { dueDate: { not: null } },
-            { dueDate: { lt: slaThreshold } },
-            { status: { not: SubtaskStatus.completed } },
-          ],
-        },
-        select: { dueDate: true },
-      },
-    },
-  });
+  const [count, sample] = await Promise.all([
+    prisma.task.count({ where }),
+    prisma.task.findMany({
+      where,
+      select: { dueDate: true, createdAt: true },
+      take: 50,
+      orderBy: { dueDate: 'asc' },
+    }),
+  ]);
 
   let maxOverdueBy = 0;
-  const filtered = rows.filter((task) => {
-    const directDueDate = task.dueDate || task.createdAt;
-    const directOverdueBy = differenceInDays(now, directDueDate);
-    const overdueSubtasks = task.subtasks || [];
-    const worstSubtaskDue =
-      overdueSubtasks.length > 0
-        ? overdueSubtasks.reduce(
-            (min: Date | null, s: { dueDate: Date | null }) =>
-              !min || (s.dueDate && s.dueDate < min) ? s.dueDate : min,
-            null as Date | null
-          )
-        : null;
-    const subtaskOverdueBy = worstSubtaskDue ? differenceInDays(now, worstSubtaskDue) : 0;
-    const overdueBy = Math.max(directOverdueBy, subtaskOverdueBy);
-    const qualifies = directOverdueBy > slaConfig.overdueSlaDays || subtaskOverdueBy > slaConfig.overdueSlaDays;
-    if (qualifies && overdueBy > maxOverdueBy) maxOverdueBy = overdueBy;
-    return qualifies;
-  });
+  for (const task of sample) {
+    const overdueBy = differenceInDays(now, task.dueDate || task.createdAt);
+    if (overdueBy > maxOverdueBy) maxOverdueBy = overdueBy;
+  }
 
   const topSeverity =
     maxOverdueBy > 5 ? 'critical' : maxOverdueBy > 3 ? 'high' : maxOverdueBy > 0 ? 'medium' : undefined;
 
-  return { count: filtered.length, topSeverity };
+  return { count, topSeverity };
 }
 
 export async function countPendingApprovalsSummary(

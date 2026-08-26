@@ -35,9 +35,24 @@ describe('task policy', () => {
     expect(taskPolicy.legacyAuthorize(subject({ userId: 'assignee' }), 'edit', base)).toBe(false);
   });
 
+  it.each([
+    ['creator', true],
+    ['assignee', true],
+    ['approver', true],
+    ['unrelated', false],
+  ])('allows task participants to attach for %s', (userId, expected) => {
+    expect(taskPolicy.legacyAuthorize(subject({ userId }), 'attach', base)).toBe(expected);
+  });
+
   it('interprets own edit/delete as task ownership', () => {
     expect(taskPolicy.isOwn(subject({ userId: 'creator' }), 'edit', base)).toBe(true);
     expect(taskPolicy.isOwn(subject({ userId: 'assignee' }), 'edit', base)).toBe(false);
+  });
+
+  it('treats attach own-scope as any task participant', () => {
+    expect(taskPolicy.isOwn(subject({ userId: 'assignee' }), 'attach', base)).toBe(true);
+    expect(taskPolicy.isOwn(subject({ userId: 'approver' }), 'attach', base)).toBe(true);
+    expect(taskPolicy.isOwn(subject({ userId: 'unrelated' }), 'attach', base)).toBe(false);
   });
 });
 

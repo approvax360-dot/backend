@@ -170,7 +170,11 @@ export const formatMessageForSocket = (message: any) => {
     taskId: message.taskId ?? null,
     commentId: message.commentId ?? null,
     taskMetadata: (() => {
-      if (!message.taskMetadata) return null;
+      if (!message.taskMetadata) {
+        return message.taskId
+          ? { title: 'Open task', link: `/tasks/${message.taskId}` }
+          : null;
+      }
       try {
         return typeof message.taskMetadata === 'string' ? JSON.parse(message.taskMetadata) : message.taskMetadata;
       } catch {
@@ -202,7 +206,7 @@ export const createTaskMentionMessage = async (params: {
     title: taskTitle,
     status: taskStatus ?? 'open',
     link: `/tasks/${taskId}`,
-  });  const message = await (prisma.message.create as any)({
+  });  const message = await prisma.message.create({
     data: {
       conversationId: conversation.id,
       senderId: commenterId,

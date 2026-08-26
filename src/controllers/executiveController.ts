@@ -4,10 +4,12 @@ import prisma from '../database';
 import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
 import { buildControlTowerSnapshot } from '../services/controlTowerSnapshotService';
+import { buildCacheKey, getOrSet } from '../utils/cacheProvider';
 
-// Cache for 60 seconds
+// Legacy per-controller cache for endpoints not yet on CacheProvider.
 const cache = new Map<string, { data: any; timestamp: number }>();
 const CACHE_TTL = 60 * 1000; // 60 seconds
+const SNAPSHOT_TTL_MS = 60 * 1000;
 
 const getCached = (key: string) => {
   const cached = cache.get(key);
@@ -100,10 +102,13 @@ const buildOrgTaskFilter = async (req: AuthRequest) => {
 /**
  * GET /api/executive/snapshot
  * Control tower summary — pending approvals, overdue, pending docs, critical SLA
+ * Cached 60s (HOT dashboard budget). Skeleton only on first visit client-side.
  */
 export const getControlTowerSnapshot = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const snapshot = await buildControlTowerSnapshot(req);
+    const orgId = req.user!.organizationId;
+    const cacheKey = buildCacheKey('control-tower-snapshot', orgId, req.user!.userId);
+    const snapshot = await getOrSet(cacheKey, () => buildControlTowerSnapshot(req), SNAPSHOT_TTL_MS);
     res.json(snapshot);
   } catch (error) {
     console.error('Error fetching control tower snapshot:', error);

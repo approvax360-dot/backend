@@ -1788,6 +1788,9 @@ model Message {
   replyToId      String?
   replyTo        Message?          @relation("MessageReply", fields: [replyToId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   replies        Message[]         @relation("MessageReply")
+  taskId         String?
+  commentId      String?
+  taskMetadata   String? // JSON: task title, status, and application link
   reactions      MessageReaction[]
   readBy         MessageRead[]
   createdAt      DateTime          @default(now())
@@ -1797,6 +1800,7 @@ model Message {
   @@index([conversationId, createdAt])
   @@index([senderId])
   @@index([replyToId])
+  @@index([taskId])
   @@map("messages")
 }
 

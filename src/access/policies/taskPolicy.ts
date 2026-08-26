@@ -25,12 +25,15 @@ export const taskPolicy: ResourcePolicy = {
     if (action === 'edit' || action === 'delete') {
       return context.creatorId === subject.userId;
     }
+    // view / create / attach — "own" means any relationship to the task
     return isTaskParticipant(subject, context);
   },
 
   legacyAuthorize(subject, action, context) {
     if (action === 'create') return !!subject.organizationId;
     if (action === 'view') return isTaskParticipant(subject, context);
+    // Attachments are collaborative working context — any task participant may add them.
+    if (action === 'attach') return isTaskParticipant(subject, context);
     if (action === 'edit') return context.creatorId === subject.userId;
     if (action === 'delete') return false;
     return false;

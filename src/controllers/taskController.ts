@@ -79,6 +79,28 @@ const isQueryParamTrue = (value: any): boolean => {
   return false;
 };
 
+/** Treat null, undefined, and 'none' as no schedule type. */
+const normalizeScheduleType = (value: string | null | undefined): string | null => {
+  if (!value || value === 'none') return null;
+  return value;
+};
+
+/** Compare recurrence rule payloads (object or JSON string). */
+const recurrenceRulesEqual = (
+  a: string | object | null | undefined,
+  b: string | null | undefined
+): boolean => {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  try {
+    const parsedA = typeof a === 'string' ? JSON.parse(a) : a;
+    const parsedB = typeof b === 'string' ? JSON.parse(b) : b;
+    return JSON.stringify(parsedA) === JSON.stringify(parsedB);
+  } catch {
+    return String(a) === String(b);
+  }
+};
+
 /** Parse API date input to UTC midnight (matches task create/update storage). */
 const parseApiDateToUtcMidnight = (value: unknown): Date | null => {
   if (!value) return null;
@@ -1711,7 +1733,7 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
     const uploadDecision = await authorizeTask(
       buildAuthorizedContext(req),
       actualTaskId,
-      'edit',
+      'attach',
       true,
     );
     if (!uploadDecision.allowed) {
@@ -3296,25 +3318,28 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
         return;
       }
 
-      // If setting to 'none', clear reminders
+      // If setting to 'none', clear reminders only when one was configured
+      const hadReminder = normalizeScheduleType(oldTask.reminderType) !== null;
       if (reminderType === 'none' || reminderType === null) {
-        updateData.reminderType = 'none';
-        updateData.reminderFrequency = 1;
-        updateData.reminderRule = null;
-        updateData.reminderStartDate = null;
-        updateData.reminderEndDate = null;
-        updateData.nextReminderDate = null;
-        updateData.lastReminderSentAt = null;
-        updateData.reminderAcknowledgedAt = null;
-        updateData.reminderCount = 0;
-        
-        activities.push({
-          action: 'reminder_changed',
-          fieldName: 'reminder',
-          oldValue: oldTask.reminderType || 'none',
-          newValue: 'none',
-          description: 'Reminder removed',
-        });
+        if (hadReminder) {
+          updateData.reminderType = 'none';
+          updateData.reminderFrequency = 1;
+          updateData.reminderRule = null;
+          updateData.reminderStartDate = null;
+          updateData.reminderEndDate = null;
+          updateData.nextReminderDate = null;
+          updateData.lastReminderSentAt = null;
+          updateData.reminderAcknowledgedAt = null;
+          updateData.reminderCount = 0;
+
+          activities.push({
+            action: 'reminder_changed',
+            fieldName: 'reminder',
+            oldValue: oldTask.reminderType || 'none',
+            newValue: 'none',
+            description: 'Reminder removed',
+          });
+        }
       } else if (newReminderType && newReminderType !== 'none') {
         // Calculate nextReminderDate if reminder is being enabled/updated
         // If reminderStartDate is missing, use current date as default
@@ -3402,13 +3427,18 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       }
 
       const newRecurrenceRule = recurrenceRule !== undefined ? recurrenceRule : oldTask.recurrenceRule;
+      const oldRecurrenceEffective = normalizeScheduleType(oldTask.recurrenceType);
+      const newRecurrenceEffective = normalizeScheduleType(newRecurrenceType);
+      const ruleChanged =
+        newRecurrenceRule !== undefined &&
+        !recurrenceRulesEqual(newRecurrenceRule, oldTask.recurrenceRule);
 
-      // Only update if values actually changed
-      if (newRecurrenceType !== oldTask.recurrenceType || 
-          (newRecurrenceRule !== oldTask.recurrenceRule && newRecurrenceRule !== null)) {
+      // Only update when recurrence actually changes
+      if (newRecurrenceEffective !== oldRecurrenceEffective || ruleChanged) {
         
-        // If setting to 'none', clear recurrence
-        if (newRecurrenceType === 'none' || newRecurrenceType === null) {
+        // If setting to 'none', clear recurrence only when it was previously set
+        if (!newRecurrenceEffective) {
+          if (oldRecurrenceEffective) {
           updateData.recurrenceType = null;
           updateData.recurrenceRule = null;
           updateData.nextRecurrenceDate = null;
@@ -3421,6 +3451,7 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
             newValue: 'none',
             description: 'Recurrence removed',
           });
+          }
         } else {
           const effectiveStartDate =
             (updateData.startDate as Date | undefined) ??
