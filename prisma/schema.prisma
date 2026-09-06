@@ -132,6 +132,10 @@ model User {
   calendarConnections CalendarConnection[]
   calendarEventLinks  CalendarEventLink[]
 
+  // Notes
+  createdNotes     Note[]     @relation("NoteCreator")
+  assignedNoteItems NoteItem[] @relation("NoteItemAssignee")
+
   @@map("users")
 }
 
@@ -298,6 +302,7 @@ model Task {
   reminderAcknowledgments ReminderAcknowledgment[]
   dueDateChangeRequests   DueDateChangeRequest[]
   subtasks                Subtask[]
+  noteItems               NoteItem[]
 
   @@index([projectId])
   @@index([folderId])
@@ -1019,6 +1024,50 @@ model PersonalTask {
 }
 
 // ============================================
+// Notes — lightweight writing, optional accountability
+// ============================================
+
+model Note {
+  id             String        @id @default(uuid()) @map("_id")
+  title          String        @default("")
+  createdById    String
+  createdBy      User          @relation("NoteCreator", fields: [createdById], references: [id])
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  items NoteItem[]
+
+  @@index([createdById])
+  @@index([organizationId])
+  @@index([createdById, updatedAt])
+  @@map("notes")
+}
+
+model NoteItem {
+  id         String    @id @default(uuid()) @map("_id")
+  noteId     String
+  note       Note      @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  text       String    @default("")
+  type       String    @default("text") // 'text' | 'checklist'
+  completed  Boolean   @default(false)
+  assigneeId String?
+  assignee   User?     @relation("NoteItemAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  dueDate    DateTime?
+  taskId     String?
+  task       Task?     @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  position   Int       @default(0)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([noteId])
+  @@index([assigneeId])
+  @@index([taskId])
+  @@map("note_items")
+}
+
+// ============================================
 // Calendar Sync (Google v1, provider-agnostic)
 // ============================================
 
@@ -1639,6 +1688,7 @@ model Organization {
   infoDeskItems         InfoDeskItem[]
   subtasks              Subtask[]
   tasks                 Task[]
+  notes                 Note[]
   momentumSignals       MomentumSignal[]
   accessProfiles        AccessProfile[]
   departmentMemberships DepartmentMembership[]
