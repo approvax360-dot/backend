@@ -3287,6 +3287,114 @@ export const createSessionActionItem = async (req: AuthRequest, res: Response): 
   }
 };
 
+/**
+ * Edit an action item captured during (or before) a live session.
+ * Used by both the Prepare and Live meeting screens for quick inline edits.
+ */
+export const updateSessionActionItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { itemId } = req.params;
+    const { title, description, assignedToId, reportToId, dueDate, priority } = req.body;
+
+    const item = await prisma.agendaItem.findUnique({
+      where: { id: itemId },
+      include: {
+        document: { select: { id: true, createdById: true, chairUserId: true } },
+        parentAgendaItem: { select: { title: true } },
+      },
+    });
+    if (!item || item.category !== 'action_item') {
+      res.status(404).json({ error: 'Action item not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(item.document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can edit action items' });
+      return;
+    }
+
+    if (title !== undefined && !title.trim()) {
+      res.status(400).json({ error: 'title cannot be empty' });
+      return;
+    }
+
+    const data: Record<string, any> = {};
+    if (title !== undefined) data.title = title.trim();
+    if (description !== undefined) data.description = description || null;
+    if (assignedToId !== undefined) data.assignedToId = assignedToId || null;
+    if (reportToId !== undefined) data.reportToId = reportToId || null;
+    if (dueDate !== undefined) data.dueDate = dueDate ? new Date(dueDate) : null;
+    if (priority !== undefined) data.priority = priority || null;
+
+    const updated = await prisma.agendaItem.update({
+      where: { id: itemId },
+      data,
+      include: {
+        assignedTo: { select: { id: true, name: true, email: true } },
+        reportTo: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    await appendSessionEvent(item.document.id, {
+      type: 'action_updated',
+      userId: req.user!.userId,
+      agendaItemId: item.parentAgendaItemId || undefined,
+      payload: { actionTitle: updated.title, topicTitle: item.parentAgendaItem?.title },
+    });
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update session action error:', error);
+    res.status(500).json({ error: 'Failed to update action item' });
+  }
+};
+
+/**
+ * Delete an action item captured during (or before) a live session.
+ * Only allowed while it has not yet been converted into a task.
+ */
+export const deleteSessionActionItem = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { itemId } = req.params;
+
+    const item = await prisma.agendaItem.findUnique({
+      where: { id: itemId },
+      include: {
+        document: { select: { id: true, createdById: true, chairUserId: true } },
+        parentAgendaItem: { select: { title: true } },
+      },
+    });
+    if (!item || item.category !== 'action_item') {
+      res.status(404).json({ error: 'Action item not found' });
+      return;
+    }
+
+    if (!(await assertLiveSessionAccess(item.document, req.user!.userId, req.user!.role))) {
+      res.status(403).json({ error: 'Only creator, chair, or admin can delete action items' });
+      return;
+    }
+
+    if (item.taskId) {
+      res.status(400).json({ error: 'This action item already has a linked task and cannot be deleted here' });
+      return;
+    }
+
+    await prisma.agendaItem.delete({ where: { id: itemId } });
+
+    await appendSessionEvent(item.document.id, {
+      type: 'action_deleted',
+      userId: req.user!.userId,
+      agendaItemId: item.parentAgendaItemId || undefined,
+      payload: { actionTitle: item.title, topicTitle: item.parentAgendaItem?.title },
+    });
+
+    res.status(204).send();
+  } catch (error: any) {
+    console.error('Delete session action error:', error);
+    res.status(500).json({ error: 'Failed to delete action item' });
+  }
+};
+
 export type FinishMeetingWarning = {
   type: 'undiscussed' | 'empty_notes' | 'incomplete_action' | 'unreviewed_carry';
   agendaItemId?: string;

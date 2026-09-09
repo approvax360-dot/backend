@@ -34,6 +34,8 @@ import {
   patchAgendaItemSession,
   finishMeeting,
   createSessionActionItem,
+  updateSessionActionItem,
+  deleteSessionActionItem,
   createSessionTopic,
   getSessionContext,
   patchSessionTaskReviews,
@@ -92,6 +94,8 @@ router.patch('/:id/meeting-phase', updateMeetingPhase);
 router.patch('/agenda-items/:itemId/session', patchAgendaItemSession);
 router.post('/:id/session-topics', createSessionTopic);
 router.post('/:id/session-actions', createSessionActionItem);
+router.patch('/session-actions/:itemId', updateSessionActionItem);
+router.delete('/session-actions/:itemId', deleteSessionActionItem);
 router.get('/:id/session-context', getSessionContext);
 router.patch('/:id/session-task-reviews', patchSessionTaskReviews);
 router.post('/:id/parking-lot', postParkingLotItem);

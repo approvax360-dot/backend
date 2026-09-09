@@ -7,6 +7,8 @@ export type SessionEventType =
   | 'topic_undiscussed'
   | 'decision_recorded'
   | 'action_created'
+  | 'action_updated'
+  | 'action_deleted'
   | 'topic_added'
   | 'parking_added'
   | 'parking_removed';
