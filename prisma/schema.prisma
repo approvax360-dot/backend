@@ -106,6 +106,9 @@ model User {
   momentumSignals MomentumSignal[]
   momentumBadges  MomentumBadge[]
 
+  // Execution Snapshot Relations
+  personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
+
   // Subtask Relations
   assignedSubtasks           Subtask[]                @relation("SubtaskAssignee")
   createdSubtasks            Subtask[]                @relation("SubtaskCreator")
@@ -1699,6 +1702,7 @@ model Organization {
   tasks                 Task[]
   notes                 Note[]
   momentumSignals       MomentumSignal[]
+  dailyExecutionSnapshots DailyExecutionSnapshot[]
   accessProfiles        AccessProfile[]
   departmentMemberships DepartmentMembership[]
   authorizationAudits   AuthorizationAudit[]
@@ -2059,6 +2063,53 @@ model InfoDeskReminder {
 
   @@index([infoDeskItemId, userId])
   @@map("infodesk_reminders")
+}
+
+// =============================================================================
+// Execution snapshots (restored from b3c6695^ — dropped from the schema in the
+// 2026-08-01 rewrite while snapshotJob / orgHealthController still use them).
+// =============================================================================
+
+model DailyExecutionSnapshot {
+  id               String   @id @default(uuid()) @map("_id")
+  snapshotDate     DateTime
+  scope            String   // 'org' | 'department'
+  scopeId          String
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tasksCreated     Int      @default(0)
+  tasksCompleted   Int      @default(0)
+  tasksApproved    Int      @default(0)
+  overdueCount     Int      @default(0)
+  openCount        Int      @default(0)
+  avgApprovalHours Float?
+  resubmissionCount Int     @default(0)
+  createdAt        DateTime @default(now())
+
+  @@unique([snapshotDate, scope, scopeId], map: "snapshotDate_scope_scopeId")
+  @@index([organizationId])
+  @@index([scope, scopeId, snapshotDate])
+  @@map("daily_execution_snapshots")
+}
+
+model PersonalExecutionSnapshot {
+  id               String   @id @default(uuid()) @map("_id")
+  userId           String
+  user             User     @relation("PersonalSnapshots", fields: [userId], references: [id], onDelete: Cascade)
+  snapshotDate     DateTime
+  tasksCreated     Int      @default(0)
+  tasksCompleted   Int      @default(0)
+  tasksOpen        Int      @default(0)
+  avgResponseHours Float?
+  momentumScore    Float    @default(0)
+  signalsGenerated Int      @default(0)
+  approvalsGiven   Int      @default(0)
+  loopsClosed      Int      @default(0)
+  loopsOpen        Int      @default(0)
+  createdAt        DateTime @default(now())
+
+  @@unique([userId, snapshotDate], map: "userId_snapshotDate")
+  @@map("personal_execution_snapshots")
 }
 
 // =============================================================================

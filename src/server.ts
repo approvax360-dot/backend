@@ -295,11 +295,14 @@ app.use(compression());
 const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 1000;
 app.use((req, res, next) => {
   const startedAt = process.hrtime.bigint();
-  res.on('finish', () => {
+  // 'close' fires both for completed responses and for connections cut off
+  // early (client/proxy timeout), so aborted slow requests are still reported.
+  res.on('close', () => {
     const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
     if (ms >= SLOW_REQUEST_MS) {
+      const outcome = res.writableFinished ? String(res.statusCode) : 'ABORTED';
       console.warn(
-        `[slow-request] ${Math.round(ms)}ms ${req.method} ${req.originalUrl.split('?')[0]} -> ${res.statusCode}`,
+        `[slow-request] ${Math.round(ms)}ms ${req.method} ${req.originalUrl.split('?')[0]} -> ${outcome}`,
       );
     }
   });
