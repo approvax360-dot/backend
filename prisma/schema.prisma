@@ -312,6 +312,9 @@ model Task {
   @@index([organizationId, status, createdAt])
   @@index([parentTaskId, recurrenceOccurrenceDate])
   @@index([recurrenceActive, nextRecurrenceDate])
+  @@index([creatorId])
+  @@index([departmentId])
+  @@index([organizationId, dueDate])
   @@map("tasks")
 }
 
@@ -606,6 +609,8 @@ model TaskNode {
   toUser      User     @relation("NodeTo", fields: [toUserId], references: [id])
   forwardedAt DateTime @default(now())
 
+  @@index([taskId])
+  @@index([fromUserId])
   @@map("task_nodes")
 }
 
@@ -624,6 +629,8 @@ model TaskApprover {
   // Uniqueness should be enforced at application level
   @@index([organizationId])
   @@index([organizationId, approverUserId, status])
+  @@index([taskId])
+  @@index([approverUserId, status])
   @@map("task_approvers")
 }
 
@@ -666,6 +673,7 @@ model Comment {
   createdAt        DateTime @default(now())
 
   @@index([organizationId])
+  @@index([taskId, createdAt])
   @@map("comments")
 }
 
@@ -1385,6 +1393,7 @@ model DocumentApprover {
   comments       String?
 
   @@index([documentId])
+  @@index([approverUserId, status])
   @@map("document_approvers")
 }
 

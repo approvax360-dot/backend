@@ -290,6 +290,22 @@ app.use(
 // excluded above, so this only affects HTTP API responses.
 app.use(compression());
 
+// Slow-request reporter. Logs method, path (no query string) and duration only.
+// Threshold is configurable with SLOW_REQUEST_MS (default 1000ms).
+const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 1000;
+app.use((req, res, next) => {
+  const startedAt = process.hrtime.bigint();
+  res.on('finish', () => {
+    const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    if (ms >= SLOW_REQUEST_MS) {
+      console.warn(
+        `[slow-request] ${Math.round(ms)}ms ${req.method} ${req.originalUrl.split('?')[0]} -> ${res.statusCode}`,
+      );
+    }
+  });
+  next();
+});
+
 // Rate limiting - More generous limits for task management app
 // Skip rate limiting for OPTIONS requests
 // Note: With trust proxy set to 1, we trust Render's proxy but validate IPs properly

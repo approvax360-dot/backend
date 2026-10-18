@@ -5,8 +5,28 @@ import { PrismaClient } from '@prisma/client';
  * extension to resolve a parent task's tenant without re-triggering the
  * extension (which would recurse).
  */
+const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
+
 const basePrisma = new PrismaClient({
-  log: ['error'], // Only log errors, disable query logging
+  log: [
+    { emit: 'stdout', level: 'error' },
+    // Query events are emitted so slow ones can be reported below; nothing is
+    // printed for fast queries.
+    { emit: 'event', level: 'query' },
+  ],
+});
+
+/**
+ * Slow-query reporter. Logs ONLY the collection, operation and duration —
+ * never the query text or parameters, which can contain user data.
+ * Threshold is configurable with SLOW_QUERY_MS (default 300ms).
+ */
+(basePrisma as any).$on('query', (e: { query: string; duration: number }) => {
+  if (e.duration < SLOW_QUERY_MS) return;
+  const match = /db\.(\w+)\.(\w+)/.exec(e.query);
+  const collection = match?.[1] ?? 'unknown';
+  const operation = match?.[2] ?? 'unknown';
+  console.warn(`[slow-query] ${e.duration}ms ${collection}.${operation}`);
 });
 
 /**

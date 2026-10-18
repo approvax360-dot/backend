@@ -1,5 +1,6 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
+import { invalidateOrganizationFeatureCache } from '../middleware/featureAccess';
 import prisma from '../database';
 import { getOrganizationUsage } from '../services/userLimitService';
 
@@ -166,6 +167,8 @@ export const upgradePlan = async (
         })
       )
     );
+
+    invalidateOrganizationFeatureCache(organizationId);
 
     res.json({
       organization: updatedOrg,

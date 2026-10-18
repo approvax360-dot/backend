@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
+import { invalidateOrganizationFeatureCache } from '../middleware/featureAccess';
 import { getPlanLimits } from '../services/subscriptionPlans';
 import { getOrganizationUsage } from '../services/userLimitService';
 import { hashPassword } from '../utils/password';
@@ -550,6 +551,8 @@ export const updateOrganizationFeatures = async (
         })
       )
     );
+
+    invalidateOrganizationFeatureCache(id);
 
     const updatedFeatures = await prisma.organizationFeature.findMany({
       where: { organizationId: id },

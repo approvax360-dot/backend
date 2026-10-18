@@ -2,6 +2,24 @@ import { Response, NextFunction } from 'express';
 import { AuthRequest } from './auth';
 import prisma from '../database';
 import { ensureOrganizationFeatures } from '../utils/organizationFeatures';
+import { cache, buildCacheKey } from '../utils/cacheProvider';
+
+/**
+ * Feature gating runs on hot, polled endpoints (approval bucket, task routes),
+ * so the per-org/feature result is cached briefly instead of hitting MongoDB
+ * on every request. Only the boolean "enabled" outcome is cached; the 403
+ * response bodies below are still built from fresh data on a cache miss.
+ */
+const FEATURE_CACHE_NS = 'org-feature';
+const FEATURE_CACHE_TTL_MS = 30 * 1000;
+
+const featureCacheKey = (organizationId: string, featureKey: string) =>
+  buildCacheKey(FEATURE_CACHE_NS, organizationId, featureKey);
+
+/** Call after any write to OrganizationFeature so changes apply immediately. */
+export const invalidateOrganizationFeatureCache = (organizationId: string): void => {
+  cache.deleteByPrefix(buildCacheKey(FEATURE_CACHE_NS, organizationId));
+};
 
 export const requireFeature = (featureKey: string) => {
   return async (
@@ -11,29 +29,19 @@ export const requireFeature = (featureKey: string) => {
   ): Promise<void> => {
     try {
       const organizationId = req.user?.organizationId;
-      const userId = req.user?.userId;
-      const email = req.user?.email;
-
-      console.log('[Feature Check]', {
-        featureKey,
-        organizationId,
-        userId,
-        email,
-        isSuperAdmin: req.user?.isSuperAdmin,
-      });
 
       if (!organizationId) {
-        console.log('[Feature Check] FAILED: No organizationId for user', { userId, email });
-        res.status(403).json({ 
-          error: 'Organization access required',
-          debug: { userId, email, hasOrganizationId: false }
-        });
+        res.status(403).json({ error: 'Organization access required' });
         return;
       }
 
       // Super admins bypass feature checks
       if (req.user?.isSuperAdmin) {
-        console.log('[Feature Check] BYPASSED: Super admin access');
+        return next();
+      }
+
+      const cacheKey = featureCacheKey(organizationId, featureKey);
+      if (cache.get<boolean>(cacheKey) === true) {
         return next();
       }
 
@@ -44,14 +52,6 @@ export const requireFeature = (featureKey: string) => {
             featureKey,
           },
         },
-      });
-
-      console.log('[Feature Check] Database query result:', {
-        featureKey,
-        organizationId,
-        featureFound: !!feature,
-        featureEnabled: feature?.enabled,
-        featureData: feature ? { id: feature.id, enabled: feature.enabled } : null,
       });
 
       if (!feature) {
@@ -66,16 +66,15 @@ export const requireFeature = (featureKey: string) => {
           },
         });
         if (healed?.enabled) {
+          cache.set(cacheKey, true, FEATURE_CACHE_TTL_MS);
           return next();
         }
 
-        // Check if any features exist for this organization
         const orgFeatures = await prisma.organizationFeature.findMany({
           where: { organizationId },
           select: { featureKey: true, enabled: true },
         });
-        console.log('[Feature Check] All features for organization:', orgFeatures);
-        
+
         res.status(403).json({
           error: 'Feature not available',
           message: `This feature is not available on your current plan. Please upgrade to access ${featureKey}.`,
@@ -91,11 +90,6 @@ export const requireFeature = (featureKey: string) => {
       }
 
       if (!feature.enabled) {
-        console.log('[Feature Check] FAILED: Feature exists but is disabled', {
-          featureKey,
-          organizationId,
-          featureId: feature.id,
-        });
         res.status(403).json({
           error: 'Feature not available',
           message: `This feature is not available on your current plan. Please upgrade to access ${featureKey}.`,
@@ -110,15 +104,11 @@ export const requireFeature = (featureKey: string) => {
         return;
       }
 
-      console.log('[Feature Check] SUCCESS: Feature access granted', {
-        featureKey,
-        organizationId,
-      });
+      cache.set(cacheKey, true, FEATURE_CACHE_TTL_MS);
       next();
     } catch (error: any) {
       console.error('[Feature Check] ERROR:', {
         error: error.message,
-        stack: error.stack,
         featureKey,
         organizationId: req.user?.organizationId,
       });
@@ -126,4 +116,3 @@ export const requireFeature = (featureKey: string) => {
     }
   };
 };
-
