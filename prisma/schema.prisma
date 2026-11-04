@@ -103,8 +103,10 @@ model User {
   dueDateChangeRequestsReviewed  DueDateChangeRequest[] @relation("DueDateChangeRequestReviewer")
 
   // Momentum OS Relations
-  momentumSignals MomentumSignal[]
-  momentumBadges  MomentumBadge[]
+  momentumSignals          MomentumSignal[]
+  momentumBadges           MomentumBadge[]
+  momentumAwardClaims      MomentumAwardClaim[]
+  momentumConfigRevisions  MomentumConfigRevision[] @relation("MomentumConfigChangedBy")
 
   // Execution Snapshot Relations
   personalSnapshots PersonalExecutionSnapshot[] @relation("PersonalSnapshots")
@@ -1492,11 +1494,14 @@ model MomentumSignal {
   weight         Float         @default(1)
   sourceType     String?
   sourceId       String?
+  /// Optional award identity for v2 ledger rows (uniqueness enforced by MomentumAwardClaim).
+  dedupeKey      String?
   metadata       String?
   createdAt      DateTime      @default(now())
 
   @@index([userId, createdAt])
   @@index([organizationId, createdAt])
+  @@index([organizationId, dedupeKey])
   @@map("momentum_signals")
 }
 
@@ -1513,6 +1518,52 @@ model MomentumBadge {
   @@unique([userId, badgeKey])
   @@index([userId, earnedAt])
   @@map("momentum_badges")
+}
+
+/// Atomic award entitlement. Uniqueness of (organizationId, dedupeKey) is the
+/// deduplication guarantee. status=pending_signal means the claim succeeded but
+/// the matching MomentumSignal has not been confirmed yet (recoverable).
+model MomentumAwardClaim {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  dedupeKey      String
+  signalType     String
+  userId         String
+  user           User         @relation(fields: [userId], references: [id])
+  /// pending_signal | completed
+  status         String       @default("pending_signal")
+  signalId       String?
+  sourceType     String?
+  sourceId       String?
+  /// JSON payload needed to recreate the signal if persistence failed mid-flight.
+  payload        String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  completedAt    DateTime?
+
+  @@unique([organizationId, dedupeKey])
+  @@index([organizationId, createdAt])
+  @@index([status, updatedAt])
+  @@map("momentum_award_claims")
+}
+
+/// Append-only audit of organization Momentum configuration changes.
+model MomentumConfigRevision {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  version        Int
+  /// Full JSON snapshot of MomentumConfig at this revision.
+  config         String
+  changedById    String?
+  changedBy      User?        @relation("MomentumConfigChangedBy", fields: [changedById], references: [id])
+  note           String?
+  createdAt      DateTime     @default(now())
+
+  @@unique([organizationId, version])
+  @@index([organizationId, createdAt])
+  @@map("momentum_config_revisions")
 }
 
 // ============================================
@@ -1701,11 +1752,13 @@ model Organization {
   subtasks              Subtask[]
   tasks                 Task[]
   notes                 Note[]
-  momentumSignals       MomentumSignal[]
+  momentumSignals         MomentumSignal[]
+  momentumAwardClaims     MomentumAwardClaim[]
+  momentumConfigRevisions MomentumConfigRevision[]
   dailyExecutionSnapshots DailyExecutionSnapshot[]
-  accessProfiles        AccessProfile[]
-  departmentMemberships DepartmentMembership[]
-  authorizationAudits   AuthorizationAudit[]
+  accessProfiles          AccessProfile[]
+  departmentMemberships   DepartmentMembership[]
+  authorizationAudits     AuthorizationAudit[]
 
   // PCS org registries & library
   pcsPlanningUnitTypes         PcsPlanningUnitType[]

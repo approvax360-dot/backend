@@ -1,7 +1,33 @@
 import { Response, Request } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import { buildMomentumSummary } from '../services/momentumService';
+import {
+  getDefaultMomentumConfig,
+  getMomentumConfig,
+  listMomentumConfigHistory,
+  MomentumConfigValidationError,
+  saveMomentumConfig,
+  validateMomentumConfigPatch,
+} from '../services/momentumConfigService';
+import { reconcilePendingAwardClaims } from '../services/momentumAwardService';
+import {
+  ActivityScope,
+  buildMomentumActivityReport,
+} from '../services/momentumActivityService';
 import prisma from '../database';
+
+function requireOrgAdmin(req: AuthRequest, res: Response): string | null {
+  const organizationId = req.user?.organizationId;
+  if (!organizationId) {
+    res.status(404).json({ error: 'Organization not found' });
+    return null;
+  }
+  if (req.user?.role !== 'admin' && !req.user?.isSuperAdmin) {
+    res.status(403).json({ error: 'Insufficient permissions' });
+    return null;
+  }
+  return organizationId;
+}
 
 export const getMyMomentumSummary = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -11,7 +37,11 @@ export const getMyMomentumSummary = async (req: AuthRequest, res: Response): Pro
       return;
     }
 
-    const summary = await buildMomentumSummary(userId);
+    const summary = await buildMomentumSummary(
+      userId,
+      30,
+      req.user?.organizationId ?? null
+    );
     res.json(summary);
   } catch (error: any) {
     console.error('[Momentum] Summary error:', error);
@@ -24,6 +54,14 @@ export const getMyMomentumSummary = async (req: AuthRequest, res: Response): Pro
         signalsByType: {},
         recentSignals: [],
         badges: [],
+        private: true,
+        scoringActive: false,
+        enabled: false,
+        engineVersion: 'legacy',
+        scores: { today: 0, week: 0, window: 0 },
+        categories: { delivery: 0, timeliness: 0, collaboration: 0, decisions: 0 },
+        trend: { dates: [], scores: [] },
+        teamInsights: null,
       });
       return;
     }
@@ -338,5 +376,194 @@ export const getMomentumHealth = async (req: Request, res: Response): Promise<vo
       error: 'Failed to run health check',
       details: process.env.NODE_ENV === 'development' ? error.message : undefined,
     });
+  }
+};
+
+/**
+ * GET /api/momentum/config
+ * Any authenticated org member may read scoring config (transparency).
+ */
+export const getOrganizationMomentumConfig = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const organizationId = req.user?.organizationId;
+    if (!organizationId) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+
+    const config = await getMomentumConfig(organizationId);
+    res.json({
+      config,
+      defaults: getDefaultMomentumConfig(),
+      // PR A: engine remains inactive until an admin explicitly enables v2 later.
+      scoringActive: config.enabled === true && config.engineVersion === 'v2',
+    });
+  } catch (error: any) {
+    console.error('[Momentum] Get config error:', error);
+    res.status(500).json({ error: 'Failed to load Momentum configuration' });
+  }
+};
+
+/**
+ * PUT /api/momentum/config
+ * Admin-only. Prospective only — never rewrites historical signals.
+ */
+export const updateOrganizationMomentumConfig = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const organizationId = requireOrgAdmin(req, res);
+    if (!organizationId) return;
+
+    const { note, ...rawPatch } = req.body ?? {};
+    // Never accept organizationId from the body — tenant comes from the session.
+    delete (rawPatch as any).organizationId;
+
+    const patch = validateMomentumConfigPatch(rawPatch);
+    const { config, version } = await saveMomentumConfig({
+      organizationId,
+      changedById: req.user!.userId,
+      note: typeof note === 'string' ? note : null,
+      patch,
+    });
+
+    res.json({
+      config,
+      version,
+      scoringActive: config.enabled === true && config.engineVersion === 'v2',
+      message: 'Configuration saved. Changes apply to future activity only.',
+    });
+  } catch (error: any) {
+    if (error instanceof MomentumConfigValidationError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    console.error('[Momentum] Update config error:', error);
+    res.status(500).json({ error: 'Failed to update Momentum configuration' });
+  }
+};
+
+/**
+ * POST /api/momentum/config/reset
+ * Admin-only. Writes a new revision with defaults.
+ */
+export const resetOrganizationMomentumConfig = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const organizationId = requireOrgAdmin(req, res);
+    if (!organizationId) return;
+
+    const { config, version } = await saveMomentumConfig({
+      organizationId,
+      changedById: req.user!.userId,
+      note: typeof req.body?.note === 'string' ? req.body.note : 'Reset to defaults',
+      reset: true,
+    });
+
+    res.json({
+      config,
+      version,
+      scoringActive: false,
+      message: 'Configuration reset to defaults. Changes apply to future activity only.',
+    });
+  } catch (error: any) {
+    console.error('[Momentum] Reset config error:', error);
+    res.status(500).json({ error: 'Failed to reset Momentum configuration' });
+  }
+};
+
+/**
+ * GET /api/momentum/config/history
+ * Admin-only revision audit trail.
+ */
+export const getOrganizationMomentumConfigHistory = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const organizationId = requireOrgAdmin(req, res);
+    if (!organizationId) return;
+
+    const limit = req.query.limit ? Number(req.query.limit) : 20;
+    const history = await listMomentumConfigHistory(organizationId, limit);
+    res.json({ history });
+  } catch (error: any) {
+    console.error('[Momentum] Config history error:', error);
+    res.status(500).json({ error: 'Failed to load Momentum configuration history' });
+  }
+};
+
+/**
+ * POST /api/momentum/awards/reconcile
+ * Admin-only recovery for pending_signal claims (claim without confirmed signal).
+ */
+export const reconcileMomentumAwards = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const organizationId = requireOrgAdmin(req, res);
+    if (!organizationId) return;
+
+    const result = await reconcilePendingAwardClaims({
+      organizationId,
+      olderThanMs: 0,
+      limit: 200,
+    });
+    res.json(result);
+  } catch (error: any) {
+    console.error('[Momentum] Award reconcile error:', error);
+    res.status(500).json({ error: 'Failed to reconcile Momentum awards' });
+  }
+};
+
+/**
+ * GET /api/momentum/activity
+ * Observable counts + all points (positive and negative) for a date range.
+ * Query: from, to, scope=me|org|user, userId (when scope=user)
+ */
+export const getMomentumActivity = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    const userId = req.user?.userId;
+    const organizationId = req.user?.organizationId;
+    if (!userId || !organizationId) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const scopeRaw = String(req.query.scope || 'me');
+    const scope = (['me', 'org', 'user'].includes(scopeRaw)
+      ? scopeRaw
+      : 'me') as ActivityScope;
+    const isAdmin = req.user?.role === 'admin' || Boolean(req.user?.isSuperAdmin);
+
+    const report = await buildMomentumActivityReport({
+      requesterUserId: userId,
+      organizationId,
+      scope,
+      targetUserId: typeof req.query.userId === 'string' ? req.query.userId : null,
+      from: typeof req.query.from === 'string' ? req.query.from : undefined,
+      to: typeof req.query.to === 'string' ? req.query.to : undefined,
+      isAdmin,
+    });
+
+    res.json(report);
+  } catch (error: any) {
+    const status = typeof error?.status === 'number' ? error.status : 500;
+    if (status >= 400 && status < 500) {
+      res.status(status).json({ error: error.message || 'Bad request' });
+      return;
+    }
+    console.error('[Momentum] Activity report error:', error);
+    res.status(500).json({ error: 'Failed to load Momentum activity' });
   }
 };

@@ -25,6 +25,7 @@
     "backfill:task-org": "ts-node src/scripts/backfillTaskOrganizationId.ts",
     "backfill:child-org": "ts-node src/scripts/backfillChildOrganizationId.ts",
     "bootstrap:access-rights": "ts-node src/scripts/bootstrapAccessRights.ts",
+    "create:indexes": "ts-node src/scripts/createPerformanceIndexes.ts",
     "validate:task-org": "ts-node src/scripts/validateTaskOrganizationId.ts",
     "validate:task-org:fast": "ts-node src/scripts/validateTaskOrganizationId.ts --fast",
     "shadow:task-org": "ts-node src/scripts/shadowReadTaskOrg.ts",

@@ -5,6 +5,8 @@ import {
   notifyTaskCompleted,
 } from './notificationService';
 import { recordMomentumSignal, MomentumSignalTypes } from './momentumService';
+import { isMomentumV2Active } from './momentumConfigService';
+import { onMomentumApprovalDecision } from './momentumEvents';
 
 /**
  * Match an approval template based on conditionJson
@@ -334,11 +336,28 @@ export const processTaskCompletion = async (
       // Require pre-existing manual approver entries
       const existingApprovers = await prisma.taskApprover.findMany({
         where: { taskId },
+        orderBy: { levelOrder: 'asc' },
       });
       if (existingApprovers.length === 0) {
         return { success: false, error: 'No manual approvers specified', approvers: [] };
       }
-      approvers = existingApprovers;
+      // A rejection keeps the chain but marks the acting approver rejected.
+      // Put that approver back in the queue so the next cycle can reach them.
+      const rejectedIds = existingApprovers
+        .filter((approver) => approver.status === 'rejected')
+        .map((approver) => approver.id);
+      if (rejectedIds.length > 0) {
+        await prisma.taskApprover.updateMany({
+          where: { id: { in: rejectedIds } },
+          data: { status: 'pending', actionAt: null },
+        });
+        approvers = await prisma.taskApprover.findMany({
+          where: { taskId },
+          orderBy: { levelOrder: 'asc' },
+        });
+      } else {
+        approvers = existingApprovers;
+      }
     } else if (task.approvalType === 'predefined') {
       // Match template and populate approvers
       if (!task.approvalTemplateId) {
@@ -464,19 +483,37 @@ export const processApproval = async (
     // the bulk of the latency. Run them after the response is sent.
     setImmediate(async () => {
       try {
-        await recordMomentumSignal({
-          userId: approverUserId,
-          signalType: MomentumSignalTypes.TASK_COMPLETED,
-          sourceType: 'task',
-          sourceId: taskId,
-        });
-
         const taskData = await prisma.task.findUnique({
           where: { id: taskId },
-          include: {
+          select: {
+            id: true,
+            title: true,
+            creatorId: true,
+            organizationId: true,
             creator: { select: { id: true, name: true } },
           },
         });
+
+        const orgId = taskData?.organizationId ?? null;
+        if (orgId && (await isMomentumV2Active(orgId))) {
+          await onMomentumApprovalDecision({
+            taskId,
+            organizationId: orgId,
+            approverUserId,
+            taskApproverId: currentApprover.id,
+            decisionKind: 'approved',
+            hasReason: true,
+            isFinalCompletion: true,
+          });
+        } else {
+          await recordMomentumSignal({
+            userId: approverUserId,
+            organizationId: orgId ?? null,
+            signalType: MomentumSignalTypes.TASK_COMPLETED,
+            sourceType: 'task',
+            sourceId: taskId,
+          });
+        }
 
         const approver = await prisma.user.findUnique({
           where: { id: approverUserId },
@@ -497,6 +534,29 @@ export const processApproval = async (
       }
     });
   } else {
+    // Intermediate approval — SLA only under v2
+    setImmediate(async () => {
+      try {
+        const taskOrg = await prisma.task.findUnique({
+          where: { id: taskId },
+          select: { organizationId: true },
+        });
+        if (taskOrg?.organizationId && (await isMomentumV2Active(taskOrg.organizationId))) {
+          await onMomentumApprovalDecision({
+            taskId,
+            organizationId: taskOrg.organizationId,
+            approverUserId,
+            taskApproverId: currentApprover.id,
+            decisionKind: 'approved',
+            hasReason: true,
+            isFinalCompletion: false,
+          });
+        }
+      } catch (error) {
+        console.error('[Momentum] Intermediate approval event failed:', error);
+      }
+    });
+
     // Notify next approver — fire-and-forget, deferred off the response path.
     setImmediate(async () => {
       try {
@@ -545,6 +605,7 @@ export const processRejection = async (
       id: true,
       assigneeId: true,
       creatorId: true,
+      approvalType: true,
       // Exclude subtasksReviewedAt - not needed for rejection processing
       approvers: true,
     },
@@ -581,7 +642,7 @@ export const processRejection = async (
   });
 
   if (rejectionType === 'reject') {
-    // REJECT: Clear all approvers, restart approval cycle
+    // REJECT: record the decision, then restart the approval cycle.
     await prisma.taskApprover.update({
       where: { id: currentApprover.id },
       data: {
@@ -590,10 +651,14 @@ export const processRejection = async (
       },
     });
 
-    // Clear all approvers so flow can restart when completed again
-    await prisma.taskApprover.deleteMany({
-      where: { taskId },
-    });
+    // 360 and predefined approvers are rebuilt on the next submission.
+    // Specific approvers are the configured chain itself — deleting them makes
+    // the task look like it has no approver and blocks the next submission.
+    if (task.approvalType !== 'specific') {
+      await prisma.taskApprover.deleteMany({
+        where: { taskId },
+      });
+    }
 
     // Update task - status should be 'rejected', not 'open'
     await prisma.task.update({
@@ -666,7 +731,7 @@ export const processRejection = async (
   try {
     const task = await prisma.task.findUnique({
       where: { id: taskId },
-      select: { title: true },
+      select: { title: true, organizationId: true },
     });
     
     const approver = await prisma.user.findUnique({
@@ -684,6 +749,21 @@ export const processRejection = async (
         rejectionReason,
         io
       );
+    }
+
+    // v2: SLA credit for a legitimate reject / suggest-changes decision
+    if (task?.organizationId && (await isMomentumV2Active(task.organizationId))) {
+      setImmediate(() => {
+        void onMomentumApprovalDecision({
+          taskId,
+          organizationId: task.organizationId,
+          approverUserId,
+          taskApproverId: currentApprover.id,
+          decisionKind: rejectionType === 'reject' ? 'rejected' : 'changes_requested',
+          hasReason: Boolean(rejectionReason && String(rejectionReason).trim()),
+          isFinalCompletion: false,
+        });
+      });
     }
   } catch (error) {
     console.error('Failed to send rejection notification:', error);

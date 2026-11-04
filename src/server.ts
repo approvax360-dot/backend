@@ -67,6 +67,7 @@ import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsSer
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
+import { reconcilePendingAwardClaims } from './services/momentumAwardService';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -442,7 +443,8 @@ app.get('/api', (req, res) => {
       },
       tasks: 'GET /api/tasks',
       dashboard: 'GET /api/dashboard',
-      momentum: 'GET /api/momentum/health (public), GET /api/momentum/me, GET /api/momentum/diagnostic',
+      momentum:
+        'GET /api/momentum/health (public), GET /api/momentum/me, GET /api/momentum/config, PUT /api/momentum/config (admin)',
     },
   });
 });
@@ -678,6 +680,23 @@ cron.schedule('15 0 * * *', async () => {
 });
 
 registerCalendarSyncCrons();
+
+// Recover stuck Momentum award claims (claim without confirmed signal).
+// Runs every 15 minutes; no-op when the claim collection is empty.
+cron.schedule('*/15 * * * *', async () => {
+  try {
+    const result = await reconcilePendingAwardClaims({ olderThanMs: 60_000, limit: 200 });
+    if (result.scanned > 0) {
+      console.log(
+        `[Cron] Momentum award reconcile — scanned ${result.scanned}, completed ${result.completed}, failed ${result.failed}`
+      );
+    }
+  } catch (error) {
+    console.error('[Cron] Momentum award reconcile error:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
 
 // ❌ DISABLED: Dev mode initialization removed
 // Recurring tasks should only be created by the cron job (runs daily at 2:00 AM UTC)

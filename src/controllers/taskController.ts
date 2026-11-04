@@ -49,6 +49,13 @@ import {
   recordMomentumSignal,
   MomentumSignalTypes,
 } from '../services/momentumService';
+import { isMomentumV2Active } from '../services/momentumConfigService';
+import {
+  onMomentumCommentAdded,
+  onMomentumFastAck,
+  onMomentumTaskCompleted,
+  onMomentumTaskCreated,
+} from '../services/momentumEvents';
 import {
   notifyTaskAssigned,
   notifyTaskForwarded,
@@ -558,23 +565,37 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       },
     });
 
-    await recordMomentumSignal({
-      userId: req.user!.userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.TASK_CREATED,
-      sourceType: 'task',
-      sourceId: task.id,
-      metadata: { approvalType },
-    });
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (orgId && (await isMomentumV2Active(orgId))) {
+        await onMomentumTaskCreated({
+          organizationId: orgId,
+          userId: req.user!.userId,
+          taskId: task.id,
+          description: task.description,
+          assigneeId: task.assigneeId,
+          dueDate: task.dueDate,
+        });
+      } else {
+        await recordMomentumSignal({
+          userId: req.user!.userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.TASK_CREATED,
+          sourceType: 'task',
+          sourceId: task.id,
+          metadata: { approvalType },
+        });
 
-    if (typeof description === 'string' && description.trim().length >= 40) {
-      await recordMomentumSignal({
-        userId: req.user!.userId,
-        organizationId: req.user?.organizationId ?? null,
-        signalType: MomentumSignalTypes.CLEAR_CREATION,
-        sourceType: 'task',
-        sourceId: task.id,
-      });
+        if (typeof description === 'string' && description.trim().length >= 40) {
+          await recordMomentumSignal({
+            userId: req.user!.userId,
+            organizationId: orgId,
+            signalType: MomentumSignalTypes.CLEAR_CREATION,
+            sourceType: 'task',
+            sourceId: task.id,
+          });
+        }
+      }
     }
 
     // If specific approval type, create manual approvers
@@ -1570,6 +1591,14 @@ export const adminOverrideApproval = async (req: AuthRequest, res: Response): Pr
           where: { id },
           data: { status: 'completed' },
         });
+        // Same completion choke point as approvalEngine (admin override path).
+        setImmediate(() => {
+          void onMomentumTaskCompleted({
+            taskId: id,
+            actingApproverUserId: req.user!.userId,
+            taskApproverId: approverId,
+          });
+        });
       }
     } else {
       // If rejected, update task status
@@ -1993,13 +2022,19 @@ export const forwardTask = async (req: AuthRequest, res: Response): Promise<void
       },
     });
 
-    await recordMomentumSignal({
-      userId: req.user!.userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.TASK_FORWARDED,
-      sourceType: 'task',
-      sourceId: id,
-    });
+    // v2: forwarding is weight 0 — do not award. Legacy path keeps historical behaviour.
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (!(orgId && (await isMomentumV2Active(orgId)))) {
+        await recordMomentumSignal({
+          userId: req.user!.userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.TASK_FORWARDED,
+          sourceType: 'task',
+          sourceId: id,
+        });
+      }
+    }
 
     // Create comment with instruction if provided
     if (instruction && instruction.trim()) {
@@ -2757,13 +2792,18 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
         },
       });
 
-      await recordMomentumSignal({
-        userId,
-        organizationId: req.user?.organizationId ?? null,
-        signalType: MomentumSignalTypes.TASK_RESUBMITTED,
-        sourceType: 'task',
-        sourceId: id,
-      });
+      {
+        const orgId = req.user?.organizationId ?? null;
+        if (!(orgId && (await isMomentumV2Active(orgId)))) {
+          await recordMomentumSignal({
+            userId,
+            organizationId: orgId,
+            signalType: MomentumSignalTypes.TASK_RESUBMITTED,
+            sourceType: 'task',
+            sourceId: id,
+          });
+        }
+      }
 
       const updatedTask = await prisma.task.findUnique({
         where: { id },
@@ -2807,16 +2847,24 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
       },
     });
 
-    // Create a single approver entry for the person who rejected
-    // This ensures resubmission goes back to the same person
-    await prisma.taskApprover.create({
-      data: {
-        taskId: id,
-        levelOrder: 1,
-        approverUserId: rejectedByUserId,
-        status: 'pending',
-      },
-    });
+    // Specific rejection keeps the configured chain and marks the actor rejected.
+    // Re-queue that person instead of inserting a second approver row.
+    if (rejectedBy) {
+      await prisma.taskApprover.update({
+        where: { id: rejectedBy.id },
+        data: { status: 'pending', actionAt: null },
+      });
+    } else {
+      // Older rejections deleted the approver rows. Restore the person who rejected.
+      await prisma.taskApprover.create({
+        data: {
+          taskId: id,
+          levelOrder: 1,
+          approverUserId: rejectedByUserId,
+          status: 'pending',
+        },
+      });
+    }
 
     // Get assignee information for activity log
     const assignee = await prisma.user.findUnique({
@@ -2842,13 +2890,18 @@ export const resubmitTask = async (req: AuthRequest, res: Response): Promise<voi
       },
     });
 
-    await recordMomentumSignal({
-      userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.TASK_RESUBMITTED,
-      sourceType: 'task',
-      sourceId: id,
-    });
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (!(orgId && (await isMomentumV2Active(orgId)))) {
+        await recordMomentumSignal({
+          userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.TASK_RESUBMITTED,
+          sourceType: 'task',
+          sourceId: id,
+        });
+      }
+    }
 
     const updatedTask = await prisma.task.findUnique({
       where: { id },
@@ -3860,16 +3913,27 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
       }
 
       if (status === 'in_progress') {
-        const createdAt = new Date(task.createdAt);
-        const hoursSinceCreation = (Date.now() - createdAt.getTime()) / (1000 * 60 * 60);
-        if (!Number.isNaN(hoursSinceCreation) && hoursSinceCreation <= 24) {
-          await recordMomentumSignal({
+        const orgId = req.user?.organizationId ?? null;
+        if (orgId && (await isMomentumV2Active(orgId))) {
+          await onMomentumFastAck({
+            organizationId: orgId,
             userId: req.user!.userId,
-            organizationId: req.user?.organizationId ?? null,
-            signalType: MomentumSignalTypes.FAST_ACK,
-            sourceType: 'task',
-            sourceId: id,
+            taskId: id,
+            assigneeId: task.assigneeId,
+            assignedAt: new Date(task.createdAt),
           });
+        } else {
+          const hoursSinceCreation =
+            (Date.now() - new Date(task.createdAt).getTime()) / (1000 * 60 * 60);
+          if (!Number.isNaN(hoursSinceCreation) && hoursSinceCreation <= 24) {
+            await recordMomentumSignal({
+              userId: req.user!.userId,
+              organizationId: orgId,
+              signalType: MomentumSignalTypes.FAST_ACK,
+              sourceType: 'task',
+              sourceId: id,
+            });
+          }
         }
       }
 
@@ -3992,14 +4056,29 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
       },
     }) as any;
 
-    await recordMomentumSignal({
-      userId: req.user!.userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.COMMENT_ADDED,
-      sourceType: 'task',
-      sourceId: id,
-      metadata: { length: content.length },
-    });
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (orgId && (await isMomentumV2Active(orgId))) {
+        await onMomentumCommentAdded({
+          organizationId: orgId,
+          userId: req.user!.userId,
+          taskId: id,
+          commentId: comment.id,
+          content,
+          creatorId: task.creatorId,
+          assigneeId: task.assigneeId,
+        });
+      } else {
+        await recordMomentumSignal({
+          userId: req.user!.userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.COMMENT_ADDED,
+          sourceType: 'task',
+          sourceId: id,
+          metadata: { length: content.length },
+        });
+      }
+    }
 
     // Send notifications to task creator and assignee (if not the commenter)
     try {
@@ -5536,13 +5615,18 @@ export const requestDueDateChange = async (req: AuthRequest, res: Response): Pro
       },
     });
 
-    await recordMomentumSignal({
-      userId: req.user!.userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.DUE_DATE_REQUESTED,
-      sourceType: 'task',
-      sourceId: id,
-    });
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (!(orgId && (await isMomentumV2Active(orgId)))) {
+        await recordMomentumSignal({
+          userId: req.user!.userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.DUE_DATE_REQUESTED,
+          sourceType: 'task',
+          sourceId: id,
+        });
+      }
+    }
 
     // Notify creator
     const io = req.app.get('io');
@@ -5733,13 +5817,18 @@ export const approveDueDateChangeRequest = async (req: AuthRequest, res: Respons
       },
     });
 
-    await recordMomentumSignal({
-      userId: req.user!.userId,
-      organizationId: req.user?.organizationId ?? null,
-      signalType: MomentumSignalTypes.DUE_DATE_APPROVED,
-      sourceType: 'task',
-      sourceId: id,
-    });
+    {
+      const orgId = req.user?.organizationId ?? null;
+      if (!(orgId && (await isMomentumV2Active(orgId)))) {
+        await recordMomentumSignal({
+          userId: req.user!.userId,
+          organizationId: orgId,
+          signalType: MomentumSignalTypes.DUE_DATE_APPROVED,
+          sourceType: 'task',
+          sourceId: id,
+        });
+      }
+    }
 
     // Notify requester
     const io = req.app.get('io');
@@ -6050,10 +6139,14 @@ export const getTasksNeedingApprovalManagement = async (req: AuthRequest, res: R
       baseWhere.AND.push(orgTaskFilter);
     }
     
-    // Get tasks with no approvers
+    // Rejected tasks are waiting on the assignee, not on a missing approver.
     const tasksWithoutApprovers = await prisma.task.findMany({
       where: {
         ...baseWhere,
+        status: includeCompleted === 'true'
+          ? { notIn: ['rejected', 'changes_requested'] }
+          : { notIn: ['completed', 'rejected', 'changes_requested'] },
+        requiresResubmission: false,
         approvers: { none: {} },
       },
       include: {

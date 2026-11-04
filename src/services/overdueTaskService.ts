@@ -1,5 +1,6 @@
 import prisma from '../database';
 import { notifyTaskOverdue } from './notificationService';
+import { onMomentumTaskOverdue } from './momentumEvents';
 
 /**
  * Reset overdue status for tasks that have been extended
@@ -215,6 +216,15 @@ export const updateOverdueTasks = async (io?: any): Promise<number> => {
         // If TaskActivity fails, just log it
         console.log(`Could not create activity log for task ${task.id}:`, error);
       }
+
+      // Momentum v2: one-time overdue penalty only when attribution is reliable
+      const statusBeforeOverdue = task.status;
+      setImmediate(() => {
+        void onMomentumTaskOverdue({
+          taskId: task.id,
+          statusBeforeOverdue,
+        });
+      });
 
       // Send notification to assignee if exists
       // Note: We only need assigneeId for notification, assignee relation is optional
