@@ -2,6 +2,10 @@ import prisma from '../database';
 import { isNextApprover } from '../utils/approvalUtils';
 
 export async function buildWaitingOnItems(userId: string) {
+    // A rejected task is waiting on its assignee (to resubmit). When the viewer is that
+    // assignee, it belongs in their Resubmission bucket, not in their own Waiting On.
+    const isOwnRejectedTask = (task: { status: string; assigneeId?: string | null }) =>
+      task.status === 'rejected' && task.assigneeId === userId;
 
     // Find all task nodes where current user forwarded tasks to others
     // This includes tasks even if they were forwarded again by admin or others
@@ -33,7 +37,7 @@ export async function buildWaitingOnItems(userId: string) {
       where: {
         creatorId: userId,
         assigneeId: { not: null },
-        status: { notIn: ['completed', 'rejected'] }, // Allow pending_approval so creators can see their tasks
+        status: { not: 'completed' }, // Allow pending_approval and rejected so creators can see their tasks
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -63,6 +67,7 @@ export async function buildWaitingOnItems(userId: string) {
     // Filter out tasks that have nodes (forwarded tasks) - BUT keep them if user is creator
     // This allows creators to see tasks even if assignee forwarded them
     const assignedTasks = allAssignedTasks.filter(task => {
+      if (isOwnRejectedTask(task)) return false;
       // If task has nodes, only exclude if user is NOT the creator
       // If user is creator, include it so they can see tasks forwarded by assignee
       if (taskIdsWithNodes.has(task.id)) {
@@ -77,7 +82,7 @@ export async function buildWaitingOnItems(userId: string) {
     const allTasksCreatedByUser = await prisma.task.findMany({
       where: {
         creatorId: userId,
-        status: { notIn: ['completed', 'rejected'] },
+        status: { not: 'completed' },
       },
       select: {
         id: true,
@@ -103,7 +108,7 @@ export async function buildWaitingOnItems(userId: string) {
       where: {
         creatorId: userId,
         id: { in: Array.from(taskIdsCreatedByUserWithNodes) }, // All tasks created by user that have nodes
-        status: { notIn: ['completed', 'rejected'] },
+        status: { not: 'completed' },
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -183,16 +188,21 @@ export async function buildWaitingOnItems(userId: string) {
       }
     });
 
-    // Filter to only include tasks that are still active (not completed or rejected)
+    // Filter to only include tasks that are still active (not completed). Rejected tasks stay
+    // visible: whoever rejected (or forwarded) is waiting on the assignee to resubmit.
     // IMPORTANT: Don't filter by current assignee - user should see tasks they forwarded
     // even if admin forwarded it to someone else, because ultimately X needs to review
     // Include pending_approval tasks if user is the creator (so creators can oversee their tasks)
     const waitingOnItemsFromForwarded = forwardedNodes
       .filter((node) => {
         const status = node.task.status;
-        // Exclude only completed and rejected
+        // Exclude only completed
         // Include pending_approval if user is the creator (for oversight)
-        if (status === 'completed' || status === 'rejected') {
+        if (status === 'completed') {
+          return false;
+        }
+        // A rejected task is with its assignee for resubmission; not "waiting on" for them
+        if (isOwnRejectedTask(node.task)) {
           return false;
         }
         // If pending_approval, only include if user is the creator
@@ -218,7 +228,11 @@ export async function buildWaitingOnItems(userId: string) {
           createdAt: node.task.createdAt,
         },
         forwardedAt: node.forwardedAt,
-        toUser: node.toUser,
+        // A rejected task is waiting on whoever it was sent back to (the current assignee)
+        toUser:
+          node.task.status === 'rejected' && node.task.assignee
+            ? node.task.assignee
+            : node.toUser,
       }));
 
     // Map assigned tasks to waiting-on format
@@ -241,7 +255,9 @@ export async function buildWaitingOnItems(userId: string) {
     }));
 
     // Map tasks created by user that were forwarded by someone else (like assignee)
-    const waitingOnItemsFromForwardedByOthers = tasksCreatedByUserWithNodes.map((task) => {
+    const waitingOnItemsFromForwardedByOthers = tasksCreatedByUserWithNodes
+      .filter((task) => !isOwnRejectedTask(task))
+      .map((task) => {
       const latestNode = task.nodes?.[0]; // Most recent forward
       return {
         id: `forwarded-by-other-${task.id}`,
@@ -258,7 +274,11 @@ export async function buildWaitingOnItems(userId: string) {
           createdAt: task.createdAt,
         },
         forwardedAt: latestNode?.forwardedAt || task.updatedAt || task.createdAt,
-        toUser: latestNode?.toUser || task.assignee, // Show who it was forwarded to
+        // A rejected task is waiting on whoever it was sent back to (the assignee)
+        toUser:
+          task.status === 'rejected'
+            ? task.assignee || latestNode?.toUser
+            : latestNode?.toUser || task.assignee, // Show who it was forwarded to
         forwardedBy: latestNode?.fromUser, // Show who forwarded it
       };
     });

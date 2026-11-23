@@ -8,7 +8,13 @@ const mockNoteItemFindFirst = jest.fn();
 const mockNoteItemCreate = jest.fn();
 const mockNoteItemUpdate = jest.fn();
 const mockNoteItemDeleteMany = jest.fn();
+const mockNotePermissionFindUnique = jest.fn();
+const mockNotePermissionFindMany = jest.fn();
+const mockNotePermissionUpsert = jest.fn();
+const mockNotePermissionDelete = jest.fn();
+const mockNotePermissionDeleteMany = jest.fn();
 const mockTaskFindUnique = jest.fn();
+const mockUserFindUnique = jest.fn();
 
 jest.mock('../../database', () => ({
   __esModule: true,
@@ -27,8 +33,18 @@ jest.mock('../../database', () => ({
       update: (...args: unknown[]) => mockNoteItemUpdate(...args),
       deleteMany: (...args: unknown[]) => mockNoteItemDeleteMany(...args),
     },
+    notePermission: {
+      findUnique: (...args: unknown[]) => mockNotePermissionFindUnique(...args),
+      findMany: (...args: unknown[]) => mockNotePermissionFindMany(...args),
+      upsert: (...args: unknown[]) => mockNotePermissionUpsert(...args),
+      delete: (...args: unknown[]) => mockNotePermissionDelete(...args),
+      deleteMany: (...args: unknown[]) => mockNotePermissionDeleteMany(...args),
+    },
     task: {
       findUnique: (...args: unknown[]) => mockTaskFindUnique(...args),
+    },
+    user: {
+      findUnique: (...args: unknown[]) => mockUserFindUnique(...args),
     },
   },
 }));
@@ -57,20 +73,52 @@ describe('notesController', () => {
     req.body = {};
   });
 
-  it('lists notes for the current user and organization', async () => {
-    mockNoteFindMany.mockResolvedValue([{ id: 'n1', title: 'Site notes' }]);
+  it('lists owned and shared notes for the current organization', async () => {
+    mockNoteFindMany.mockResolvedValue([
+      {
+        id: 'n1',
+        title: 'Site notes',
+        createdById: 'user-1',
+        permissions: [],
+      },
+      {
+        id: 'n2',
+        title: 'Shared note',
+        createdById: 'user-2',
+        permissions: [{ role: 'viewer' }],
+      },
+    ]);
     const res = mockRes();
     await listNotes(req, res);
     expect(mockNoteFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { createdById: 'user-1', organizationId: 'org-1' },
+        where: {
+          organizationId: 'org-1',
+          OR: [
+            { createdById: 'user-1' },
+            { permissions: { some: { userId: 'user-1' } } },
+          ],
+        },
       }),
     );
-    expect(res.json).toHaveBeenCalledWith([{ id: 'n1', title: 'Site notes' }]);
+    expect(res.json).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: 'n1',
+        accessRole: 'owner',
+        isOwner: true,
+        canEdit: true,
+      }),
+      expect.objectContaining({
+        id: 'n2',
+        accessRole: 'viewer',
+        isOwner: false,
+        canEdit: false,
+      }),
+    ]);
   });
 
   it('creates a note with a blank text line and no extra configuration', async () => {
-    const created = { id: 'n1', title: '', items: [{ type: 'text', text: '' }] };
+    const created = { id: 'n1', title: '', createdById: 'user-1', items: [{ type: 'text', text: '' }] };
     mockNoteCreate.mockResolvedValue(created);
     const res = mockRes();
     await createNote(req, res);
@@ -83,16 +131,30 @@ describe('notesController', () => {
       }),
     );
     expect(res.status).toHaveBeenCalledWith(201);
-    expect(res.json).toHaveBeenCalledWith(created);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'n1',
+        accessRole: 'owner',
+        isOwner: true,
+        canEdit: true,
+      }),
+    );
   });
 
   it('links a converted task onto the original note item', async () => {
     req.params = { id: 'n1', itemId: 'i1' };
     req.body = { taskId: 't1' };
     mockNoteFindFirst
-      .mockResolvedValueOnce({ id: 'n1' })
       .mockResolvedValueOnce({
         id: 'n1',
+        createdById: 'user-1',
+        organizationId: 'org-1',
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        id: 'n1',
+        createdById: 'user-1',
+        organizationId: 'org-1',
         items: [{ id: 'i1', taskId: 't1' }],
       });
     mockNoteItemFindFirst.mockResolvedValue({

@@ -494,7 +494,15 @@ export const processApproval = async (
           },
         });
 
-        const orgId = taskData?.organizationId ?? null;
+        const approver = await prisma.user.findUnique({
+          where: { id: approverUserId },
+          select: { name: true, organizationId: true },
+        });
+
+        // Prefer task tenant; fall back to approver org so legacy signals are never unscoped.
+        const orgId =
+          taskData?.organizationId ?? approver?.organizationId ?? null;
+
         if (orgId && (await isMomentumV2Active(orgId))) {
           await onMomentumApprovalDecision({
             taskId,
@@ -508,17 +516,12 @@ export const processApproval = async (
         } else {
           await recordMomentumSignal({
             userId: approverUserId,
-            organizationId: orgId ?? null,
+            organizationId: orgId,
             signalType: MomentumSignalTypes.TASK_COMPLETED,
             sourceType: 'task',
             sourceId: taskId,
           });
         }
-
-        const approver = await prisma.user.findUnique({
-          where: { id: approverUserId },
-          select: { name: true },
-        });
 
         if (taskData && taskData.creator) {
           await notifyTaskCompleted(

@@ -138,8 +138,10 @@ model User {
   calendarEventLinks  CalendarEventLink[]
 
   // Notes
-  createdNotes     Note[]     @relation("NoteCreator")
-  assignedNoteItems NoteItem[] @relation("NoteItemAssignee")
+  createdNotes          Note[]           @relation("NoteCreator")
+  assignedNoteItems     NoteItem[]       @relation("NoteItemAssignee")
+  notePermissions       NotePermission[] @relation("NotePermissionUser")
+  grantedNotePermissions NotePermission[] @relation("NotePermissionGrantedBy")
 
   @@map("users")
 }
@@ -1050,12 +1052,30 @@ model Note {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
-  items NoteItem[]
+  items       NoteItem[]
+  permissions NotePermission[]
 
   @@index([createdById])
   @@index([organizationId])
   @@index([createdById, updatedAt])
   @@map("notes")
+}
+
+model NotePermission {
+  id            String   @id @default(uuid()) @map("_id")
+  noteId        String
+  note          Note     @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User     @relation("NotePermissionUser", fields: [userId], references: [id], onDelete: Cascade)
+  role          String // 'viewer' | 'editor'
+  grantedBy     String?
+  grantedByUser User?    @relation("NotePermissionGrantedBy", fields: [grantedBy], references: [id], onDelete: SetNull)
+  grantedAt     DateTime @default(now())
+
+  @@unique([noteId, userId])
+  @@index([noteId])
+  @@index([userId])
+  @@map("note_permissions")
 }
 
 model NoteItem {

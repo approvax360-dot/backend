@@ -3,6 +3,8 @@ import { randomUUID } from 'crypto';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 
+type NoteAccessRole = 'owner' | 'viewer' | 'editor';
+
 const ITEM_INCLUDE = {
   assignee: { select: { id: true, name: true, email: true } },
   task: { select: { id: true, title: true, status: true } },
@@ -13,6 +15,7 @@ const NOTE_INCLUDE = {
     orderBy: { position: 'asc' as const },
     include: ITEM_INCLUDE,
   },
+  createdBy: { select: { id: true, name: true, email: true } },
 };
 
 const PREVIEW_INCLUDE = {
@@ -25,7 +28,15 @@ const PREVIEW_INCLUDE = {
       completed: true,
     },
   },
+  createdBy: { select: { id: true, name: true, email: true } },
 };
+
+const PERMISSION_INCLUDE = {
+  user: { select: { id: true, name: true, email: true } },
+  grantedByUser: { select: { id: true, name: true, email: true } },
+} as const;
+
+const VALID_SHARE_ROLES = new Set(['viewer', 'editor']);
 
 const parseUtcDate = (value: unknown): Date | null => {
   if (value === null || value === undefined || value === '') return null;
@@ -45,21 +56,73 @@ const parseUtcDate = (value: unknown): Date | null => {
   }
 };
 
-const noteOwnerWhere = (req: AuthRequest) => {
-  const where: { createdById: string; organizationId?: string } = {
-    createdById: req.user!.userId,
-  };
+const orgScopedNoteFilter = (req: AuthRequest) => {
   if (req.user?.organizationId) {
-    where.organizationId = req.user.organizationId;
+    return { organizationId: req.user.organizationId };
   }
-  return where;
+  return {};
 };
 
-const loadOwnedNote = async (req: AuthRequest, id: string) => {
-  return prisma.note.findFirst({
-    where: { id, ...noteOwnerWhere(req) },
+const noteAccessWhere = (req: AuthRequest) => {
+  const userId = req.user!.userId;
+  return {
+    ...orgScopedNoteFilter(req),
+    OR: [
+      { createdById: userId },
+      { permissions: { some: { userId } } },
+    ],
+  };
+};
+
+const withAccessMeta = <T extends { createdById: string; id: string }>(
+  note: T,
+  accessRole: NoteAccessRole,
+) => ({
+  ...note,
+  accessRole,
+  isOwner: accessRole === 'owner',
+  canEdit: accessRole === 'owner' || accessRole === 'editor',
+});
+
+const resolveAccessRole = async (
+  req: AuthRequest,
+  note: { id: string; createdById: string; organizationId?: string | null },
+): Promise<NoteAccessRole | null> => {
+  if (note.createdById === req.user!.userId) return 'owner';
+
+  if (
+    req.user?.organizationId &&
+    note.organizationId &&
+    note.organizationId !== req.user.organizationId
+  ) {
+    return null;
+  }
+
+  const permission = await prisma.notePermission.findUnique({
+    where: {
+      noteId_userId: {
+        noteId: note.id,
+        userId: req.user!.userId,
+      },
+    },
+    select: { role: true },
+  });
+
+  if (!permission) return null;
+  return permission.role === 'editor' ? 'editor' : 'viewer';
+};
+
+const loadAccessibleNote = async (req: AuthRequest, id: string) => {
+  const note = await prisma.note.findFirst({
+    where: { id, ...noteAccessWhere(req) },
     include: NOTE_INCLUDE,
   });
+  if (!note) return null;
+
+  const accessRole = await resolveAccessRole(req, note);
+  if (!accessRole) return null;
+
+  return withAccessMeta(note, accessRole);
 };
 
 type IncomingItem = {
@@ -135,14 +198,50 @@ const syncItems = async (noteId: string, incoming: IncomingItem[]) => {
   }
 };
 
+const assertSameOrganizationUser = async (
+  req: AuthRequest,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, organizationId: true, active: true },
+  });
+  if (!user || user.active === false) {
+    return { ok: false, status: 404, error: `User ${userId} not found` };
+  }
+  if (req.user?.organizationId && user.organizationId !== req.user.organizationId) {
+    return { ok: false, status: 403, error: 'Can only share notes within your organization' };
+  }
+  return { ok: true };
+};
+
 export const listNotes = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const userId = req.user!.userId;
     const notes = await prisma.note.findMany({
-      where: noteOwnerWhere(req),
-      include: PREVIEW_INCLUDE,
+      where: noteAccessWhere(req),
+      include: {
+        ...PREVIEW_INCLUDE,
+        permissions: {
+          where: { userId },
+          select: { role: true },
+        },
+      },
       orderBy: { updatedAt: 'desc' },
     });
-    res.json(notes);
+
+    res.json(
+      notes.map((note) => {
+        const accessRole: NoteAccessRole =
+          note.createdById === userId
+            ? 'owner'
+            : note.permissions[0]?.role === 'editor'
+              ? 'editor'
+              : 'viewer';
+        const { permissions: _permissions, ...rest } = note;
+        return withAccessMeta(rest, accessRole);
+      }),
+    );
   } catch (error) {
     console.error('Failed to list notes', error);
     res.status(500).json({ error: 'Failed to load notes' });
@@ -151,7 +250,7 @@ export const listNotes = async (req: AuthRequest, res: Response): Promise<void> 
 
 export const getNote = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const note = await loadOwnedNote(req, req.params.id);
+    const note = await loadAccessibleNote(req, req.params.id);
     if (!note) {
       res.status(404).json({ error: 'Note not found' });
       return;
@@ -181,7 +280,7 @@ export const createNote = async (req: AuthRequest, res: Response): Promise<void>
       },
       include: NOTE_INCLUDE,
     });
-    res.status(201).json(note);
+    res.status(201).json(withAccessMeta(note, 'owner'));
   } catch (error) {
     console.error('Failed to create note', error);
     res.status(500).json({ error: 'Failed to create note' });
@@ -190,9 +289,13 @@ export const createNote = async (req: AuthRequest, res: Response): Promise<void>
 
 export const updateNote = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const existing = await loadOwnedNote(req, req.params.id);
+    const existing = await loadAccessibleNote(req, req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+    if (!existing.canEdit) {
+      res.status(403).json({ error: 'You have view-only access to this note' });
       return;
     }
 
@@ -211,7 +314,7 @@ export const updateNote = async (req: AuthRequest, res: Response): Promise<void>
       include: NOTE_INCLUDE,
     });
 
-    res.json(note);
+    res.json(withAccessMeta(note, existing.accessRole));
   } catch (error) {
     console.error('Failed to update note', error);
     res.status(500).json({ error: 'Failed to update note' });
@@ -221,7 +324,11 @@ export const updateNote = async (req: AuthRequest, res: Response): Promise<void>
 export const deleteNote = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const existing = await prisma.note.findFirst({
-      where: { id: req.params.id, ...noteOwnerWhere(req) },
+      where: {
+        id: req.params.id,
+        createdById: req.user!.userId,
+        ...orgScopedNoteFilter(req),
+      },
       select: { id: true },
     });
     if (!existing) {
@@ -229,6 +336,7 @@ export const deleteNote = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
+    await prisma.notePermission.deleteMany({ where: { noteId: existing.id } });
     await prisma.noteItem.deleteMany({ where: { noteId: existing.id } });
     await prisma.note.delete({ where: { id: existing.id } });
     res.json({ success: true });
@@ -240,17 +348,18 @@ export const deleteNote = async (req: AuthRequest, res: Response): Promise<void>
 
 export const updateNoteItem = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const note = await prisma.note.findFirst({
-      where: { id: req.params.id, ...noteOwnerWhere(req) },
-      select: { id: true },
-    });
-    if (!note) {
+    const accessible = await loadAccessibleNote(req, req.params.id);
+    if (!accessible) {
       res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+    if (!accessible.canEdit) {
+      res.status(403).json({ error: 'You have view-only access to this note' });
       return;
     }
 
     const item = await prisma.noteItem.findFirst({
-      where: { id: req.params.itemId, noteId: note.id },
+      where: { id: req.params.itemId, noteId: accessible.id },
     });
     if (!item) {
       res.status(404).json({ error: 'Note item not found' });
@@ -295,14 +404,159 @@ export const updateNoteItem = async (req: AuthRequest, res: Response): Promise<v
     });
 
     await prisma.note.update({
-      where: { id: note.id },
+      where: { id: accessible.id },
       data: { updatedAt: new Date() },
     });
 
-    const updated = await loadOwnedNote(req, note.id);
+    const updated = await loadAccessibleNote(req, accessible.id);
     res.json(updated);
   } catch (error) {
     console.error('Failed to update note item', error);
     res.status(500).json({ error: 'Failed to update note item' });
+  }
+};
+
+export const listNoteShares = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const note = await prisma.note.findFirst({
+      where: { id: req.params.id, ...noteAccessWhere(req) },
+      select: { id: true, createdById: true, organizationId: true },
+    });
+    if (!note) {
+      res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+
+    const accessRole = await resolveAccessRole(req, note);
+    if (!accessRole) {
+      res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+
+    const permissions = await prisma.notePermission.findMany({
+      where: { noteId: note.id },
+      include: PERMISSION_INCLUDE,
+      orderBy: { grantedAt: 'asc' },
+    });
+
+    res.json({
+      noteId: note.id,
+      isOwner: accessRole === 'owner',
+      permissions,
+    });
+  } catch (error) {
+    console.error('Failed to list note shares', error);
+    res.status(500).json({ error: 'Failed to load note shares' });
+  }
+};
+
+export const shareNote = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const note = await prisma.note.findFirst({
+      where: {
+        id: req.params.id,
+        createdById: req.user!.userId,
+        ...orgScopedNoteFilter(req),
+      },
+      select: { id: true, createdById: true, organizationId: true, title: true },
+    });
+    if (!note) {
+      res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+
+    const { userIds, role } = req.body as { userIds?: string | string[]; role?: string };
+    if (!userIds || !role) {
+      res.status(400).json({ error: 'User IDs and role are required' });
+      return;
+    }
+    if (!VALID_SHARE_ROLES.has(role)) {
+      res.status(400).json({ error: 'Invalid role. Must be viewer or editor' });
+      return;
+    }
+
+    const userIdArray = Array.isArray(userIds) ? userIds : [userIds];
+    if (userIdArray.length === 0) {
+      res.status(400).json({ error: 'Select at least one person' });
+      return;
+    }
+
+    const permissions = [];
+    for (const userId of userIdArray) {
+      if (userId === req.user!.userId) continue;
+
+      const orgCheck = await assertSameOrganizationUser(req, userId);
+      if (!orgCheck.ok) {
+        res.status(orgCheck.status).json({ error: orgCheck.error });
+        return;
+      }
+
+      const permission = await prisma.notePermission.upsert({
+        where: {
+          noteId_userId: {
+            noteId: note.id,
+            userId,
+          },
+        },
+        update: {
+          role,
+          grantedBy: req.user!.userId,
+          grantedAt: new Date(),
+        },
+        create: {
+          noteId: note.id,
+          userId,
+          role,
+          grantedBy: req.user!.userId,
+        },
+        include: PERMISSION_INCLUDE,
+      });
+      permissions.push(permission);
+    }
+
+    res.status(201).json({ permissions });
+  } catch (error: any) {
+    console.error('Failed to share note', error);
+    res.status(500).json({ error: error.message || 'Failed to share note' });
+  }
+};
+
+export const revokeNoteShare = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const note = await prisma.note.findFirst({
+      where: {
+        id: req.params.id,
+        createdById: req.user!.userId,
+        ...orgScopedNoteFilter(req),
+      },
+      select: { id: true },
+    });
+    if (!note) {
+      res.status(404).json({ error: 'Note not found' });
+      return;
+    }
+
+    const { userId } = req.params;
+    const existing = await prisma.notePermission.findUnique({
+      where: {
+        noteId_userId: {
+          noteId: note.id,
+          userId,
+        },
+      },
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Share not found' });
+      return;
+    }
+
+    await prisma.notePermission.delete({
+      where: { id: existing.id },
+    });
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Failed to revoke note share', error);
+    res.status(500).json({ error: 'Failed to revoke share' });
   }
 };

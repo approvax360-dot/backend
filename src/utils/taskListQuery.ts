@@ -67,7 +67,14 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
       where.assigneeId = assigneeId;
     }
   }
-  if (creatorId) where.creatorId = creatorId;
+  if (creatorId) {
+    if (Array.isArray(creatorId)) {
+      const ids = creatorId.map(String).filter(Boolean);
+      if (ids.length > 0) where.creatorId = { in: ids };
+    } else {
+      where.creatorId = creatorId;
+    }
+  }
   if (projectId) where.projectId = projectId;
   if (folderId) where.folderId = folderId;
   if (departmentId) {
@@ -92,12 +99,17 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
         requestedAssigneeIds = [String(assigneeId)];
       }
     }
-    const requestedCreatorId = creatorId ? String(creatorId) : null;
+    let requestedCreatorIds: string[] = [];
+    if (creatorId) {
+      requestedCreatorIds = Array.isArray(creatorId)
+        ? creatorId.map((c) => String(c)).filter(Boolean)
+        : [String(creatorId)];
+    }
 
     const viewingSomeoneElseAsAssignee =
       requestedAssigneeIds.length > 0 && !requestedAssigneeIds.every((id) => id === myId);
     const viewingSomeoneElseAsCreator =
-      requestedCreatorId !== null && requestedCreatorId !== myId;
+      requestedCreatorIds.length > 0 && !requestedCreatorIds.every((id) => id === myId);
 
     if (!viewingSomeoneElseAsAssignee && !viewingSomeoneElseAsCreator) {
       delete where.creatorId;
