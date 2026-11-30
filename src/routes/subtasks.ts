@@ -8,6 +8,8 @@ import {
   addDependency,
   removeDependency,
   addComment,
+  updateComment,
+  deleteComment,
   getMySubtasks,
   reorderSubtasks,
   getCriticalPath,
@@ -74,6 +76,8 @@ router.delete('/:id/dependencies/:dependencyId', removeDependency);
 
 // Comments
 router.post('/:id/comments', addComment);
+router.put('/:id/comments/:commentId', updateComment);
+router.delete('/:id/comments/:commentId', deleteComment);
 
 // Checklist
 router.post('/:subtaskId/checklist', createChecklistItem);

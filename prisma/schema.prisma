@@ -469,8 +469,9 @@ model SubtaskComment {
   // Mentions (future: @username notifications)
   mentions String? // JSON array of user IDs
 
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  editedAt  DateTime? // Set when the author edits the comment
 
   @@index([subtaskId])
   @@index([userId])
@@ -678,6 +679,7 @@ model Comment {
   mentionedUserIds String?
   organizationId   String?
   createdAt        DateTime @default(now())
+  editedAt         DateTime? // Set when the author edits the comment
 
   @@index([organizationId])
   @@index([taskId, createdAt])

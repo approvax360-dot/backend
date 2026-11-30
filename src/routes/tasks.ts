@@ -18,6 +18,8 @@ import {
   getApprovalBucket,
   getTaskCounts,
   addComment,
+  updateComment,
+  deleteComment,
   getResubmissionTasks,
   resubmitTask,
   getTaskTimeline,
@@ -180,6 +182,8 @@ router.post('/:id/reject', ...tenantPipeline, rejectTask);
 router.post('/:id/resubmit', resubmitTask);
 router.post('/:id/duplicate', duplicateTask);
 router.post('/:id/comments', addComment);
+router.put('/:id/comments/:commentId', updateComment);
+router.delete('/:id/comments/:commentId', deleteComment);
 router.post('/:id/comments/mentions', notifyMentions);
 router.post('/:id/acknowledge-reminder', acknowledgeReminder);
 router.put('/:id/reminder-settings', updateReminderSettings);

@@ -1491,6 +1491,70 @@ export const addComment = async (req: AuthRequest, res: Response) => {
 };
 
 // ============================================
+// EDIT / DELETE OWN COMMENT
+// ============================================
+// Load a subtask comment and confirm the current user authored it.
+const loadOwnSubtaskComment = async (req: AuthRequest, res: Response) => {
+  const { id, commentId } = req.params;
+  const userId = req.user!.userId;
+
+  const comment = await prisma.subtaskComment.findUnique({ where: { id: commentId } });
+
+  if (!comment || comment.subtaskId !== id) {
+    res.status(404).json({ error: 'Comment not found' });
+    return null;
+  }
+
+  if (comment.userId !== userId) {
+    res.status(403).json({ error: 'You can only modify your own comments' });
+    return null;
+  }
+
+  return comment;
+};
+
+export const updateComment = async (req: AuthRequest, res: Response) => {
+  try {
+    const { content } = req.body;
+
+    if (typeof content !== 'string' || content.trim() === '') {
+      res.status(400).json({ error: 'Comment content is required' });
+      return;
+    }
+
+    const existing = await loadOwnSubtaskComment(req, res);
+    if (!existing) return;
+
+    const updated = await prisma.subtaskComment.update({
+      where: { id: existing.id },
+      data: { content: content.trim(), editedAt: new Date() },
+      include: {
+        user: { select: { id: true, name: true } }
+      }
+    });
+
+    res.json(updated);
+  } catch (error) {
+    console.error('Error updating comment:', error);
+    res.status(500).json({ error: 'Failed to update comment' });
+  }
+};
+
+export const deleteComment = async (req: AuthRequest, res: Response) => {
+  try {
+    const existing = await loadOwnSubtaskComment(req, res);
+    if (!existing) return;
+
+    await prisma.subtaskComment.delete({ where: { id: existing.id } });
+
+    res.json({ message: 'Comment deleted' });
+  } catch (error) {
+    console.error('Error deleting comment:', error);
+    res.status(500).json({ error: 'Failed to delete comment' });
+  }
+};
+
+// ============================================
 // GET USER'S ASSIGNED SUBTASKS
 // ============================================
 export const getMySubtasks = async (req: AuthRequest, res: Response) => {

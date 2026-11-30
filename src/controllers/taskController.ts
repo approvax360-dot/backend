@@ -1304,6 +1304,8 @@ export const getTaskTimeline = async (req: AuthRequest, res: Response): Promise<
     task.comments.forEach((comment) => {
       timeline.push({
         id: `comment-${comment.id}`,
+        commentId: comment.id,
+        editedAt: (comment as any).editedAt ?? null,
         action: 'commented',
         user: comment.user,
         timestamp: comment.createdAt,
@@ -4145,6 +4147,147 @@ export const addComment = async (req: AuthRequest, res: Response): Promise<void>
   } catch (error: any) {
     console.error('Add comment error:', error);
     res.status(500).json({ error: 'Failed to add comment' });
+  }
+};
+
+// System-generated comments (e.g. reminder acknowledgements) are part of the audit trail.
+const isSystemComment = (content: string) => content.startsWith('[Reminder #');
+
+const parseMentionedIds = (raw: string | null | undefined): string[] => {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+};
+
+// Load a comment and confirm the current user is allowed to modify it (author only).
+const loadOwnComment = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<{ comment: any; task: any } | null> => {
+  const { id, commentId } = req.params;
+
+  const accessCheck = await checkTaskAccess(req, id);
+  if (!accessCheck.hasAccess) {
+    res.status(403).json({ error: accessCheck.reason || 'Access denied' });
+    return null;
+  }
+
+  const comment = await prisma.comment.findUnique({
+    where: { id: commentId },
+    include: { user: { select: { id: true, name: true, email: true } } },
+  });
+
+  if (!comment || comment.taskId !== id) {
+    res.status(404).json({ error: 'Comment not found' });
+    return null;
+  }
+
+  if (comment.userId !== req.user!.userId) {
+    res.status(403).json({ error: 'You can only modify your own comments' });
+    return null;
+  }
+
+  if (isSystemComment(comment.content)) {
+    res.status(400).json({ error: 'System comments cannot be modified' });
+    return null;
+  }
+
+  const task = await prisma.task.findUnique({
+    where: { id },
+    select: { id: true, title: true },
+  });
+
+  return { comment, task };
+};
+
+// Edit own comment
+export const updateComment = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const { content, mentionedUserIds } = req.body;
+
+    if (typeof content !== 'string' || content.trim() === '') {
+      res.status(400).json({ error: 'Content is required' });
+      return;
+    }
+
+    const loaded = await loadOwnComment(req, res);
+    if (!loaded) return;
+    const { comment: existing, task } = loaded;
+
+    const newContent = content.trim();
+    if (isSystemComment(newContent)) {
+      res.status(400).json({ error: 'Invalid comment content' });
+      return;
+    }
+
+    const mentionedIds: string[] = Array.isArray(mentionedUserIds)
+      ? mentionedUserIds.map(String)
+      : parseMentionedIds(existing.mentionedUserIds);
+
+    const updated = await prisma.comment.update({
+      where: { id: existing.id },
+      data: {
+        content: newContent,
+        mentionedUserIds: mentionedIds.length > 0 ? JSON.stringify(mentionedIds) : null,
+        editedAt: new Date(),
+      },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    // Only notify people who were not already mentioned in the original comment.
+    try {
+      const io = req.app.get('io');
+      const previouslyMentioned = new Set(parseMentionedIds(existing.mentionedUserIds));
+      const newlyMentioned = mentionedIds.filter(
+        (uid) => !previouslyMentioned.has(uid) && uid !== req.user!.userId,
+      );
+      if (task && newlyMentioned.length > 0) {
+        await Promise.all(
+          newlyMentioned.map((uid) =>
+            notifyCommentMention(
+              uid,
+              id,
+              task.title,
+              updated.user.name || updated.user.email,
+              io,
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      console.error('Failed to send comment mention notifications:', error);
+    }
+
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
+
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update comment error:', error);
+    res.status(500).json({ error: 'Failed to update comment' });
+  }
+};
+
+// Delete own comment
+export const deleteComment = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const loaded = await loadOwnComment(req, res);
+    if (!loaded) return;
+
+    await prisma.comment.delete({ where: { id: loaded.comment.id } });
+
+    invalidateTaskListCachesForOrg(req.user!.organizationId);
+
+    res.json({ message: 'Comment deleted' });
+  } catch (error: any) {
+    console.error('Delete comment error:', error);
+    res.status(500).json({ error: 'Failed to delete comment' });
   }
 };
 
