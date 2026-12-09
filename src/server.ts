@@ -57,6 +57,8 @@ import notesRoutes from './routes/notes';
 import erneRoutes from './routes/erne';
 import momentumRoutes from './routes/momentum';
 import personalRhythmRoutes from './routes/personalRhythm';
+import mobileAuditRoutes from './routes/mobileAudit';
+import { mobileSyncGuard } from './middleware/mobileSyncGuard';
 import pcsRoutes from './pcs/routes';
 import prisma from './database';
 import cron from 'node-cron';
@@ -493,6 +495,9 @@ app.get('/api/routes', (req, res) => {
 });
 
 // API routes
+// Mobile sync safety checkpoints (idempotency, conflict guard, user-wise audit log)
+app.use('/api', mobileSyncGuard);
+app.use('/api/mobile-audit', mobileAuditRoutes);
 // Apply more lenient limiter to auth routes (user switching)
 app.use('/api/auth', authLimiter);
 app.use('/api/auth', authRoutes);
