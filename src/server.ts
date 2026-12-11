@@ -58,7 +58,9 @@ import erneRoutes from './routes/erne';
 import momentumRoutes from './routes/momentum';
 import personalRhythmRoutes from './routes/personalRhythm';
 import mobileAuditRoutes from './routes/mobileAudit';
+import eventRoutes from './routes/events';
 import { mobileSyncGuard } from './middleware/mobileSyncGuard';
+import { sseEventMiddleware } from './middleware/sseEventMiddleware';
 import pcsRoutes from './pcs/routes';
 import prisma from './database';
 import cron from 'node-cron';
@@ -289,14 +291,28 @@ app.use(
 );
 
 // Gzip/deflate response compression. Dramatically shrinks JSON dashboard/list
-// payloads (70-90% smaller) at negligible CPU cost. Socket.IO traffic is
-// excluded above, so this only affects HTTP API responses.
-app.use(compression());
+// payloads (70-90% smaller) at negligible CPU cost. Exclude SSE event streams
+// so chunks flush immediately without proxy/gzip buffering.
+app.use(
+  compression({
+    filter: (req, res) => {
+      if (req.originalUrl.startsWith('/api/events/stream')) return false;
+      if (req.headers.accept && req.headers.accept.includes('text/event-stream')) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
 
 // Slow-request reporter. Logs method, path (no query string) and duration only.
 // Threshold is configurable with SLOW_REQUEST_MS (default 1000ms).
 const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS) || 1000;
 app.use((req, res, next) => {
+  if (req.originalUrl.startsWith('/api/events/stream')) {
+    next();
+    return;
+  }
   const startedAt = process.hrtime.bigint();
   // 'close' fires both for completed responses and for connections cut off
   // early (client/proxy timeout), so aborted slow requests are still reported.
@@ -321,7 +337,8 @@ const generalLimiter = rateLimit({
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false,
   skipSuccessfulRequests: true, // Don't count successful requests
-  skip: (req) => req.method === 'OPTIONS', // Skip OPTIONS requests
+  skip: (req) =>
+    req.method === 'OPTIONS' || req.originalUrl.startsWith('/api/events/stream'), // Skip OPTIONS & SSE stream
   handler: (req, res) => {
     const retryAfter = Math.ceil(parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000') / 1000);
     res.set('Retry-After', String(retryAfter));
@@ -497,6 +514,9 @@ app.get('/api/routes', (req, res) => {
 // API routes
 // Mobile sync safety checkpoints (idempotency, conflict guard, user-wise audit log)
 app.use('/api', mobileSyncGuard);
+// Real-time SSE post-mutation event bridge
+app.use('/api', sseEventMiddleware);
+app.use('/api/events', eventRoutes);
 app.use('/api/mobile-audit', mobileAuditRoutes);
 // Apply more lenient limiter to auth routes (user switching)
 app.use('/api/auth', authLimiter);
