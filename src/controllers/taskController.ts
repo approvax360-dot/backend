@@ -1812,7 +1812,10 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
     } catch (cloudinaryError: any) {
       await fs.unlink(file.path).catch(() => {});
       console.error('Cloudinary upload error:', cloudinaryError);
-      res.status(500).json({ error: 'Failed to upload to Cloudinary', details: cloudinaryError.message });
+      res.status(500).json({
+        error: `Failed to upload “${file.originalname}” (${(file.size / 1024).toFixed(0)} KB). Please try again.`,
+        details: cloudinaryError.message,
+      });
       return;
     }
 
