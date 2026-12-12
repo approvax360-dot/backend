@@ -78,6 +78,34 @@ if (process.env.CLOUDINARY_URL) {
 
 const FOLDER_NAME = 'Regular data'; // Cloudinary folder name
 
+/** `YYYYMMDD_HHmmss` local stamp for visible renames + public_ids. */
+export function attachmentTimestampPrefix(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` +
+    `_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+  );
+}
+
+/**
+ * If a same-named file already exists on the task, prefix with date_time.
+ * Example: report.xlsx → 20261212_171522_report.xlsx
+ */
+export function uniquifyAttachmentFilename(
+  originalName: string,
+  existingFilenames: string[],
+): string {
+  const existing = new Set(existingFilenames.map((n) => n.toLowerCase()));
+  if (!existing.has(originalName.toLowerCase())) {
+    return originalName;
+  }
+  const stamped = `${attachmentTimestampPrefix()}_${originalName}`;
+  if (!existing.has(stamped.toLowerCase())) {
+    return stamped;
+  }
+  return `${attachmentTimestampPrefix()}_${Math.random().toString(36).slice(2, 6)}_${originalName}`;
+}
+
 /** Unique public_id so same-name Excel/PDFs never collide (overwrite:false). */
 function uniquePublicId(filename: string): string {
   const sanitized = filename
@@ -85,8 +113,7 @@ function uniquePublicId(filename: string): string {
     .replace(/\s+/g, '_')
     .replace(/\.[^/.]+$/, '');
   const base = (sanitized || 'file').slice(0, 80);
-  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  return `${base}_${suffix}`;
+  return `${attachmentTimestampPrefix()}_${base}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function withRawExtension(
@@ -130,20 +157,18 @@ export async function uploadFileToCloudinary(
     const resourceType = (isImage || isViewableDocument) ? 'image' : 'raw';
 
     const basename = path.basename(localFilePath);
+    // Do NOT set `format` on raw uploads — forcing format on .xlsx/.xls often
+    // fails around ~1MB+. Let Cloudinary keep the original bytes.
     const uploadOptions: any = {
       folder: FOLDER_NAME,
       resource_type: resourceType,
-      // Always unique — fixed public_id + overwrite:false caused 5th/same-name Excel failures.
       public_id: uniquePublicId(publicId || basename),
       overwrite: false,
       use_filename: false,
       unique_filename: false,
+      ...(isViewableDocument && resourceType === 'image' ? { format: 'pdf' } : {}),
+      timeout: 120_000,
     };
-
-    // For raw files, preserve the format
-    if (resourceType === 'raw' && fileExtension) {
-      uploadOptions.format = fileExtension;
-    }
 
     const result = await cloudinary.uploader.upload(localFilePath, uploadOptions);
 
@@ -177,16 +202,17 @@ export async function uploadBufferToCloudinary(
           fileExtension === 'pdf';
         const resourceType = (isImage || isPdf) ? 'image' : 'raw';
 
+        // Avoid forcing format on raw (Excel etc.) — same bug as disk upload path.
         const uploadStream = cloudinary.uploader.upload_stream(
           {
             folder: FOLDER_NAME,
             resource_type: resourceType,
             public_id: publicId,
             ...(isPdf && resourceType === 'image' ? { format: 'pdf' } : {}),
-            ...(resourceType === 'raw' && fileExtension ? { format: fileExtension } : {}),
             use_filename: false,
             unique_filename: false,
             overwrite: false,
+            timeout: 120_000,
           },
           (error: any, result: any) => {
             if (error) {
@@ -204,8 +230,16 @@ export async function uploadBufferToCloudinary(
           },
         );
 
-        const readable = new Readable();
-        readable.push(buffer);
+        // Chunk the buffer — a single push of ~1MB+ can stall/fail on some hosts.
+        const CHUNK = 64 * 1024;
+        const readable = new Readable({
+          read() {
+            // data is pushed below
+          },
+        });
+        for (let offset = 0; offset < buffer.length; offset += CHUNK) {
+          readable.push(buffer.subarray(offset, Math.min(offset + CHUNK, buffer.length)));
+        }
         readable.push(null);
         readable.pipe(uploadStream);
 
