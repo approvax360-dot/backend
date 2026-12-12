@@ -1,15 +1,10 @@
-import { cache, buildCacheKey } from '../../../utils/cacheProvider';
-
-const TASK_SUMMARY_NS = 'task-summary';
-const WORKSPACE_FOCUS_NS = 'workspace-focus';
-
 /**
- * Drop cached task list and workspace focus cards for everyone in the org.
- * Call after any mutation that changes task.status (approve, reject, complete, etc.).
+ * Back-compat re-exports — task list invalidation now lives on the
+ * task-module LRU / sliding-TTL cache (`taskReadCache`).
  */
-export function invalidateTaskListCachesForOrg(
-  organizationId: string | null | undefined,
-): void {
-  cache.deleteByPrefix(buildCacheKey(TASK_SUMMARY_NS, organizationId));
-  cache.deleteByPrefix(buildCacheKey(WORKSPACE_FOCUS_NS, organizationId));
-}
+export {
+  invalidateTaskListCachesForOrg,
+  TASK_SUMMARY_NS,
+  WORKSPACE_FOCUS_NS,
+  taskReadCache,
+} from './taskReadCache';

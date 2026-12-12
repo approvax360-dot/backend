@@ -21,7 +21,12 @@ export const TASK_SUMMARY_CONTRACT = {
   },
   defaultPageSize: 50,
   maxPageSize: 100,
-  cacheTtlMs: 30_000,
+  /**
+   * Soft contract note — actual task-module store uses taskReadCache:
+   * 7-day TTL + LRU + sliding refresh in the last hour when accessed often.
+   * Mutations still call invalidateTaskListCachesForOrg().
+   */
+  cacheTtlMs: 7 * 24 * 60 * 60 * 1000,
   /** Pagination-agnostic: offset today; cursor-ready via sortKey tiebreaker. */
   sortDefault: {
     field: 'dueDateAttention' as const,

@@ -1,6 +1,5 @@
 import { AuthRequest } from '../../../middleware/auth';
 import { AuthorizedContext } from '../../../middleware/authorizedContext';
-import { cache, buildCacheKey } from '../../../utils/cacheProvider';
 import { TASK_SUMMARY_CONTRACT } from '../../contracts/taskSummary.contract';
 import { TaskSummaryPageDto } from '../../dtos/taskSummary.dto';
 import {
@@ -15,50 +14,14 @@ import {
   TaskSummaryListParams,
 } from '../../repositories/task/taskSummaryRepository';
 import { buildTaskCapabilityMap } from '../../../access/taskAccess';
-
-const CACHE_NS = 'task-summary';
-
-function summaryCacheKey(
-  ctx: AuthorizedContext,
-  params: TaskSummaryListParams,
-  filterFingerprint: string,
-): string {
-  return buildCacheKey(
-    CACHE_NS,
-    ctx.organizationId,
-    ctx.userId,
-    String(params.page),
-    String(params.pageSize),
-    filterFingerprint,
-  );
-}
-
-function filterFingerprint(req: AuthRequest): string {
-  const q = req.query;
-  // IMPORTANT: every query param that changes buildTaskListWhere()'s output must be
-  // listed here. Omitting one causes different filters (e.g. "Due Today" vs
-  // "Needs Attention" vs "This Month") to collide on the same cache key and return
-  // each other's stale page-1 results/totals.
-  const parts = [
-    q.status,
-    q.assigneeId,
-    q.creatorId,
-    q.projectId,
-    q.folderId,
-    q.departmentId,
-    q.showOverdueOnly,
-    q.showParentRecurringOnly,
-    q.showChildTasksOnly,
-    q.showPendingRemindersOnly,
-    q.showNeedsAttentionOnly,
-    q.showCompletedThisMonthOnly,
-    q.dueDateFrom,
-    q.dueDateTo,
-    q.search,
-    q.meMode,
-  ];
-  return parts.map((p) => JSON.stringify(p ?? '')).join('|');
-}
+import {
+  taskReadCache,
+  taskSummaryCacheKey,
+  workspaceFocusCacheKey,
+} from './taskReadCache';
+import { taskFilterFingerprint } from './taskFilterFingerprint';
+import { countWorkspaceFocus } from '../../repositories/workspace/workspaceFocusRepository';
+import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
 
 export class TaskSummaryProvider {
   async getPage(
@@ -71,14 +34,38 @@ export class TaskSummaryProvider {
       TASK_SUMMARY_CONTRACT.maxPageSize,
     );
     const page = Math.max(1, params.page);
-    const fingerprint = filterFingerprint(req);
+    const fingerprint = taskFilterFingerprint(req);
+    const cacheKey = taskSummaryCacheKey(
+      ctx.organizationId,
+      ctx.userId,
+      page,
+      pageSize,
+      fingerprint,
+    );
 
-    const cacheKey = summaryCacheKey(ctx, { page, pageSize }, fingerprint);
-    if (page === 1) {
-      const cached = cache.get<TaskSummaryPageDto>(cacheKey);
-      if (cached) return cached;
+    const wasCold = !taskReadCache.has(cacheKey);
+
+    const result = await taskReadCache.getOrLoad(
+      cacheKey,
+      () => this.loadPage(ctx, req, { page, pageSize }),
+      { route: 'task-summary', orgId: ctx.organizationId },
+    );
+
+    // Plan B warmup: on cold miss for page 1, also warm matching focus cards
+    // so the next workspace paint is cache-hit for both list + cards.
+    if (wasCold && page === 1) {
+      void this.warmFocusIfNeeded(ctx, req, fingerprint);
     }
 
+    return result;
+  }
+
+  private async loadPage(
+    ctx: AuthorizedContext,
+    req: AuthRequest,
+    params: { page: number; pageSize: number },
+  ): Promise<TaskSummaryPageDto> {
+    const { page, pageSize } = params;
     const { rows, total } = await findTaskSummaryPage(req, { page, pageSize });
     const taskIds = rows.map((r) => r.id);
 
@@ -100,7 +87,7 @@ export class TaskSummaryProvider {
       ),
     );
 
-    const result: TaskSummaryPageDto = {
+    return {
       items,
       total,
       page,
@@ -108,12 +95,31 @@ export class TaskSummaryProvider {
       totalPages: Math.ceil(total / pageSize) || 0,
       nextCursor: null,
     };
+  }
 
-    if (page === 1) {
-      cache.set(cacheKey, result, TASK_SUMMARY_CONTRACT.cacheTtlMs);
+  private async warmFocusIfNeeded(
+    ctx: AuthorizedContext,
+    req: AuthRequest,
+    fingerprint: string,
+  ): Promise<void> {
+    const focusKey = workspaceFocusCacheKey(
+      ctx.organizationId,
+      ctx.userId,
+      fingerprint,
+    );
+    if (taskReadCache.has(focusKey)) return;
+    try {
+      await taskReadCache.getOrLoad<WorkspaceFocusDto>(
+        focusKey,
+        () => countWorkspaceFocus(req),
+        { route: 'workspace-focus:warmup', orgId: ctx.organizationId },
+      );
+    } catch (err: any) {
+      console.warn(
+        '[task-cache] focus warmup failed:',
+        err?.message || err,
+      );
     }
-
-    return result;
   }
 }
 
