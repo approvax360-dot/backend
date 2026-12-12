@@ -2,6 +2,13 @@ import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { buildTaskOrganizationFilter } from '../utils/organizationFilter';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateRemindersCachesForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 type ReminderStatusFilter = 'pending' | 'acknowledged' | 'all';
 type ReminderScopeFilter = 'me' | 'all';
@@ -45,97 +52,123 @@ export const listReminderInstances = async (req: AuthRequest, res: Response): Pr
       return;
     }
 
-    const taskOrgFilter = await buildTaskOrganizationFilter(req);
-
-    const where: any = {
-      ...(status !== 'all' ? { status } : {}),
-      ...(assigneeScope === 'me' ? { sentToUserId: userId } : {}),
-      ...(taskId ? { taskId } : {}),
-      ...(from || to
-        ? {
-            sentAt: {
-              ...(from ? { gte: from } : {}),
-              ...(to ? { lte: to } : {}),
-            },
-          }
-        : {}),
-      task: taskOrgFilter,
-    };
-
-    const orderBy: any =
-      sortBy === 'dueDate'
-        ? { task: { dueDate: sortDir } }
-        : { [sortBy]: sortDir };
-
-    const [totalItems, rows, pendingCount, acknowledgedCount] = await Promise.all([
-      (prisma as any).reminderInstance.count({ where }),
-      (prisma as any).reminderInstance.findMany({
-        where,
-        include: {
-          sentToUser: { select: { id: true, name: true, email: true } },
-          acknowledgedBy: { select: { id: true, name: true, email: true } },
-          task: {
-            select: {
-              id: true,
-              title: true,
-              status: true,
-              dueDate: true,
-              creator: { select: { id: true, name: true, email: true } },
-              department: { select: { id: true, name: true } },
-              project: { select: { id: true, name: true } },
-            },
-          },
-        },
-        orderBy,
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-      (prisma as any).reminderInstance.count({
-        where: {
-          ...where,
-          status: 'pending',
-        },
-      }),
-      (prisma as any).reminderInstance.count({
-        where: {
-          ...where,
-          status: 'acknowledged',
-        },
-      }),
-    ]);
-
-    const items = rows.map((ri: any) => ({
-      id: ri.id,
-      taskId: ri.taskId,
-      taskTitle: ri.task?.title || 'Untitled task',
-      taskStatus: ri.task?.status || null,
-      departmentName: ri.task?.department?.name || null,
-      projectName: ri.task?.project?.name || null,
-      dueDate: ri.task?.dueDate || null,
-      sentAt: ri.sentAt,
-      reminderNumber: ri.reminderNumber,
-      status: ri.status,
-      sentToUser: ri.sentToUser || null,
-      acknowledgedAt: ri.acknowledgedAt || null,
-      acknowledgedBy: ri.acknowledgedBy || null,
-      acknowledgmentComment: ri.acknowledgmentComment || null,
-      commentId: ri.commentId || null,
-      taskCreator: ri.task?.creator || null,
-    }));
-
-    res.json({
-      items,
-      pagination: {
+    const orgId = req.user!.organizationId;
+    const listKey = buildCacheKey(
+      TAB_NS.remindersList,
+      orgId,
+      userId,
+      fingerprintQuery([
+        status,
+        assigneeScope,
+        taskId,
+        from?.toISOString(),
+        to?.toISOString(),
         page,
         pageSize,
-        totalItems,
-        totalPages: Math.max(1, Math.ceil(totalItems / pageSize)),
+        sortBy,
+        sortDir,
+      ]),
+    );
+
+    const payload = await moduleReadCache.getOrLoad(
+      listKey,
+      async () => {
+        const taskOrgFilter = await buildTaskOrganizationFilter(req);
+
+        const where: any = {
+          ...(status !== 'all' ? { status } : {}),
+          ...(assigneeScope === 'me' ? { sentToUserId: userId } : {}),
+          ...(taskId ? { taskId } : {}),
+          ...(from || to
+            ? {
+                sentAt: {
+                  ...(from ? { gte: from } : {}),
+                  ...(to ? { lte: to } : {}),
+                },
+              }
+            : {}),
+          task: taskOrgFilter,
+        };
+
+        const orderBy: any =
+          sortBy === 'dueDate'
+            ? { task: { dueDate: sortDir } }
+            : { [sortBy]: sortDir };
+
+        const [totalItems, rows, pendingCount, acknowledgedCount] = await Promise.all([
+          (prisma as any).reminderInstance.count({ where }),
+          (prisma as any).reminderInstance.findMany({
+            where,
+            include: {
+              sentToUser: { select: { id: true, name: true, email: true } },
+              acknowledgedBy: { select: { id: true, name: true, email: true } },
+              task: {
+                select: {
+                  id: true,
+                  title: true,
+                  status: true,
+                  dueDate: true,
+                  creator: { select: { id: true, name: true, email: true } },
+                  department: { select: { id: true, name: true } },
+                  project: { select: { id: true, name: true } },
+                },
+              },
+            },
+            orderBy,
+            skip: (page - 1) * pageSize,
+            take: pageSize,
+          }),
+          (prisma as any).reminderInstance.count({
+            where: {
+              ...where,
+              status: 'pending',
+            },
+          }),
+          (prisma as any).reminderInstance.count({
+            where: {
+              ...where,
+              status: 'acknowledged',
+            },
+          }),
+        ]);
+
+        const items = rows.map((ri: any) => ({
+          id: ri.id,
+          taskId: ri.taskId,
+          taskTitle: ri.task?.title || 'Untitled task',
+          taskStatus: ri.task?.status || null,
+          departmentName: ri.task?.department?.name || null,
+          projectName: ri.task?.project?.name || null,
+          dueDate: ri.task?.dueDate || null,
+          sentAt: ri.sentAt,
+          reminderNumber: ri.reminderNumber,
+          status: ri.status,
+          sentToUser: ri.sentToUser || null,
+          acknowledgedAt: ri.acknowledgedAt || null,
+          acknowledgedBy: ri.acknowledgedBy || null,
+          acknowledgmentComment: ri.acknowledgmentComment || null,
+          commentId: ri.commentId || null,
+          taskCreator: ri.task?.creator || null,
+        }));
+
+        return {
+          items,
+          pagination: {
+            page,
+            pageSize,
+            totalItems,
+            totalPages: Math.max(1, Math.ceil(totalItems / pageSize)),
+          },
+          summary: {
+            pendingCount,
+            acknowledgedCount,
+          },
+        };
       },
-      summary: {
-        pendingCount,
-        acknowledgedCount,
-      },
-    });
+      { route: 'reminders-list', orgId },
+    );
+
+    res.json(payload);
   } catch (error: any) {
     console.error('List reminder instances error:', error);
     res.status(500).json({ error: 'Failed to fetch reminder instances', details: error?.message });
@@ -260,6 +293,7 @@ export const acknowledgeReminderInstance = async (req: AuthRequest, res: Respons
       console.error('[Reminder Inbox] Failed to notify creator:', notifError);
     }
 
+    invalidateRemindersCachesForOrg(req.user?.organizationId);
     res.json({
       success: true,
       message: 'Reminder instance acknowledged successfully',

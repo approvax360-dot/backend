@@ -68,7 +68,7 @@ import { processRecurringTasks } from './services/recurringTaskService';
 import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
-import { taskReadCache } from './information/providers/task/taskReadCache';
+import { moduleReadCache } from './information/cache/tabCache';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
@@ -783,11 +783,11 @@ const startServer = async () => {
       console.log(`🔗 Test personal tasks route: http://localhost:${PORT}/api/personal-tasks/test`);
       console.log(`🔔 Socket.IO server initialized`);
 
-      // Task-module read cache: cold start is empty (Plan B fills on first miss;
-      // Plan A serves subsequent hits with 7d TTL + LRU + sliding refresh).
-      const taskCacheStats = taskReadCache.getStats();
+      // Shared tab read cache (tasks, approvals, meetings, InfoDesk, notes,
+      // cheques, reminders, waiting-on): Plan B on cold miss, Plan A on hits.
+      const cacheStats = moduleReadCache.getStats();
       console.log(
-        `[task-cache] ready (empty=${taskReadCache.isEmpty} max=${taskCacheStats.size}/entries tracked in logs/task-read-cache.log)`,
+        `[module-cache] ready (empty=${moduleReadCache.isEmpty} size=${cacheStats.size} log=logs/module-read-cache.log)`,
       );
 
       // Warm frequently used ERNE TTS responses in background.

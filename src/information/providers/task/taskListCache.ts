@@ -1,6 +1,5 @@
 /**
- * Back-compat re-exports — task list invalidation now lives on the
- * task-module LRU / sliding-TTL cache (`taskReadCache`).
+ * Back-compat re-exports for task list invalidation.
  */
 export {
   invalidateTaskListCachesForOrg,

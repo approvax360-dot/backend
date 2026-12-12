@@ -41,6 +41,8 @@ import { buildAuthorizedContext } from '../middleware/authorizedContext';
 import { authorizeTask } from '../access/taskAccess';
 import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
+import { waitingOnCacheKey } from '../information/providers/task/taskReadCache';
+import { moduleReadCache } from '../information/cache/tabCache';
 import { buildWaitingOnItems } from '../services/waitingOnService';
 import {
   initializeReminder,
@@ -2662,7 +2664,13 @@ export const getResubmissionTasks = async (req: AuthRequest, res: Response): Pro
 // Also includes tasks that user created and assigned to someone
 export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const items = await buildWaitingOnItems(req.user!.userId);
+    const orgId = req.user!.organizationId;
+    const userId = req.user!.userId;
+    const items = await moduleReadCache.getOrLoad(
+      waitingOnCacheKey(orgId, userId),
+      () => buildWaitingOnItems(userId),
+      { route: 'waiting-on', orgId },
+    );
     res.json(items);
   } catch (error: any) {
     console.error('Get waiting-on tasks error:', error);

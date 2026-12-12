@@ -2,6 +2,12 @@ import { Response } from 'express';
 import { randomUUID } from 'crypto';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
+import {
+  buildCacheKey,
+  invalidateNotesCachesForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 type NoteAccessRole = 'owner' | 'viewer' | 'editor';
 
@@ -218,30 +224,37 @@ const assertSameOrganizationUser = async (
 export const listNotes = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    const notes = await prisma.note.findMany({
-      where: noteAccessWhere(req),
-      include: {
-        ...PREVIEW_INCLUDE,
-        permissions: {
-          where: { userId },
-          select: { role: true },
-        },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
+    const orgId = req.user!.organizationId;
+    const key = buildCacheKey(TAB_NS.notesList, orgId, userId);
+    const payload = await moduleReadCache.getOrLoad(
+      key,
+      async () => {
+        const notes = await prisma.note.findMany({
+          where: noteAccessWhere(req),
+          include: {
+            ...PREVIEW_INCLUDE,
+            permissions: {
+              where: { userId },
+              select: { role: true },
+            },
+          },
+          orderBy: { updatedAt: 'desc' },
+        });
 
-    res.json(
-      notes.map((note) => {
-        const accessRole: NoteAccessRole =
-          note.createdById === userId
-            ? 'owner'
-            : note.permissions[0]?.role === 'editor'
-              ? 'editor'
-              : 'viewer';
-        const { permissions: _permissions, ...rest } = note;
-        return withAccessMeta(rest, accessRole);
-      }),
+        return notes.map((note) => {
+          const accessRole: NoteAccessRole =
+            note.createdById === userId
+              ? 'owner'
+              : note.permissions[0]?.role === 'editor'
+                ? 'editor'
+                : 'viewer';
+          const { permissions: _permissions, ...rest } = note;
+          return withAccessMeta(rest, accessRole);
+        });
+      },
+      { route: 'notes-list', orgId },
     );
+    res.json(payload);
   } catch (error) {
     console.error('Failed to list notes', error);
     res.status(500).json({ error: 'Failed to load notes' });
@@ -280,6 +293,7 @@ export const createNote = async (req: AuthRequest, res: Response): Promise<void>
       },
       include: NOTE_INCLUDE,
     });
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.status(201).json(withAccessMeta(note, 'owner'));
   } catch (error) {
     console.error('Failed to create note', error);
@@ -314,6 +328,7 @@ export const updateNote = async (req: AuthRequest, res: Response): Promise<void>
       include: NOTE_INCLUDE,
     });
 
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.json(withAccessMeta(note, existing.accessRole));
   } catch (error) {
     console.error('Failed to update note', error);
@@ -339,6 +354,7 @@ export const deleteNote = async (req: AuthRequest, res: Response): Promise<void>
     await prisma.notePermission.deleteMany({ where: { noteId: existing.id } });
     await prisma.noteItem.deleteMany({ where: { noteId: existing.id } });
     await prisma.note.delete({ where: { id: existing.id } });
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.json({ success: true });
   } catch (error) {
     console.error('Failed to delete note', error);
@@ -409,6 +425,7 @@ export const updateNoteItem = async (req: AuthRequest, res: Response): Promise<v
     });
 
     const updated = await loadAccessibleNote(req, accessible.id);
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.json(updated);
   } catch (error) {
     console.error('Failed to update note item', error);
@@ -514,6 +531,7 @@ export const shareNote = async (req: AuthRequest, res: Response): Promise<void> 
       permissions.push(permission);
     }
 
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.status(201).json({ permissions });
   } catch (error: any) {
     console.error('Failed to share note', error);
@@ -554,6 +572,7 @@ export const revokeNoteShare = async (req: AuthRequest, res: Response): Promise<
       where: { id: existing.id },
     });
 
+    invalidateNotesCachesForOrg(req.user?.organizationId);
     res.json({ success: true });
   } catch (error) {
     console.error('Failed to revoke note share', error);
