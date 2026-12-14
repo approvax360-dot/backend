@@ -11,18 +11,21 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup SSH
+      # Validate the secret without printing its contents
+      - name: Validate SSH private key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          echo "${{ secrets.KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_PRIVATE_KEY" > /tmp/deploy_key
+          chmod 600 /tmp/deploy_key
+          ssh-keygen -y -f /tmp/deploy_key > /dev/null
+          echo "SSH private key format is valid"
+          rm -f /tmp/deploy_key
 
       - name: Trigger deploy script on VPS
-        uses: appleboy/ssh-action@v0.1.8
+        uses: appleboy/ssh-action@v1.2.2
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -34,8 +37,6 @@ jobs:
             chmod 700 ~/.ssh
             touch ~/.ssh/known_hosts
             chmod 644 ~/.ssh/known_hosts
-            # VPS git fetch uses SSH to github.com — empty/stale known_hosts
-            # causes "Host key verification failed" even when Actions→VPS SSH works.
             ssh-keygen -R github.com 2>/dev/null || true
             ssh-keyscan -t ed25519,rsa,ecdsa github.com >> ~/.ssh/known_hosts 2>/dev/null
             /home/deploy/deploy.sh
