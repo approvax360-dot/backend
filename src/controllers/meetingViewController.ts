@@ -20,6 +20,12 @@ import {
   type MeetingBucket,
 } from '../utils/meetingListQuery';
 import { OVERDUE_EXEMPT_STATUSES } from '../information/utils/overdueStatus';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -341,6 +347,13 @@ const buildProjections = async (
 export const getMeetingHome = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const orgId = req.user!.organizationId;
+    const homeKey = buildCacheKey(TAB_NS.meetingsHome, orgId, userId);
+    const cachedHome = moduleReadCache.get<unknown>(homeKey);
+    if (cachedHome !== undefined) {
+      res.json(cachedHome);
+      return;
+    }
     const now = new Date();
     const todayStart = utcDayStart(now);
     const todayEnd = addDays(todayStart, 1);
@@ -455,7 +468,7 @@ export const getMeetingHome = async (req: AuthRequest, res: Response): Promise<v
       return ta - tb;
     });
 
-    res.json({
+    const homePayload = {
       today: todayH.map((m) => withRollup(m, rollups)),
       upcoming: upcomingWithGhosts,
       buckets: { yourApproval, invites, changesRequested, unfinished },
@@ -463,7 +476,9 @@ export const getMeetingHome = async (req: AuthRequest, res: Response): Promise<v
       followThrough,
       drafts: draftsH,
       recent: recentH,
-    });
+    };
+    moduleReadCache.set(homeKey, homePayload);
+    res.json(homePayload);
   } catch (error: any) {
     console.error('Meeting home error:', error);
     res.status(500).json({ error: 'Failed to load meetings home' });
@@ -477,6 +492,7 @@ export const getMeetingHome = async (req: AuthRequest, res: Response): Promise<v
 export const getMeetingCalendar = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const orgId = req.user!.organizationId;
     const from = req.query.from ? new Date(String(req.query.from)) : utcDayStart(new Date());
     const to = req.query.to ? new Date(String(req.query.to)) : addDays(from, 7);
     if (isNaN(from.getTime()) || isNaN(to.getTime())) {
@@ -484,6 +500,17 @@ export const getMeetingCalendar = async (req: AuthRequest, res: Response): Promi
       return;
     }
     const projectId = req.query.projectId ? String(req.query.projectId) : undefined;
+    const calKey = buildCacheKey(
+      TAB_NS.meetingsCalendar,
+      orgId,
+      userId,
+      fingerprintQuery([from.toISOString(), to.toISOString(), projectId]),
+    );
+    const cachedCal = moduleReadCache.get<unknown>(calKey);
+    if (cachedCal !== undefined) {
+      res.json(cachedCal);
+      return;
+    }
 
     const and: Record<string, unknown>[] = [
       meetingScopeWhere(userId),
@@ -549,7 +576,9 @@ export const getMeetingCalendar = async (req: AuthRequest, res: Response): Promi
       }),
     ];
 
-    res.json({ from, to, events });
+    const calPayload = { from, to, events };
+    moduleReadCache.set(calKey, calPayload);
+    res.json(calPayload);
   } catch (error: any) {
     console.error('Meeting calendar error:', error);
     res.status(500).json({ error: 'Failed to load calendar' });
@@ -563,6 +592,7 @@ export const getMeetingCalendar = async (req: AuthRequest, res: Response): Promi
 export const getMeetingList = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const orgId = req.user!.organizationId;
     const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(String(req.query.pageSize || '30'), 10) || 30));
 
@@ -572,37 +602,57 @@ export const getMeetingList = async (req: AuthRequest, res: Response): Promise<v
       ? (bucketParam as MeetingBucket)
       : undefined;
 
-    const where = buildMeetingListWhere(userId, {
-      bucket,
-      q: req.query.q ? String(req.query.q) : undefined,
-      status: req.query.status ? String(req.query.status) : undefined,
-      phase: req.query.phase ? String(req.query.phase) : undefined,
-      projectId: req.query.projectId ? String(req.query.projectId) : undefined,
-      departmentId: req.query.departmentId ? String(req.query.departmentId) : undefined,
-    });
-
-    const [total, items] = await Promise.all([
-      prisma.document.count({ where }),
-      prisma.document.findMany({
-        where,
-        select: meetingLightSelect,
-        orderBy: [{ meetingDate: 'desc' }, { updatedAt: 'desc' }],
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
-    ]);
-
-    const [itemsH, rollups] = await Promise.all([
-      hydrateMeetingRefs(items),
-      buildRollups(items.map((m) => m.id)),
-    ]);
-
-    res.json({
-      total,
+    const listFp = fingerprintQuery([
       page,
       pageSize,
-      items: itemsH.map((m) => withRollup(m, rollups)),
-    });
+      bucket,
+      req.query.q,
+      req.query.status,
+      req.query.phase,
+      req.query.projectId,
+      req.query.departmentId,
+    ]);
+    const listKey = buildCacheKey(TAB_NS.meetingsList, orgId, userId, listFp);
+
+    const payload = await moduleReadCache.getOrLoad(
+      listKey,
+      async () => {
+        const where = buildMeetingListWhere(userId, {
+          bucket,
+          q: req.query.q ? String(req.query.q) : undefined,
+          status: req.query.status ? String(req.query.status) : undefined,
+          phase: req.query.phase ? String(req.query.phase) : undefined,
+          projectId: req.query.projectId ? String(req.query.projectId) : undefined,
+          departmentId: req.query.departmentId ? String(req.query.departmentId) : undefined,
+        });
+
+        const [total, items] = await Promise.all([
+          prisma.document.count({ where }),
+          prisma.document.findMany({
+            where,
+            select: meetingLightSelect,
+            orderBy: [{ meetingDate: 'desc' }, { updatedAt: 'desc' }],
+            skip: (page - 1) * pageSize,
+            take: pageSize,
+          }),
+        ]);
+
+        const [itemsH, rollups] = await Promise.all([
+          hydrateMeetingRefs(items),
+          buildRollups(items.map((m) => m.id)),
+        ]);
+
+        return {
+          total,
+          page,
+          pageSize,
+          items: itemsH.map((m) => withRollup(m, rollups)),
+        };
+      },
+      { route: 'meetings-list', orgId },
+    );
+
+    res.json(payload);
   } catch (error: any) {
     console.error('Meeting list error:', error);
     res.status(500).json({ error: 'Failed to load meetings' });

@@ -26,10 +26,8 @@ import {
   dueDateChangeRepository,
   taskApproverRepository,
 } from '../../repositories/approval/approvalRepositories';
-import { cache, buildCacheKey } from '../../../utils/cacheProvider';
+import { buildCacheKey, moduleReadCache, TAB_NS } from '../../cache/tabCache';
 import { approvalBucketCountKey } from './approvalCache';
-
-const PENDING_NS = 'approval-attention-pending';
 
 function pendingCacheKey(
   ctx: AuthorizedContext,
@@ -38,7 +36,7 @@ function pendingCacheKey(
   types?: ApprovalAttentionType[],
 ): string {
   return buildCacheKey(
-    PENDING_NS,
+    TAB_NS.approvalsPending,
     ctx.organizationId,
     ctx.userId,
     String(limit),
@@ -97,24 +95,33 @@ export class ApprovalAttentionProvider {
     );
 
     const cacheKey = pendingCacheKey(ctx, limit, options.cursor, options.types);
-    const cached = cache.get<ApprovalAttentionPageDto>(cacheKey);
-    if (cached) return cached;
 
-    const all = await this.collectPendingItems(ctx, options.types);
-    const { page, nextCursor } = paginateAttentionItems(all, limit, options.cursor);
-
-    const result: ApprovalAttentionPageDto = {
-      items: page,
-      total: all.length,
-      nextCursor,
-      needsAttention: all.length,
-    };
-
-    if (!options.cursor) {
-      cache.set(cacheKey, result, APPROVAL_ATTENTION_CONTRACT.cacheTtlMs);
+    // Cursor pages are not cached (unstable); first page uses Plan A/B module cache.
+    if (options.cursor) {
+      const all = await this.collectPendingItems(ctx, options.types);
+      const { page, nextCursor } = paginateAttentionItems(all, limit, options.cursor);
+      return {
+        items: page,
+        total: all.length,
+        nextCursor,
+        needsAttention: all.length,
+      };
     }
 
-    return result;
+    return moduleReadCache.getOrLoad(
+      cacheKey,
+      async () => {
+        const all = await this.collectPendingItems(ctx, options.types);
+        const { page, nextCursor } = paginateAttentionItems(all, limit, options.cursor);
+        return {
+          items: page,
+          total: all.length,
+          nextCursor,
+          needsAttention: all.length,
+        } satisfies ApprovalAttentionPageDto;
+      },
+      { route: 'approvals-pending', orgId: ctx.organizationId },
+    );
   }
 
   async getHistory(
@@ -250,14 +257,15 @@ export class ApprovalCountProvider {
 
   async getCount(ctx: AuthorizedContext): Promise<ApprovalCountDto> {
     const cacheKey = approvalBucketCountKey(ctx.userId);
-    const cached = cache.get<number>(cacheKey);
-    if (cached !== undefined) {
-      return { count: cached };
-    }
-
-    const items = await this.attentionProvider.collectPendingItems(ctx);
-    const count = items.length;
-    cache.set(cacheKey, count, APPROVAL_COUNT_CONTRACT.cacheTtlMs);
+    const count = await moduleReadCache.getOrLoad(
+      cacheKey,
+      async () => {
+        const items = await this.attentionProvider.collectPendingItems(ctx);
+        return items.length;
+      },
+      { route: 'approvals-count', orgId: ctx.organizationId },
+    );
+    void APPROVAL_COUNT_CONTRACT.cacheTtlMs;
     return { count };
   }
 }

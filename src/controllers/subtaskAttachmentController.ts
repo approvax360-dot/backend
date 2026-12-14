@@ -3,7 +3,13 @@ import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import path from 'path';
 import fs from 'fs/promises';
-import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
+import {
+  uploadFileToCloudinary,
+  uploadBufferToCloudinary,
+  deleteFileFromCloudinary,
+  extractPublicIdFromUrl,
+  uniquifyAttachmentFilename,
+} from '../utils/cloudinary';
 import {
   findLocalUploadFile,
   getCloudinaryDeliveryUrl,
@@ -211,13 +217,27 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
       select: { id: true, name: true, email: true },
     });
 
-    // Read file buffer and upload to Cloudinary
-    const fileBuffer = await fs.readFile(file.path);
-    const cloudinaryResult = await uploadBufferToCloudinary(
-      fileBuffer,
+    const existing = await prisma.subtaskAttachment.findMany({
+      where: { subtaskId },
+      select: { fileName: true },
+    });
+    const displayName = uniquifyAttachmentFilename(
       file.originalname,
-      file.mimetype
+      existing.map((a) => a.fileName),
     );
+
+    let cloudinaryResult;
+    try {
+      cloudinaryResult = await uploadFileToCloudinary(file.path, displayName);
+    } catch (diskErr: any) {
+      console.warn('[SubtaskUpload] Disk upload failed, retrying buffer:', diskErr?.message);
+      const fileBuffer = await fs.readFile(file.path);
+      cloudinaryResult = await uploadBufferToCloudinary(
+        fileBuffer,
+        displayName,
+        file.mimetype,
+      );
+    }
 
     // Delete local file
     await fs.unlink(file.path).catch(() => {});
@@ -226,7 +246,7 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
       data: {
         subtaskId,
         uploadedById: userId,
-        fileName: file.originalname,
+        fileName: displayName,
         fileUrl: cloudinaryResult.secure_url, // Store Cloudinary URL
         fileSize: file.size,
         mimeType: file.mimetype,
@@ -243,7 +263,7 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
         userId,
         action: 'attachment_added',
         details: JSON.stringify({
-          fileName: file.originalname,
+          fileName: displayName,
           fileSize: file.size,
         }),
       },

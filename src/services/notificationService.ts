@@ -1,4 +1,5 @@
 import prisma from '../database';
+import { sseService } from './sseService';
 
 export interface CreateNotificationParams {
   userId: string;
@@ -29,6 +30,29 @@ export const createNotification = async (params: CreateNotificationParams, io?: 
     if (io) {
       io.to(`user:${params.userId}`).emit('notification', notification);
     }
+
+    // Emit lightweight SSE notification & badge invalidation events
+    sseService.markNotificationEmitted(notification.id);
+    const shortMessage =
+      params.message && params.message.length > 180
+        ? `${params.message.slice(0, 177)}...`
+        : params.message || '';
+    sseService.emitToUser(params.userId, {
+      type: 'notification.created',
+      entity: 'notification',
+      entityId: notification.id,
+      meta: {
+        notificationType: params.type,
+        title: params.title,
+        message: shortMessage,
+        link: params.link ?? null,
+        taskId: params.metadata?.taskId ?? null,
+      },
+    });
+    sseService.emitToUser(params.userId, {
+      type: 'badge.updated',
+      entity: 'badge',
+    });
 
     return notification;
   } catch (error) {

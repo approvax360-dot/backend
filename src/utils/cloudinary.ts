@@ -78,6 +78,63 @@ if (process.env.CLOUDINARY_URL) {
 
 const FOLDER_NAME = 'Regular data'; // Cloudinary folder name
 
+/** `YYYYMMDD_HHmmss` local stamp for visible renames + public_ids. */
+export function attachmentTimestampPrefix(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` +
+    `_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+  );
+}
+
+/**
+ * If a same-named file already exists on the task, prefix with date_time.
+ * Example: report.xlsx → 20261212_171522_report.xlsx
+ */
+export function uniquifyAttachmentFilename(
+  originalName: string,
+  existingFilenames: string[],
+): string {
+  const existing = new Set(existingFilenames.map((n) => n.toLowerCase()));
+  if (!existing.has(originalName.toLowerCase())) {
+    return originalName;
+  }
+  const stamped = `${attachmentTimestampPrefix()}_${originalName}`;
+  if (!existing.has(stamped.toLowerCase())) {
+    return stamped;
+  }
+  return `${attachmentTimestampPrefix()}_${Math.random().toString(36).slice(2, 6)}_${originalName}`;
+}
+
+/** Unique public_id so same-name Excel/PDFs never collide (overwrite:false). */
+function uniquePublicId(filename: string): string {
+  const sanitized = filename
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/\.[^/.]+$/, '');
+  const base = (sanitized || 'file').slice(0, 80);
+  return `${attachmentTimestampPrefix()}_${base}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function withRawExtension(
+  url: string,
+  resourceType: string,
+  fileExtension: string,
+): string {
+  if (resourceType !== 'raw' || !fileExtension) return url;
+  if (url.endsWith(`.${fileExtension}`)) return url;
+  return `${url}.${fileExtension}`;
+}
+
+function isAlreadyExistsError(error: any): boolean {
+  const msg = String(error?.message || error || '').toLowerCase();
+  return (
+    msg.includes('already exists') ||
+    msg.includes('resource already exists') ||
+    error?.http_code === 409
+  );
+}
+
 /**
  * Upload a file from local filesystem to Cloudinary
  * Preserves original file format
@@ -99,39 +156,26 @@ export async function uploadFileToCloudinary(
     const isViewableDocument = viewableDocumentExtensions.includes(fileExtension);
     const resourceType = (isImage || isViewableDocument) ? 'image' : 'raw';
 
+    const basename = path.basename(localFilePath);
+    // Do NOT set `format` on raw uploads — forcing format on .xlsx/.xls often
+    // fails around ~1MB+. Let Cloudinary keep the original bytes.
     const uploadOptions: any = {
       folder: FOLDER_NAME,
       resource_type: resourceType,
+      public_id: uniquePublicId(publicId || basename),
       overwrite: false,
       use_filename: false,
-      unique_filename: true,
+      unique_filename: false,
+      ...(isViewableDocument && resourceType === 'image' ? { format: 'pdf' } : {}),
+      timeout: 120_000,
     };
-
-    // Set public_id if provided
-    if (publicId) {
-      uploadOptions.public_id = publicId.replace(/\.[^/.]+$/, ''); // Remove extension
-    }
-
-    // For raw files, preserve the format
-    if (resourceType === 'raw' && fileExtension) {
-      uploadOptions.format = fileExtension;
-    }
 
     const result = await cloudinary.uploader.upload(localFilePath, uploadOptions);
 
-    // For raw files, ensure the URL includes the file extension
-    let secureUrl = result.secure_url;
-    let regularUrl = result.url;
-    
-    if (resourceType === 'raw' && fileExtension && !secureUrl.endsWith(`.${fileExtension}`)) {
-      secureUrl = `${secureUrl}.${fileExtension}`;
-      regularUrl = `${regularUrl}.${fileExtension}`;
-    }
-
     return {
-      url: regularUrl,
+      url: withRawExtension(result.url, resourceType, fileExtension),
       public_id: result.public_id,
-      secure_url: secureUrl,
+      secure_url: withRawExtension(result.secure_url, resourceType, fileExtension),
     };
   } catch (error: any) {
     console.error('Cloudinary upload error:', error);
@@ -141,92 +185,89 @@ export async function uploadFileToCloudinary(
 
 /**
  * Upload a file buffer to Cloudinary using stream method
- * Preserves original file format
+ * Preserves original file format. Retries once if Cloudinary reports a name clash.
  */
 export async function uploadBufferToCloudinary(
   buffer: Buffer,
   filename: string,
   mimeType?: string
 ): Promise<{ url: string; public_id: string; secure_url: string }> {
-  return new Promise((resolve, reject) => {
-    try {
-      // Determine resource type based on mime type and extension.
-      const fileExtension = filename.split('.').pop()?.toLowerCase() || '';
-      const isImage = mimeType?.startsWith('image/') || false;
-      const isPdf =
-        mimeType === 'application/pdf' ||
-        fileExtension === 'pdf';
-      const resourceType = (isImage || isPdf) ? 'image' : 'raw';
-      
-      // Sanitize filename for Cloudinary (remove special characters)
-      const sanitizedFilename = filename
-        .replace(/[^a-zA-Z0-9._-]/g, '_')
-        .replace(/\s+/g, '_');
-      
-      // Remove extension from public_id (Cloudinary will add it back based on format)
-      const publicIdWithoutExt = sanitizedFilename.replace(/\.[^/.]+$/, '');
-      
-      // Create upload stream with proper configuration
-      const uploadStream = cloudinary.uploader.upload_stream(
-        {
-          folder: FOLDER_NAME,
-          resource_type: resourceType,
-          public_id: publicIdWithoutExt,
-          ...(isPdf && resourceType === 'image' ? { format: 'pdf' } : {}),
-          // For raw files, preserve the original format
-          ...(resourceType === 'raw' && fileExtension ? { format: fileExtension } : {}),
-          use_filename: false, // We're using our own public_id
-          unique_filename: true, // Add unique suffix to avoid conflicts
-          overwrite: false, // Don't overwrite existing files
-        },
-        (error: any, result: any) => {
-          if (error) {
-            console.error('Cloudinary upload error:', error);
-            reject(new Error(`Failed to upload to Cloudinary: ${error.message}`));
-          } else if (result) {
-            // For raw files, ensure the URL includes the file extension
-            let secureUrl = result.secure_url;
-            let regularUrl = result.url;
-            
-            if (resourceType === 'raw' && fileExtension) {
-              // Cloudinary should preserve the extension, but ensure it's there
-              if (!secureUrl.endsWith(`.${fileExtension}`)) {
-                secureUrl = `${secureUrl}.${fileExtension}`;
-              }
-              if (!regularUrl.endsWith(`.${fileExtension}`)) {
-                regularUrl = `${regularUrl}.${fileExtension}`;
-              }
-            }
-            
-            resolve({
-              url: regularUrl,
-              public_id: result.public_id,
-              secure_url: secureUrl,
-            });
-          } else {
-            reject(new Error('Upload failed: No result returned'));
-          }
-        }
-      );
+  const attempt = (publicId: string) =>
+    new Promise<{ url: string; public_id: string; secure_url: string }>((resolve, reject) => {
+      try {
+        const fileExtension = filename.split('.').pop()?.toLowerCase() || '';
+        const isImage = mimeType?.startsWith('image/') || false;
+        const isPdf =
+          mimeType === 'application/pdf' ||
+          fileExtension === 'pdf';
+        const resourceType = (isImage || isPdf) ? 'image' : 'raw';
 
-      // Create readable stream from buffer and pipe to upload stream
-      const readable = new Readable();
-      readable.push(buffer);
-      readable.push(null); // Signal end of stream
-      readable.pipe(uploadStream);
-      
-      // Handle stream errors
-      readable.on('error', (err) => {
-        reject(new Error(`Stream error: ${err.message}`));
-      });
-      
-      uploadStream.on('error', (err) => {
-        reject(new Error(`Upload stream error: ${err.message}`));
-      });
-    } catch (err: any) {
-      reject(new Error(`Failed to prepare upload: ${err.message}`));
+        // Avoid forcing format on raw (Excel etc.) — same bug as disk upload path.
+        const uploadStream = cloudinary.uploader.upload_stream(
+          {
+            folder: FOLDER_NAME,
+            resource_type: resourceType,
+            public_id: publicId,
+            ...(isPdf && resourceType === 'image' ? { format: 'pdf' } : {}),
+            use_filename: false,
+            unique_filename: false,
+            overwrite: false,
+            timeout: 120_000,
+          },
+          (error: any, result: any) => {
+            if (error) {
+              console.error('Cloudinary upload error:', error);
+              reject(error);
+            } else if (result) {
+              resolve({
+                url: withRawExtension(result.url, resourceType, fileExtension),
+                public_id: result.public_id,
+                secure_url: withRawExtension(result.secure_url, resourceType, fileExtension),
+              });
+            } else {
+              reject(new Error('Upload failed: No result returned'));
+            }
+          },
+        );
+
+        // Chunk the buffer — a single push of ~1MB+ can stall/fail on some hosts.
+        const CHUNK = 64 * 1024;
+        const readable = new Readable({
+          read() {
+            // data is pushed below
+          },
+        });
+        for (let offset = 0; offset < buffer.length; offset += CHUNK) {
+          readable.push(buffer.subarray(offset, Math.min(offset + CHUNK, buffer.length)));
+        }
+        readable.push(null);
+        readable.pipe(uploadStream);
+
+        readable.on('error', (err) => {
+          reject(new Error(`Stream error: ${err.message}`));
+        });
+
+        uploadStream.on('error', (err) => {
+          reject(new Error(`Upload stream error: ${err.message}`));
+        });
+      } catch (err: any) {
+        reject(new Error(`Failed to prepare upload: ${err.message}`));
+      }
+    });
+
+  try {
+    return await attempt(uniquePublicId(filename));
+  } catch (first: any) {
+    if (!isAlreadyExistsError(first)) {
+      throw new Error(`Failed to upload to Cloudinary: ${first?.message || first}`);
     }
-  });
+    // Extremely rare race — retry with a fresh id.
+    try {
+      return await attempt(uniquePublicId(`retry_${filename}`));
+    } catch (second: any) {
+      throw new Error(`Failed to upload to Cloudinary: ${second?.message || second}`);
+    }
+  }
 }
 
 /**

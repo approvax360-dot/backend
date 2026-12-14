@@ -8,7 +8,7 @@
  * - Immutable conversation history
  */
 
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 
 export interface SlotValue<T = any> {
   value: T | null;
@@ -60,7 +60,7 @@ export class TaskSlotMemory {
   private askedFields: Set<keyof TaskSlots>;
   
   constructor(initialSlots?: Partial<TaskSlots>) {
-    this.sessionId = uuidv4();
+    this.sessionId = randomUUID();
     this.slots = {
       title: { value: null, confidence: 0, source: 'default', locked: false },
       description: { value: null, confidence: 0, source: 'default', locked: false },

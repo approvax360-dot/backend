@@ -24,9 +24,14 @@ import {
 } from '../services/sessionStateService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { invalidateApprovalBucketForUser } from '../services/approvalBucketCount';
+import { invalidateMeetingsCachesForOrg } from '../information/cache/tabCache';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
 import { scheduleMeetingSync } from '../services/calendarSync/syncEngine';
 import { format } from 'date-fns';
+
+function bustMeetingCaches(organizationId: string | null | undefined): void {
+  invalidateMeetingsCachesForOrg(organizationId);
+}
 
 // Helper function to compute displayNumber from itemNumber and parent
 const computeDisplayNumber = (itemNumber: number, parentItemNumber?: number | null): string => {
@@ -1152,6 +1157,7 @@ export const createDocument = async (req: AuthRequest, res: Response): Promise<v
       documentWithAllItems.agendaItems = agendaItemsWithDisplay;
     }
 
+    bustMeetingCaches(req.user?.organizationId);
     res.status(201).json(documentWithAllItems);
     if (documentWithAllItems?.id && documentWithAllItems.meetingDate) {
       setImmediate(() => scheduleMeetingSync(documentWithAllItems!.id));
@@ -1604,6 +1610,7 @@ export const updateDocument = async (req: AuthRequest, res: Response): Promise<v
       documentWithRelations.agendaItems = agendaItemsWithDisplay;
     }
 
+    bustMeetingCaches(req.user?.organizationId);
     res.json(documentWithRelations);
     if (documentWithRelations?.id) {
       setImmediate(() => scheduleMeetingSync(documentWithRelations!.id));
@@ -1750,6 +1757,7 @@ export const submitDocument = async (req: AuthRequest, res: Response): Promise<v
       },
     });
 
+    bustMeetingCaches(req.user?.organizationId);
     res.json({
       ...updatedWithRelations,
       _taskCreation: {
@@ -1932,6 +1940,7 @@ export const approveDocument = async (req: AuthRequest, res: Response): Promise<
     });
 
     invalidateApprovalBucketForUser(req.user!.userId, req.user!.organizationId);
+    bustMeetingCaches(req.user?.organizationId);
     res.json(updated);
     setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {
@@ -2128,6 +2137,7 @@ export const respondToInvitation = async (req: AuthRequest, res: Response): Prom
       });
     }
     
+    bustMeetingCaches(req.user?.organizationId);
     res.json(updated);
   } catch (error: any) {
     console.error('Respond to invitation error:', error);
@@ -2829,6 +2839,7 @@ export const updateMeetingPhase = async (req: AuthRequest, res: Response): Promi
       });
     }
 
+    bustMeetingCaches(req.user?.organizationId);
     res.json(updated);
     setImmediate(() => scheduleMeetingSync(id));
   } catch (error: any) {

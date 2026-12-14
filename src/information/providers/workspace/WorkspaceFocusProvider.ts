@@ -1,47 +1,28 @@
 import { AuthorizedContext } from '../../../middleware/authorizedContext';
 import { AuthRequest } from '../../../middleware/auth';
-import { cache, buildCacheKey } from '../../../utils/cacheProvider';
-import { WORKSPACE_FOCUS_CONTRACT } from '../../contracts/workspaceFocus.contract';
 import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
 import { countWorkspaceFocus } from '../../repositories/workspace/workspaceFocusRepository';
-
-const CACHE_NS = 'workspace-focus';
-
-function focusCacheKey(ctx: AuthorizedContext, fingerprint: string): string {
-  return buildCacheKey(CACHE_NS, ctx.organizationId, ctx.userId, fingerprint);
-}
-
-function filterFingerprint(req: AuthRequest): string {
-  const q = req.query;
-  return [
-    q.status,
-    q.assigneeId,
-    q.departmentId,
-    q.projectId,
-    q.folderId,
-    q.showOverdueOnly,
-    q.showParentRecurringOnly,
-    q.showChildTasksOnly,
-    q.showPendingRemindersOnly,
-    q.dueDateFrom,
-    q.dueDateTo,
-    q.search,
-    q.meMode,
-  ]
-    .map((p) => JSON.stringify(p ?? ''))
-    .join('|');
-}
+import {
+  taskReadCache,
+  workspaceFocusCacheKey,
+} from '../task/taskReadCache';
+import { taskFilterFingerprint } from '../task/taskFilterFingerprint';
 
 export class WorkspaceFocusProvider {
   async getFocus(ctx: AuthorizedContext, req: AuthRequest): Promise<WorkspaceFocusDto> {
-    const fingerprint = filterFingerprint(req);
-    const cacheKey = focusCacheKey(ctx, fingerprint);
-    const cached = cache.get<WorkspaceFocusDto>(cacheKey);
-    if (cached) return cached;
+    // Keep fingerprint aligned with task summary so warmup + invalidation share keys.
+    const fingerprint = taskFilterFingerprint(req);
+    const cacheKey = workspaceFocusCacheKey(
+      ctx.organizationId,
+      ctx.userId,
+      fingerprint,
+    );
 
-    const result = await countWorkspaceFocus(req);
-    cache.set(cacheKey, result, WORKSPACE_FOCUS_CONTRACT.cacheTtlMs);
-    return result;
+    return taskReadCache.getOrLoad(
+      cacheKey,
+      () => countWorkspaceFocus(req),
+      { route: 'workspace-focus', orgId: ctx.organizationId },
+    );
   }
 }
 

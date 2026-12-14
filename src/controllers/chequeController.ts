@@ -8,6 +8,13 @@ import { HandoverService } from '../services/handoverService';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs/promises';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateChequesCachesForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 // Configure multer for file uploads
 const storage = multer.diskStorage({
@@ -83,6 +90,7 @@ export const createCheque = async (req: AuthRequest, res: Response): Promise<voi
       batchId,
     });
 
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(201).json(cheque);
   } catch (error: any) {
     console.error('Create cheque error:', error);
@@ -107,6 +115,7 @@ export const bulkUploadCheques = async (req: AuthRequest, res: Response): Promis
       req.user!.organizationId || ''
     );
 
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(200).json(result);
   } catch (error: any) {
     console.error('Bulk upload error:', error);
@@ -128,17 +137,30 @@ export const listCheques = async (req: AuthRequest, res: Response): Promise<void
       limit = 50,
       offset = 0,
     } = req.query;
+    const orgId = req.user!.organizationId;
+    const userId = req.user!.userId;
+    const key = buildCacheKey(
+      TAB_NS.chequesList,
+      orgId,
+      userId,
+      fingerprintQuery([status, chequeDateFrom, chequeDateTo, search, role, limit, offset]),
+    );
 
-    const result = await ChequeService.listCheques({
-      status: status as string,
-      dueDateFrom: chequeDateFrom ? new Date(chequeDateFrom as string) : undefined,
-      dueDateTo: chequeDateTo ? new Date(chequeDateTo as string) : undefined,
-      search: search as string,
-      role: role as string,
-      userId: req.user!.userId,
-      limit: parseInt(limit as string),
-      offset: parseInt(offset as string),
-    });
+    const result = await moduleReadCache.getOrLoad(
+      key,
+      () =>
+        ChequeService.listCheques({
+          status: status as string,
+          dueDateFrom: chequeDateFrom ? new Date(chequeDateFrom as string) : undefined,
+          dueDateTo: chequeDateTo ? new Date(chequeDateTo as string) : undefined,
+          search: search as string,
+          role: role as string,
+          userId,
+          limit: parseInt(limit as string),
+          offset: parseInt(offset as string),
+        }),
+      { route: 'cheques-list', orgId },
+    );
 
     res.status(200).json(result);
   } catch (error: any) {
@@ -182,6 +204,7 @@ export const issueCheque = async (req: AuthRequest, res: Response): Promise<void
       notes,
       targetStageOrder ? parseInt(targetStageOrder) : undefined
     );
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(200).json(cheque);
   } catch (error: any) {
     console.error('Issue cheque error:', error);
@@ -233,6 +256,7 @@ export const acceptCheque = async (req: AuthRequest, res: Response): Promise<voi
     }
 
     const updatedCheque = await ChequeService.acceptCheque(id, req.user!.userId, notes, metadata);
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(200).json(updatedCheque);
   } catch (error: any) {
     console.error('Accept cheque error:', error);
@@ -350,6 +374,7 @@ export const verifyOtpAndHandover = async (req: AuthRequest, res: Response): Pro
       handedBy: req.user!.userId,
     });
 
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(200).json(result);
   } catch (error: any) {
     console.error('Verify OTP and handover error:', error);
@@ -371,6 +396,7 @@ export const cancelCheque = async (req: AuthRequest, res: Response): Promise<voi
     }
 
     const cheque = await ChequeService.cancelCheque(id, req.user!.userId, reason);
+    invalidateChequesCachesForOrg(req.user?.organizationId);
     res.status(200).json(cheque);
   } catch (error: any) {
     console.error('Cancel cheque error:', error);

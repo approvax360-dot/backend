@@ -4,6 +4,13 @@ import prisma from '../database';
 import { buildOrganizationFilter } from '../utils/organizationFilter';
 import { createNotification, NotificationTypes } from '../services/notificationService';
 import { differenceInDays, isAfter, addHours } from 'date-fns';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateInfoDeskCachesForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 /**
  * Calculate recipients based on target audience settings
@@ -134,6 +141,7 @@ export const createInfoDeskItem = async (req: AuthRequest, res: Response): Promi
       },
     });
 
+    invalidateInfoDeskCachesForOrg(req.user?.organizationId);
     res.status(201).json(infoDeskItem);
   } catch (error: any) {
     console.error('Create InfoDesk item error:', error);
@@ -205,6 +213,7 @@ export const updateInfoDeskItem = async (req: AuthRequest, res: Response): Promi
       },
     });
 
+    invalidateInfoDeskCachesForOrg(req.user?.organizationId);
     res.json(updated);
   } catch (error: any) {
     console.error('Update InfoDesk item error:', error);
@@ -303,6 +312,7 @@ export const publishInfoDeskItem = async (req: AuthRequest, res: Response): Prom
       // Don't fail the publish if notifications fail
     }
 
+    invalidateInfoDeskCachesForOrg(req.user?.organizationId);
     res.json(published);
   } catch (error: any) {
     console.error('Publish InfoDesk item error:', error);
@@ -318,6 +328,18 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
   try {
     const userId = req.user!.userId;
     const { tab = 'all' } = req.query; // 'all' | 'unread' | 'pending_acknowledgment' | 'acknowledged' | 'expired'
+    const orgId = req.user!.organizationId;
+    const inboxKey = buildCacheKey(
+      TAB_NS.infoDeskInbox,
+      orgId,
+      userId,
+      fingerprintQuery([tab]),
+    );
+    const cachedInbox = moduleReadCache.get<unknown>(inboxKey);
+    if (cachedInbox !== undefined) {
+      res.json(cachedInbox);
+      return;
+    }
 
     // Get user's organization
     const user = await prisma.user.findUnique({
@@ -448,6 +470,7 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
       filteredItems = filteredItems.filter((item) => item.isExpired);
     }
 
+    moduleReadCache.set(inboxKey, filteredItems);
     res.json(filteredItems);
   } catch (error: any) {
     console.error('Get InfoDesk inbox error:', error);
@@ -462,29 +485,34 @@ export const getInfoDeskInbox = async (req: AuthRequest, res: Response): Promise
 export const getMyDrafts = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-
-    // Get both drafts AND published items created by the user
-    const myItems = await prisma.infoDeskItem.findMany({
-      where: {
-        createdById: userId,
-        status: { in: ['draft', 'published'] }, // Show both drafts and published
-      },
-      include: {
-        creator: { select: { id: true, name: true, email: true } },
-        contactUser: { select: { id: true, name: true, email: true } },
-        contactDepartment: { select: { id: true, name: true } },
-        attachments: true,
-        _count: {
-          select: {
-            recipients: true,
-            acknowledgments: true,
+    const orgId = req.user!.organizationId;
+    const draftsKey = buildCacheKey(TAB_NS.infoDeskDrafts, orgId, userId);
+    const myItems = await moduleReadCache.getOrLoad(
+      draftsKey,
+      async () =>
+        prisma.infoDeskItem.findMany({
+          where: {
+            createdById: userId,
+            status: { in: ['draft', 'published'] },
           },
-        },
-      },
-      orderBy: {
-        updatedAt: 'desc',
-      },
-    });
+          include: {
+            creator: { select: { id: true, name: true, email: true } },
+            contactUser: { select: { id: true, name: true, email: true } },
+            contactDepartment: { select: { id: true, name: true } },
+            attachments: true,
+            _count: {
+              select: {
+                recipients: true,
+                acknowledgments: true,
+              },
+            },
+          },
+          orderBy: {
+            updatedAt: 'desc',
+          },
+        }),
+      { route: 'infodesk-drafts', orgId },
+    );
 
     res.json(myItems);
   } catch (error: any) {
@@ -620,6 +648,7 @@ export const acknowledgeInfoDeskItem = async (req: AuthRequest, res: Response): 
       },
     });
 
+    invalidateInfoDeskCachesForOrg(req.user?.organizationId);
     res.json(acknowledgment);
   } catch (error: any) {
     console.error('Acknowledge InfoDesk item error:', error);
@@ -798,6 +827,7 @@ export const remindPendingUsers = async (req: AuthRequest, res: Response): Promi
       })
     );
 
+    invalidateInfoDeskCachesForOrg(req.user?.organizationId);
     res.json({
       message: `Reminders sent to ${reminders.filter((r) => r !== null).length} users`,
       reminders: reminders.filter((r) => r !== null),

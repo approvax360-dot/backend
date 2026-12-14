@@ -41,6 +41,8 @@ import { buildAuthorizedContext } from '../middleware/authorizedContext';
 import { authorizeTask } from '../access/taskAccess';
 import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
+import { waitingOnCacheKey } from '../information/providers/task/taskReadCache';
+import { moduleReadCache } from '../information/cache/tabCache';
 import { buildWaitingOnItems } from '../services/waitingOnService';
 import {
   initializeReminder,
@@ -68,7 +70,13 @@ import {
 import { createTaskMentionMessage } from '../services/chatService';
 import fs from 'fs/promises';
 import ExcelJS from 'exceljs';
-import { uploadBufferToCloudinary, deleteFileFromCloudinary, extractPublicIdFromUrl } from '../utils/cloudinary';
+import {
+  uploadFileToCloudinary,
+  uploadBufferToCloudinary,
+  deleteFileFromCloudinary,
+  extractPublicIdFromUrl,
+  uniquifyAttachmentFilename,
+} from '../utils/cloudinary';
 import {
   findLocalUploadFile,
   getCloudinaryDeliveryUrl,
@@ -1788,30 +1796,40 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
       return;
     }
 
-    // Read file buffer
-    let fileBuffer: Buffer;
-    try {
-      fileBuffer = await fs.readFile(file.path);
-    } catch (readError: any) {
-      await fs.unlink(file.path).catch(() => {});
-      console.error('Error reading file:', readError);
-      res.status(500).json({ error: 'Failed to read uploaded file', details: readError.message });
-      return;
-    }
-    
-    // Upload to Cloudinary
+    // If this filename already exists on the task, prefix with date_time
+    // e.g. report.xlsx → 20261212_171522_report.xlsx
+    const existing = await prisma.attachment.findMany({
+      where: { taskId: actualTaskId },
+      select: { filename: true },
+    });
+    const displayName = uniquifyAttachmentFilename(
+      file.originalname,
+      existing.map((a) => a.filename),
+    );
+
+    // Prefer disk upload (multer already wrote the file) — more reliable for
+    // Excel ~900KB–2MB than streaming the whole buffer in one shot.
     let cloudinaryResult;
     try {
-      cloudinaryResult = await uploadBufferToCloudinary(
-        fileBuffer,
-        file.originalname,
-        file.mimetype
-      );
-    } catch (cloudinaryError: any) {
-      await fs.unlink(file.path).catch(() => {});
-      console.error('Cloudinary upload error:', cloudinaryError);
-      res.status(500).json({ error: 'Failed to upload to Cloudinary', details: cloudinaryError.message });
-      return;
+      cloudinaryResult = await uploadFileToCloudinary(file.path, displayName);
+    } catch (diskErr: any) {
+      console.warn('[Upload] Disk Cloudinary upload failed, retrying via buffer:', diskErr?.message);
+      try {
+        const fileBuffer = await fs.readFile(file.path);
+        cloudinaryResult = await uploadBufferToCloudinary(
+          fileBuffer,
+          displayName,
+          file.mimetype,
+        );
+      } catch (cloudinaryError: any) {
+        await fs.unlink(file.path).catch(() => {});
+        console.error('Cloudinary upload error:', cloudinaryError);
+        res.status(500).json({
+          error: `Failed to upload “${displayName}” (${(file.size / 1024).toFixed(0)} KB). Please try again.`,
+          details: cloudinaryError.message,
+        });
+        return;
+      }
     }
 
     // Delete local file after upload
@@ -1822,7 +1840,7 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
       data: {
         taskId: actualTaskId,
         userId: req.user!.userId,
-        filename: file.originalname,
+        filename: displayName,
         filepath: cloudinaryResult.secure_url, // Store Cloudinary URL
         fileSize: file.size,
         mimeType: file.mimetype,
@@ -1840,8 +1858,8 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
         action: 'attachment_added',
         fieldName: null,
         oldValue: null,
-        newValue: file.originalname,
-        description: `${user?.name || 'Someone'} uploaded ${file.originalname}`,
+        newValue: displayName,
+        description: `${user?.name || 'Someone'} uploaded ${displayName}`,
       },
     });
 
@@ -2662,7 +2680,13 @@ export const getResubmissionTasks = async (req: AuthRequest, res: Response): Pro
 // Also includes tasks that user created and assigned to someone
 export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const items = await buildWaitingOnItems(req.user!.userId);
+    const orgId = req.user!.organizationId;
+    const userId = req.user!.userId;
+    const items = await moduleReadCache.getOrLoad(
+      waitingOnCacheKey(orgId, userId),
+      () => buildWaitingOnItems(userId),
+      { route: 'waiting-on', orgId },
+    );
     res.json(items);
   } catch (error: any) {
     console.error('Get waiting-on tasks error:', error);

@@ -7,7 +7,8 @@ export const WORKSPACE_FOCUS_CONTRACT = {
   performanceBudgetMs: 100,
   performanceBudgetKb: 2,
   cognitiveBudget: { maxCards: 5 },
-  cacheTtlMs: 30_000,
+  /** Same policy as task summary — see taskReadCache (7d TTL + LRU + slide). */
+  cacheTtlMs: 7 * 24 * 60 * 60 * 1000,
 };
 
 /** Needs-attention = overdue | due today | pending approval | resubmission required. */

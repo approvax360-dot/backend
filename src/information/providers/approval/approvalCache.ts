@@ -1,12 +1,15 @@
-import { cache, buildCacheKey } from '../../../utils/cacheProvider';
+import {
+  buildCacheKey,
+  invalidateApprovalBucketForUser,
+  moduleReadCache,
+  TAB_NS,
+} from '../../cache/tabCache';
 
-export const APPROVAL_BUCKET_TTL_MS = 30 * 1000;
-const COUNT_NS = 'approval-bucket-count';
-const LIST_NS = 'approval-bucket';
-export const PENDING_ATTENTION_NS = 'approval-attention-pending';
+export const APPROVAL_BUCKET_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const PENDING_ATTENTION_NS = TAB_NS.approvalsPending;
 
 export function approvalBucketCountKey(userId: string): string {
-  return buildCacheKey(COUNT_NS, null, userId);
+  return buildCacheKey(TAB_NS.approvalsCount, null, userId);
 }
 
 export function approvalBucketListKey(
@@ -14,14 +17,7 @@ export function approvalBucketListKey(
   userId: string,
   scope: 'all' | 'pending',
 ): string {
-  return buildCacheKey(LIST_NS, organizationId, userId, scope);
+  return buildCacheKey(TAB_NS.approvalsList, organizationId, userId, scope);
 }
 
-export function invalidateApprovalBucketForUser(
-  userId: string,
-  organizationId: string | null | undefined,
-): void {
-  cache.delete(approvalBucketCountKey(userId));
-  cache.deleteByPrefix(buildCacheKey(LIST_NS, organizationId, userId));
-  cache.deleteByPrefix(buildCacheKey(PENDING_ATTENTION_NS, organizationId, userId));
-}
+export { invalidateApprovalBucketForUser, moduleReadCache, TAB_NS };
