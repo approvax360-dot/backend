@@ -29,6 +29,15 @@ jobs:
           port: ${{ secrets.DEPLOY_PORT }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
+            set -e
+            mkdir -p ~/.ssh
+            chmod 700 ~/.ssh
+            touch ~/.ssh/known_hosts
+            chmod 644 ~/.ssh/known_hosts
+            # VPS git fetch uses SSH to github.com — empty/stale known_hosts
+            # causes "Host key verification failed" even when Actions→VPS SSH works.
+            ssh-keygen -R github.com 2>/dev/null || true
+            ssh-keyscan -t ed25519,rsa,ecdsa github.com >> ~/.ssh/known_hosts 2>/dev/null
             /home/deploy/deploy.sh
 
       - name: Health check
