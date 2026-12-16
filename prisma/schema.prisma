@@ -143,6 +143,18 @@ model User {
   notePermissions       NotePermission[] @relation("NotePermissionUser")
   grantedNotePermissions NotePermission[] @relation("NotePermissionGrantedBy")
 
+  // Snag management
+  snagMemberships     SnagProjectMember[]
+  snagsCreated        SnagItem[]          @relation("SnagCreator")
+  snagsDenaging       SnagItem[]          @relation("SnagDenager")
+  snagsApproving      SnagItem[]          @relation("SnagApprover")
+  snagIterations      SnagIteration[]     @relation("SnagIterationDenager")
+  snagAttachments     SnagAttachment[]    @relation("SnagAttachmentUploader")
+  snagDecisions       SnagDecision[]      @relation("SnagDecisionActor")
+
+  // List lookups filter by org (+ active for assignee pickers)
+  @@index([organizationId])
+  @@index([organizationId, active])
   @@map("users")
 }
 
@@ -165,6 +177,7 @@ model Department {
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
 
+  @@index([organizationId])
   @@map("departments")
 }
 
@@ -198,8 +211,15 @@ model Project {
   pcsActualSpends         PcsActualSpend[]
   pcsExternalAccessGrants PcsExternalAccessGrant[]
 
+  snagConfig       SnagProjectConfig?
+  snagMembers      SnagProjectMember[]
+  snagLocations    SnagLocation[]
+  snagItems        SnagItem[]
+  snagUnitProgress SnagUnitProgress[]
+
   @@index([createdById])
   @@index([organizationId])
+  @@index([organizationId, isArchived])
   @@index([pcsEnabled])
   @@map("projects")
 }
@@ -1791,6 +1811,10 @@ model Organization {
   pcsWorkPackages              PcsWorkPackage[]
   pcsExternalParties           PcsExternalParty[]
 
+  snagProjectConfigs SnagProjectConfig[]
+  snagLocations      SnagLocation[]
+  snagItems          SnagItem[]
+
   @@index([status])
   @@index([plan])
   @@index([planId])
@@ -2646,4 +2670,200 @@ model PcsExternalAccessGrant {
   @@index([projectId])
   @@index([externalUserId])
   @@map("pcs_external_access_grants")
+}
+
+// ============================================
+// Construction Snag Management
+// ============================================
+
+model SnagProjectConfig {
+  id             String       @id @default(uuid()) @map("_id")
+  projectId      String       @unique
+  project        Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enabled        Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([organizationId])
+  @@map("snag_project_configs")
+}
+
+model SnagProjectMember {
+  id             String   @id @default(uuid()) @map("_id")
+  projectId      String
+  project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  enrolled       Boolean  @default(true)
+  isSnagger      Boolean  @default(false)
+  isDenager      Boolean  @default(false)
+  isCustomer     Boolean  @default(false)
+  isLevel2       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([projectId, userId])
+  @@index([projectId])
+  @@index([userId])
+  @@map("snag_project_members")
+}
+
+model SnagLocation {
+  id             String        @id @default(uuid()) @map("_id")
+  projectId      String
+  project        Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  parentId       String?
+  parent         SnagLocation? @relation("SnagLocationTree", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children       SnagLocation[] @relation("SnagLocationTree")
+  /// building | floor | lobby | unit | area
+  type           String
+  name           String
+  sortOrder      Int           @default(0)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  snagItems    SnagItem[]
+  unitProgress SnagUnitProgress?
+
+  @@index([projectId])
+  @@index([projectId, type])
+  @@index([parentId])
+  @@index([organizationId])
+  @@map("snag_locations")
+}
+
+/// Per-unit layer progress: L1 → L2 → L3(optional) → Customer
+model SnagUnitProgress {
+  id               String       @id @default(uuid()) @map("_id")
+  projectId        String
+  project          Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  locationId       String       @unique
+  location         SnagLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  organizationId   String?
+  level1Done       Boolean      @default(false)
+  level2Done       Boolean      @default(false)
+  level3Done       Boolean      @default(false)
+  /// true when user skipped optional L3 after L2
+  level3Skipped    Boolean      @default(false)
+  customerReady    Boolean      @default(false)
+  customerDone     Boolean      @default(false)
+  updatedAt        DateTime     @updatedAt
+  createdAt        DateTime     @default(now())
+
+  @@unique([projectId, locationId])
+  @@index([projectId])
+  @@map("snag_unit_progress")
+}
+
+model SnagItem {
+  id             String        @id @default(uuid()) @map("_id")
+  projectId      String
+  project        Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  locationId     String
+  location       SnagLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  title          String
+  description    String?
+  /// civil | electrical | plumbing | finishing | other
+  category       String        @default("other")
+  /// Vendor connected to this snag (optional)
+  vendorName     String?
+  /// Unit layer: 1 | 2 | 3(optional) | 4(customer)
+  unitLevel      Int           @default(1)
+  /// awaiting_denage | awaiting_verify | clarification | verified
+  /// | awaiting_customer | awaiting_creator_final | closed | rejected
+  status         String        @default("awaiting_denage")
+  /// workflow step within the layer (denage/verify), not unit layer
+  currentLevel   Int           @default(1)
+  createdById    String
+  createdBy      User          @relation("SnagCreator", fields: [createdById], references: [id])
+  /// Assigned denager — only this user densags
+  denagerId      String?
+  denager        User?         @relation("SnagDenager", fields: [denagerId], references: [id], onDelete: SetNull)
+  /// Who verifies denage (defaults to creator). Completing verify closes their task.
+  approverId     String?
+  approver       User?         @relation("SnagApprover", fields: [approverId], references: [id], onDelete: SetNull)
+  /// Open task for assigned denager to densag
+  denageTaskId   String?
+  /// Open task created for approver/creator when denager submits
+  verifyTaskId   String?
+  readyForCustomer Boolean     @default(false)
+  duplicateOfId  String?
+  closedAt       DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  iterations  SnagIteration[]
+  attachments SnagAttachment[]
+  decisions   SnagDecision[]
+
+  @@index([projectId])
+  @@index([projectId, status])
+  @@index([locationId])
+  @@index([organizationId])
+  @@index([denagerId])
+  @@index([approverId])
+  @@index([createdById])
+  @@map("snag_items")
+}
+
+model SnagIteration {
+  id          String   @id @default(uuid()) @map("_id")
+  snagId      String
+  snag        SnagItem @relation(fields: [snagId], references: [id], onDelete: Cascade)
+  sequence    Int
+  denagerId   String
+  denager     User     @relation("SnagIterationDenager", fields: [denagerId], references: [id])
+  remarks     String?
+  submittedAt DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  attachments SnagAttachment[]
+
+  @@index([snagId])
+  @@index([denagerId])
+  @@map("snag_iterations")
+}
+
+model SnagAttachment {
+  id           String         @id @default(uuid()) @map("_id")
+  snagId       String
+  snag         SnagItem       @relation(fields: [snagId], references: [id], onDelete: Cascade)
+  iterationId  String?
+  iteration    SnagIteration? @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+  /// defect | proof | other
+  kind         String         @default("other")
+  url          String
+  fileName     String?
+  mimeType     String?
+  uploadedById String
+  uploadedBy   User           @relation("SnagAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime       @default(now())
+
+  @@index([snagId])
+  @@index([iterationId])
+  @@map("snag_attachments")
+}
+
+model SnagDecision {
+  id        String   @id @default(uuid()) @map("_id")
+  snagId    String
+  snag      SnagItem @relation(fields: [snagId], references: [id], onDelete: Cascade)
+  /// 1 | 2 | 3
+  level     Int
+  /// pass | fail | reject | accept | clarify | duplicate | cancel
+  decision  String
+  reason    String?
+  actorId   String
+  actor     User     @relation("SnagDecisionActor", fields: [actorId], references: [id])
+  createdAt DateTime @default(now())
+
+  @@index([snagId])
+  @@index([snagId, level])
+  @@map("snag_decisions")
 }

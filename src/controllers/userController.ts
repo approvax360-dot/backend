@@ -1,9 +1,46 @@
-    import { Response } from 'express';
+import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { checkUserLimit } from '../services/userLimitService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { hashPassword } from '../utils/password';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateLookupUsersForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
+
+/** Assignee / form picker fields — never password or heavy membership trees. */
+const USER_LOOKUP_SELECT = {
+  id: true,
+  name: true,
+  email: true,
+  role: true,
+  additionalRoles: true,
+  departmentId: true,
+  active: true,
+  createdAt: true,
+  updatedAt: true,
+  department: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+} as const;
+
+/** Admin panel needs memberships; only when explicitly requested. */
+const USER_ADMIN_MEMBERSHIPS_SELECT = {
+  departmentMemberships: {
+    include: {
+      department: { select: { id: true, name: true } },
+      accessProfile: { select: { id: true, name: true } },
+      overrides: true,
+    },
+  },
+} as const;
 
 export const getUsers = async (req: AuthRequest, res: Response): Promise<void> => {
   // Set CORS headers before any response
@@ -16,52 +53,46 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
   } else {
     res.setHeader('Access-Control-Allow-Origin', '*');
   }
-  
+
   try {
     const orgFilter = buildOrganizationFilter(req);
-    const { includeInactive } = req.query;
-    
-    const where: any = {
+    const includeInactive = req.query.includeInactive === 'true';
+    // Admin user management (`includeInactive`) or explicit flag — not every admin form open.
+    const includeMemberships =
+      req.query.includeMemberships === 'true' || includeInactive;
+
+    const where: Record<string, unknown> = {
       ...orgFilter,
     };
-    
-    // By default, exclude inactive users unless explicitly requested
-    if (includeInactive !== 'true') {
+
+    // Indexed filter: organizationId + active (see User @@index)
+    if (!includeInactive) {
       where.active = true;
     }
-    
-    const users = await prisma.user.findMany({
-      where,
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        additionalRoles: true,
-        departmentId: true,
-        active: true,
-        createdAt: true,
-        updatedAt: true,
-        department: {
+
+    const orgId =
+      (orgFilter as { organizationId?: string }).organizationId ??
+      req.user?.organizationId ??
+      null;
+    const cacheKey = buildCacheKey(
+      TAB_NS.lookupUsers,
+      orgId,
+      fingerprintQuery([includeInactive, includeMemberships]),
+    );
+
+    const users = await moduleReadCache.getOrLoad(
+      cacheKey,
+      async () =>
+        prisma.user.findMany({
+          where,
           select: {
-            id: true,
-            name: true,
+            ...USER_LOOKUP_SELECT,
+            ...(includeMemberships ? USER_ADMIN_MEMBERSHIPS_SELECT : {}),
           },
-        },
-        ...(req.user?.role === 'admin'
-          ? {
-              departmentMemberships: {
-                include: {
-                  department: { select: { id: true, name: true } },
-                  accessProfile: { select: { id: true, name: true } },
-                  overrides: true,
-                },
-              },
-            }
-          : {}),
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+          orderBy: { createdAt: 'desc' },
+        }),
+      { route: 'GET /users', orgId },
+    );
 
     res.json(users);
   } catch (error: any) {
@@ -305,6 +336,7 @@ export const createUser = async (req: AuthRequest, res: Response): Promise<void>
       });
     });
 
+    invalidateLookupUsersForOrg(user?.organizationId ?? finalOrganizationId ?? req.user?.organizationId);
     res.status(201).json(user);
   } catch (error: any) {
     console.error('Create user error:', error);
@@ -439,6 +471,7 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
       return user;
     });
 
+    invalidateLookupUsersForOrg(existingUser.organizationId ?? req.user?.organizationId);
     res.json(result);
   } catch (error: any) {
     console.error('Update user error:', error);
@@ -497,6 +530,7 @@ export const deleteUser = async (req: AuthRequest, res: Response): Promise<void>
         data: { active: false },
       });
 
+      invalidateLookupUsersForOrg(user.organizationId ?? req.user?.organizationId);
       res.json({ 
         message: 'User deactivated successfully (cannot delete user with related records)',
         deactivated: true,
@@ -516,6 +550,7 @@ export const deleteUser = async (req: AuthRequest, res: Response): Promise<void>
       where: { id },
     });
 
+    invalidateLookupUsersForOrg(user.organizationId ?? req.user?.organizationId);
     res.json({ message: 'User deleted successfully' });
   } catch (error: any) {
     console.error('Delete user error:', error);

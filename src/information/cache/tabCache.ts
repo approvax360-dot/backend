@@ -24,6 +24,10 @@ export const TAB_NS = {
   notesList: 'notes-list',
   chequesList: 'cheques-list',
   remindersList: 'reminders-list',
+  /** Slim org lookups used by create-task / forms (Phase 1 speed). */
+  lookupUsers: 'lookup-users',
+  lookupProjects: 'lookup-projects',
+  lookupDepartments: 'lookup-departments',
 } as const;
 
 export { moduleReadCache, fingerprintQuery, buildCacheKey };
@@ -104,4 +108,31 @@ export function invalidateRemindersCachesForOrg(
   organizationId: string | null | undefined,
 ): void {
   invalidateOrgNamespace(TAB_NS.remindersList, organizationId);
+}
+
+/** Users / projects / departments form lookups. */
+export function invalidateLookupCachesForOrg(
+  organizationId: string | null | undefined,
+): void {
+  invalidateOrgNamespace(TAB_NS.lookupUsers, organizationId);
+  invalidateOrgNamespace(TAB_NS.lookupProjects, organizationId);
+  invalidateOrgNamespace(TAB_NS.lookupDepartments, organizationId);
+}
+
+export function invalidateLookupUsersForOrg(
+  organizationId: string | null | undefined,
+): void {
+  invalidateOrgNamespace(TAB_NS.lookupUsers, organizationId);
+}
+
+export function invalidateLookupProjectsForOrg(
+  organizationId: string | null | undefined,
+): void {
+  invalidateOrgNamespace(TAB_NS.lookupProjects, organizationId);
+}
+
+export function invalidateLookupDepartmentsForOrg(
+  organizationId: string | null | undefined,
+): void {
+  invalidateOrgNamespace(TAB_NS.lookupDepartments, organizationId);
 }

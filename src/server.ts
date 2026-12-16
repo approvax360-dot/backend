@@ -62,6 +62,7 @@ import eventRoutes from './routes/events';
 import { mobileSyncGuard } from './middleware/mobileSyncGuard';
 import { sseEventMiddleware } from './middleware/sseEventMiddleware';
 import pcsRoutes from './pcs/routes';
+import snagRoutes from './routes/snag';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -69,6 +70,7 @@ import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
 import { moduleReadCache } from './information/cache/tabCache';
+import { startLookupWarmAndIdleKeepAlive } from './services/lookupWarmService';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
@@ -218,6 +220,8 @@ app.options('*', (req, res) => {
   const allowedOrigins = [
     'https://www.approvax360.cloud',
     'https://approvax360.cloud',
+    'https://testing.approvax360.cloud',
+    'https://api-testing.approvax360.cloud',
     'http://localhost:5173',
     'http://localhost:3000',
     'http://localhost:5174',
@@ -561,6 +565,7 @@ app.use('/api/erne', erneRoutes);
 app.use('/api/momentum', momentumRoutes);
 app.use('/api/my-rhythm', personalRhythmRoutes);
 app.use('/api/pcs', pcsRoutes);
+app.use('/api/snag', snagRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -783,12 +788,16 @@ const startServer = async () => {
       console.log(`🔗 Test personal tasks route: http://localhost:${PORT}/api/personal-tasks/test`);
       console.log(`🔔 Socket.IO server initialized`);
 
-      // Shared tab read cache (tasks, approvals, meetings, InfoDesk, notes,
-      // cheques, reminders, waiting-on): Plan B on cold miss, Plan A on hits.
+      // Shared tab + lookup read cache: Plan B on cold miss, Plan A on hits.
       const cacheStats = moduleReadCache.getStats();
       console.log(
         `[module-cache] ready (empty=${moduleReadCache.isEmpty} size=${cacheStats.size} log=logs/module-read-cache.log)`,
       );
+
+      // Phase 2: boot-warm slim users/projects/depts + idle Mongo ping/re-warm.
+      void startLookupWarmAndIdleKeepAlive().catch((err: any) => {
+        console.warn('[lookup-warm] start failed:', err?.message || err);
+      });
 
       // Warm frequently used ERNE TTS responses in background.
       void prewarmElevenLabsCache().catch((err: any) => {
