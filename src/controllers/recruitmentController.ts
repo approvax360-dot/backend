@@ -16,7 +16,7 @@ import { sendInterviewScheduledMails, sendOfferLetterMail, recruitmentWorkspaceU
 import { previewResumeHtml, resolveResumeDiskPath, resumeContentType, scanResumeFile } from '../services/recruitment/resumeScan';
 import { addJobRole, listJobRoles } from '../services/recruitment/jobRoles';
 import { addWorkLocation, DEFAULT_WORK_LOCATION, listWorkLocations, updateWorkLocation } from '../services/recruitment/workLocations';
-import { getOfferExtras, saveOfferExtras } from '../services/recruitment/offerExtras';
+import { getOfferExtras, saveOfferExtras, type OfferExtras, type OfferFile } from '../services/recruitment/offerExtras';
 import { getOfferTemplate, renderOfferTemplate, saveOfferTemplate } from '../services/recruitment/offerTemplate';
 import { syncInterviewCalendar } from '../services/recruitment/recruitmentCalendar';
 
@@ -1293,11 +1293,22 @@ export const closeInterviewsToOffer = async (req: AuthRequest, res: Response): P
   }
 };
 
-function offerExtrasFromBody(body: Record<string, unknown> | undefined) {
+function offerExtrasFromBody(body: Record<string, unknown> | undefined): Partial<OfferExtras> {
+  const attachments = Array.isArray(body?.attachments)
+    ? (body.attachments as unknown[])
+        .map((row) => {
+          const file = (row || {}) as { url?: unknown; name?: unknown };
+          const url = String(file.url || '').trim();
+          const name = String(file.name || '').trim();
+          if (!url) return null;
+          return { url, name: name || url };
+        })
+        .filter((file): file is OfferFile => file !== null)
+    : undefined;
   return {
     letterUrl: body?.letterUrl !== undefined ? String(body.letterUrl || '') : undefined,
     letterName: body?.letterName !== undefined ? String(body.letterName || '') : undefined,
-    attachments: Array.isArray(body?.attachments) ? (body?.attachments as { url?: string; name?: string }[]) : undefined,
+    attachments,
     emailSubject: body?.emailSubject !== undefined ? String(body.emailSubject || '') : undefined,
     emailBody: body?.emailBody !== undefined ? String(body.emailBody || '') : undefined,
   };
