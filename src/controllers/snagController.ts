@@ -1,8 +1,11 @@
 import { Response } from 'express';
+import ExcelJS from 'exceljs';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { notifyTaskAssigned } from '../services/notificationService';
+import { sheetToJson } from '../utils/excelUtils';
+import { getSnagLevelNames, saveSnagLevelNames, snagTrade } from '../services/snagLevelNames';
 
 const userBrief = { id: true, name: true, email: true } as const;
 
@@ -22,7 +25,7 @@ async function createSnagAssignedTask(args: {
   const task = await prisma.task.create({
     data: {
       title: args.title,
-      description: `${args.description}\n\nOpen Snagger: /snag/items/${args.snagId}\nSnag ID: ${args.snagId}`,
+      description: `${args.description}\n\nOpen Snagger: /pcs/snag/items/${args.snagId}\nSnag ID: ${args.snagId}`,
       creatorId: args.creatorId,
       assigneeId: args.assigneeId,
       assigneeType: 'user',
@@ -311,6 +314,20 @@ export const listSnagProjects = async (req: AuthRequest, res: Response): Promise
   }
 };
 
+async function orgHasProjectControl(organizationId?: string | null): Promise<boolean> {
+  if (!organizationId) return false;
+  const feature = await prisma.organizationFeature.findUnique({
+    where: {
+      organizationId_featureKey: {
+        organizationId,
+        featureKey: 'project_control',
+      },
+    },
+    select: { enabled: true },
+  });
+  return !!feature?.enabled;
+}
+
 /** Org projects that can be enabled for snag (admin). */
 export const listEligibleProjects = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -320,11 +337,15 @@ export const listEligibleProjects = async (req: AuthRequest, res: Response): Pro
     }
     const orgFilter = buildOrganizationFilter(req);
     const projects = await prisma.project.findMany({
-      where: { ...orgFilter, isArchived: false },
+      where: {
+        ...orgFilter,
+        isArchived: false,
+      },
       select: {
         id: true,
         name: true,
         color: true,
+        pcsEnabled: true,
         snagConfig: { select: { id: true, enabled: true } },
       },
       orderBy: { name: 'asc' },
@@ -345,7 +366,7 @@ export const enableSnagProject = async (req: AuthRequest, res: Response): Promis
     const { projectId } = req.params;
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      select: { id: true, organizationId: true },
+      select: { id: true, organizationId: true, pcsEnabled: true },
     });
     if (!project) {
       res.status(404).json({ error: 'Project not found' });
@@ -355,6 +376,13 @@ export const enableSnagProject = async (req: AuthRequest, res: Response): Promis
     if (!ok) {
       res.status(403).json({ error: 'Access denied' });
       return;
+    }
+    const pcsOn = await orgHasProjectControl(project.organizationId);
+    if (pcsOn && !project.pcsEnabled) {
+      await prisma.project.update({
+        where: { id: projectId },
+        data: { pcsEnabled: true },
+      });
     }
 
     const config = await prisma.snagProjectConfig.upsert({
@@ -397,7 +425,7 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const [config, members, locations, items, unitProgressRows] = await Promise.all([
+    const [config, members, locations, items, unitProgressRows, levelPools] = await Promise.all([
       prisma.snagProjectConfig.findUnique({ where: { projectId: req.params.projectId } }),
       prisma.snagProjectMember.findMany({
         where: { projectId: req.params.projectId },
@@ -418,10 +446,14 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
           _count: { select: { iterations: true, attachments: true, decisions: true } },
         },
         orderBy: { updatedAt: 'desc' },
-        take: 200,
       }),
       prisma.snagUnitProgress.findMany({
         where: { projectId: req.params.projectId },
+      }),
+      prisma.snagLevelPool.findMany({
+        where: { projectId: req.params.projectId },
+        include: { user: { select: userBrief } },
+        orderBy: [{ unitLevel: 'asc' }, { role: 'asc' }],
       }),
     ]);
 
@@ -437,6 +469,85 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       unitProgress[loc.id] = unitLevelAvailability(row);
     }
 
+    // Unit board: units/areas with status color for UI
+    const unitLike = locations.filter((l) => l.type === 'unit' || l.type === 'lobby' || l.type === 'area');
+    const unitBoard = unitLike.map((loc) => {
+      const prog = unitProgress[loc.id];
+      const locItems = items.filter((i) => i.locationId === loc.id);
+      const open = locItems.filter((i) => i.status !== 'closed' && i.status !== 'rejected');
+      const needsDenage = open.some((i) =>
+        ['awaiting_denage', 'clarification'].includes(i.status)
+      );
+      const waitingApproval = open.some((i) => i.status === 'awaiting_verify');
+      let statusColor: 'green' | 'blue' | 'red' | 'slate' = 'slate';
+      if (prog?.customerDone) statusColor = 'green';
+      else if (needsDenage) statusColor = 'red';
+      else if (waitingApproval || prog?.level1Done || prog?.level2Done || open.length > 0) {
+        statusColor = 'blue';
+      }
+      const parent = loc.parentId ? locations.find((p) => p.id === loc.parentId) : null;
+      return {
+        id: loc.id,
+        name: loc.name,
+        type: loc.type,
+        parentId: loc.parentId,
+        parentName: parent?.name || null,
+        parentType: parent?.type || null,
+        statusColor,
+        openCount: open.length,
+        totalCount: locItems.length,
+        progress: prog,
+      };
+    });
+
+    // Level pools grouped for create form
+    type PoolUser = { id: string; name: string; email: string };
+    const poolsByLevel: Record<
+      number,
+      {
+        snaggers: PoolUser[];
+        denagers: PoolUser[];
+        approvers: PoolUser[];
+        approversCivil: PoolUser[];
+        approversMep: PoolUser[];
+      }
+    > = {};
+    for (const lvl of [1, 2, 3, 4]) {
+      poolsByLevel[lvl] = { snaggers: [], denagers: [], approvers: [], approversCivil: [], approversMep: [] };
+    }
+    for (const row of levelPools) {
+      const bucket =
+        poolsByLevel[row.unitLevel] ||
+        (poolsByLevel[row.unitLevel] = { snaggers: [], denagers: [], approvers: [], approversCivil: [], approversMep: [] });
+      if (row.role === 'snagger') bucket.snaggers.push(row.user);
+      if (row.role === 'denager') bucket.denagers.push(row.user);
+      if (row.role === 'approver') {
+        bucket.approvers.push(row.user);
+        bucket.approversCivil.push(row.user);
+        bucket.approversMep.push(row.user);
+      }
+      if (row.role === 'approver_civil') {
+        bucket.approversCivil.push(row.user);
+        bucket.approvers.push(row.user);
+      }
+      if (row.role === 'approver_mep') {
+        bucket.approversMep.push(row.user);
+        bucket.approvers.push(row.user);
+      }
+    }
+
+    const dashboard = {
+      total: items.length,
+      civil: items.filter((item) => snagTrade(item.category) === 'civil').length,
+      mep: items.filter((item) => snagTrade(item.category) === 'mep').length,
+      yetToStart: items.filter((item) => ['awaiting_denage', 'awaiting_customer'].includes(item.status)).length,
+      underProgress: items.filter((item) =>
+        ['clarification', 'awaiting_verify', 'verified', 'awaiting_creator_final'].includes(item.status),
+      ).length,
+      done: items.filter((item) => item.status === 'closed').length,
+      rejected: items.filter((item) => item.status === 'rejected').length,
+    };
+
     res.json({
       project: access.project,
       config,
@@ -446,10 +557,102 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       locations,
       items,
       unitProgress,
+      unitBoard,
+      levelPools,
+      poolsByLevel,
+      levelNames: getSnagLevelNames(req.params.projectId),
+      dashboard,
     });
   } catch (error: any) {
     console.error('getSnagProject', error);
     res.status(500).json({ error: 'Failed to load snag project' });
+  }
+};
+
+/** Replace level-wise people pools for a project (admin). Body: { pools: [{ unitLevel, role, userId }] } */
+export const upsertSnagLevelPools = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+
+    const pools = Array.isArray(req.body?.pools) ? req.body.pools : [];
+    const cleaned = pools.filter(
+      (p: any) =>
+        p?.userId &&
+        [1, 2, 3, 4].includes(Number(p.unitLevel)) &&
+        ['snagger', 'denager', 'approver', 'approver_civil', 'approver_mep'].includes(String(p.role))
+    );
+
+    // Ensure users are enrolled
+    for (const p of cleaned) {
+      await prisma.snagProjectMember.upsert({
+        where: {
+          projectId_userId: { projectId: req.params.projectId, userId: p.userId },
+        },
+        create: {
+          projectId: req.params.projectId,
+          userId: p.userId,
+          enrolled: true,
+          isSnagger: p.role === 'snagger',
+          isDenager: p.role === 'denager',
+          isCustomer: Number(p.unitLevel) === 4,
+        },
+        update: {
+          enrolled: true,
+          ...(p.role === 'snagger' ? { isSnagger: true } : {}),
+          ...(p.role === 'denager' ? { isDenager: true } : {}),
+          ...(Number(p.unitLevel) === 4 ? { isCustomer: true } : {}),
+        },
+      });
+    }
+
+    await prisma.snagLevelPool.deleteMany({ where: { projectId: req.params.projectId } });
+    if (cleaned.length > 0) {
+      await prisma.snagLevelPool.createMany({
+        data: cleaned.map((p: any) => ({
+          projectId: req.params.projectId,
+          userId: p.userId,
+          unitLevel: Number(p.unitLevel),
+          role: String(p.role),
+        })),
+      });
+    }
+
+    const rows = await prisma.snagLevelPool.findMany({
+      where: { projectId: req.params.projectId },
+      include: { user: { select: userBrief } },
+      orderBy: [{ unitLevel: 'asc' }, { role: 'asc' }],
+    });
+    res.json(rows);
+  } catch (error: any) {
+    console.error('upsertSnagLevelPools', error);
+    res.status(500).json({ error: 'Failed to save level pools' });
+  }
+};
+
+export const updateSnagLevelNames = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const names = saveSnagLevelNames(req.params.projectId, req.body?.levelNames || req.body || {});
+    res.json({ levelNames: names });
+  } catch (error: any) {
+    console.error('updateSnagLevelNames', error);
+    res.status(500).json({ error: 'Failed to rename levels' });
   }
 };
 
@@ -596,24 +799,61 @@ export const createSnagItem = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    // L1–L3 need denager; customer layer goes straight to customer visit
+    // Prefer level pool when configured; else enrolled denager
     if (unitLevel !== 4) {
       if (!denagerId) {
         res.status(400).json({ error: 'Assign a denager' });
         return;
       }
-      const denagerMember = await prisma.snagProjectMember.findUnique({
-        where: { projectId_userId: { projectId: req.params.projectId, userId: denagerId } },
+      const poolDenagers = await prisma.snagLevelPool.findMany({
+        where: {
+          projectId: req.params.projectId,
+          unitLevel,
+          role: 'denager',
+        },
+        select: { userId: true },
       });
-      if (!denagerMember?.enrolled || !denagerMember.isDenager) {
-        res.status(400).json({ error: 'Selected user is not a denager on this project' });
-        return;
+      if (poolDenagers.length > 0) {
+        if (!poolDenagers.some((p) => p.userId === denagerId)) {
+          res.status(400).json({ error: 'Denager must be from this level’s assigned list' });
+          return;
+        }
+      } else {
+        const denagerMember = await prisma.snagProjectMember.findUnique({
+          where: { projectId_userId: { projectId: req.params.projectId, userId: denagerId } },
+        });
+        if (!denagerMember?.enrolled || !denagerMember.isDenager) {
+          res.status(400).json({ error: 'Selected user is not a denager on this project' });
+          return;
+        }
       }
+    }
+
+    const trade = snagTrade(category);
+    const tradeRole = trade === 'mep' ? 'approver_mep' : 'approver_civil';
+    const poolApprovers = await prisma.snagLevelPool.findMany({
+      where: {
+        projectId: req.params.projectId,
+        unitLevel,
+        role: { in: [tradeRole, 'approver'] },
+      },
+      select: { userId: true, role: true },
+    });
+    const tradeApprovers = poolApprovers.filter((row) => row.role === tradeRole);
+    const fallbackApprovers = poolApprovers.filter((row) => row.role === 'approver');
+    const allowedApprovers = (tradeApprovers.length ? tradeApprovers : fallbackApprovers).map((row) => row.userId);
+
+    let resolvedApprover = approverId || req.user!.userId;
+    if (approverId && allowedApprovers.length && !allowedApprovers.includes(String(approverId))) {
+      res.status(400).json({ error: `Approver must be from this level’s ${trade === 'mep' ? 'MEP' : 'Civil'} list` });
+      return;
+    }
+    if (!approverId && allowedApprovers.length === 1) {
+      resolvedApprover = allowedApprovers[0];
     }
 
     const titleTrim = String(title).trim();
     const vendor = vendorName ? String(vendorName).trim() : null;
-    const resolvedApproverId = approverId || req.user!.userId;
     const isCustomerLayer = unitLevel === 4;
 
     const item = await prisma.snagItem.create({
@@ -623,14 +863,14 @@ export const createSnagItem = async (req: AuthRequest, res: Response): Promise<v
         locationId,
         title: titleTrim,
         description: description ? String(description) : null,
-        category: category || 'other',
+        category: trade,
         vendorName: vendor,
         unitLevel,
         status: isCustomerLayer ? 'awaiting_customer' : 'awaiting_denage',
         currentLevel: isCustomerLayer ? 3 : 1,
         createdById: req.user!.userId,
         denagerId: isCustomerLayer ? null : denagerId,
-        approverId: resolvedApproverId,
+        approverId: resolvedApprover,
         readyForCustomer: isCustomerLayer,
         attachments: {
           create: [
@@ -739,6 +979,7 @@ export const getSnagItem = async (req: AuthRequest, res: Response): Promise<void
       ...item,
       denagers,
       unitProgress: unitLevelAvailability(progress),
+      levelNames: getSnagLevelNames(item.projectId),
     });
   } catch (error: any) {
     console.error('getSnagItem', error);
@@ -1364,6 +1605,215 @@ export const markSnagCustomerReady = async (req: AuthRequest, res: Response): Pr
   } catch (error: any) {
     console.error('markSnagCustomerReady', error);
     res.status(500).json({ error: 'Failed to update customer ready' });
+  }
+};
+
+/** Excel template: Tower/Building → Floor → Unit/Lobby/Area */
+export const downloadSnagLocationTemplate = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Locations');
+    sheet.columns = [
+      { header: 'Tower / Building', key: 'tower', width: 22 },
+      { header: 'Floor', key: 'floor', width: 14 },
+      { header: 'Type', key: 'type', width: 12 },
+      { header: 'Name', key: 'name', width: 18 },
+      { header: 'Sort Order', key: 'sort', width: 12 },
+    ];
+    sheet.addRows([
+      { tower: 'Tower A', floor: 'Ground', type: 'lobby', name: 'Main Lobby', sort: 1 },
+      { tower: 'Tower A', floor: 'Ground', type: 'unit', name: 'Shop 1', sort: 2 },
+      { tower: 'Tower A', floor: '1', type: 'unit', name: '101', sort: 1 },
+      { tower: 'Tower A', floor: '1', type: 'unit', name: '102', sort: 2 },
+      { tower: 'Tower A', floor: '2', type: 'unit', name: '201', sort: 1 },
+      { tower: 'Tower B', floor: '1', type: 'unit', name: 'B-101', sort: 1 },
+      { tower: 'Tower B', floor: '1', type: 'area', name: 'Corridor', sort: 10 },
+    ]);
+
+    const inst = workbook.addWorksheet('Instructions');
+    inst.columns = [
+      { header: 'Column', key: 'c', width: 20 },
+      { header: 'Required', key: 'r', width: 10 },
+      { header: 'Description', key: 'd', width: 70 },
+    ];
+    inst.addRows([
+      {
+        c: 'Tower / Building',
+        r: 'Yes',
+        d: 'Block / tower / building name. Created once per distinct value.',
+      },
+      { c: 'Floor', r: 'Yes', d: 'Floor name under that tower (e.g. Ground, 1, 2, Basement).' },
+      {
+        c: 'Type',
+        r: 'Yes',
+        d: 'unit | lobby | area (what sits on the floor). Default: unit.',
+      },
+      { c: 'Name', r: 'Yes', d: 'Unit / lobby / area name (e.g. 101, Main Lobby).' },
+      { c: 'Sort Order', r: 'No', d: 'Optional number for display order on that floor.' },
+    ]);
+
+    const buf = await workbook.xlsx.writeBuffer();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="snag_units_import_template.xlsx"'
+    );
+    res.send(Buffer.from(buf as ArrayBuffer));
+  } catch (error: any) {
+    console.error('downloadSnagLocationTemplate', error);
+    res.status(500).json({ error: 'Failed to download template' });
+  }
+};
+
+/** Import tower → floor → unit/lobby/area from Excel */
+export const importSnagLocations = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const file = (req as any).file;
+    if (!file?.buffer) {
+      res.status(400).json({ error: 'Upload an Excel .xlsx file' });
+      return;
+    }
+
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(file.buffer);
+    const sheet =
+      workbook.getWorksheet('Locations') ||
+      workbook.worksheets.find((w) => w.name.toLowerCase().includes('location')) ||
+      workbook.worksheets[0];
+    if (!sheet) {
+      res.status(400).json({ error: 'No worksheet found' });
+      return;
+    }
+
+    const rows = sheetToJson(sheet);
+    const norm = (v: unknown) => String(v ?? '').trim();
+    const pick = (row: Record<string, unknown>, keys: string[]) => {
+      for (const k of Object.keys(row)) {
+        const lk = k.toLowerCase().replace(/\s+/g, '');
+        if (keys.some((x) => lk.includes(x))) return norm(row[k]);
+      }
+      return '';
+    };
+
+    let created = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+    const buildingCache = new Map<string, string>();
+    const floorCache = new Map<string, string>();
+
+    const existing = await prisma.snagLocation.findMany({
+      where: { projectId: req.params.projectId },
+    });
+    for (const loc of existing) {
+      if (loc.type === 'building') buildingCache.set(loc.name.toLowerCase(), loc.id);
+    }
+    for (const loc of existing) {
+      if (loc.type === 'floor' && loc.parentId) {
+        floorCache.set(`${loc.parentId}::${loc.name.toLowerCase()}`, loc.id);
+      }
+    }
+
+    const orgId = access.project.organizationId ?? undefined;
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const tower = pick(row, ['tower', 'building', 'block']);
+      const floor = pick(row, ['floor']);
+      let type = pick(row, ['type']).toLowerCase() || 'unit';
+      const name = pick(row, ['name', 'unit', 'lobby', 'area']);
+      const sortRaw = pick(row, ['sort']);
+      const sortOrder = sortRaw && !Number.isNaN(Number(sortRaw)) ? Number(sortRaw) : i;
+
+      if (!tower || !floor || !name) {
+        errors.push(`Row ${i + 2}: Tower, Floor, and Name are required`);
+        continue;
+      }
+      if (!['unit', 'lobby', 'area'].includes(type)) {
+        if (type === 'shop' || type === 'flat' || type === 'apartment') type = 'unit';
+        else type = 'unit';
+      }
+
+      try {
+        let buildingId = buildingCache.get(tower.toLowerCase());
+        if (!buildingId) {
+          const b = await prisma.snagLocation.create({
+            data: {
+              projectId: req.params.projectId,
+              organizationId: orgId,
+              name: tower,
+              type: 'building',
+              sortOrder: 0,
+            },
+          });
+          buildingId = b.id;
+          buildingCache.set(tower.toLowerCase(), buildingId);
+          created++;
+        }
+
+        const floorKey = `${buildingId}::${floor.toLowerCase()}`;
+        let floorId = floorCache.get(floorKey);
+        if (!floorId) {
+          const f = await prisma.snagLocation.create({
+            data: {
+              projectId: req.params.projectId,
+              organizationId: orgId,
+              name: floor,
+              type: 'floor',
+              parentId: buildingId,
+              sortOrder: 0,
+            },
+          });
+          floorId = f.id;
+          floorCache.set(floorKey, floorId);
+          created++;
+        }
+
+        const siblings = await prisma.snagLocation.findMany({
+          where: { projectId: req.params.projectId, parentId: floorId, type },
+        });
+        if (siblings.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+          skipped++;
+          continue;
+        }
+        await prisma.snagLocation.create({
+          data: {
+            projectId: req.params.projectId,
+            organizationId: orgId,
+            name,
+            type,
+            parentId: floorId,
+            sortOrder,
+          },
+        });
+        created++;
+      } catch (e: any) {
+        errors.push(`Row ${i + 2}: ${e?.message || 'failed'}`);
+      }
+    }
+
+    res.json({ created, skipped, errors: errors.slice(0, 30), errorCount: errors.length });
+  } catch (error: any) {
+    console.error('importSnagLocations', error);
+    res.status(500).json({ error: 'Failed to import locations', details: error.message });
   }
 };
 

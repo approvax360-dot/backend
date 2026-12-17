@@ -63,6 +63,10 @@ import { mobileSyncGuard } from './middleware/mobileSyncGuard';
 import { sseEventMiddleware } from './middleware/sseEventMiddleware';
 import pcsRoutes from './pcs/routes';
 import snagRoutes from './routes/snag';
+import mailPackageRoutes from './routes/mailPackages';
+import recruitmentRoutes from './routes/recruitment';
+import { seedMorningMailPackages } from './services/mail/seedMailPackages';
+import { tickMailPackages } from './services/mail/mailPackageRunner';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -566,6 +570,8 @@ app.use('/api/momentum', momentumRoutes);
 app.use('/api/my-rhythm', personalRhythmRoutes);
 app.use('/api/pcs', pcsRoutes);
 app.use('/api/snag', snagRoutes);
+app.use('/api/mail-packages', mailPackageRoutes);
+app.use('/api/recruitment', recruitmentRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -712,6 +718,23 @@ cron.schedule('15 0 * * *', async () => {
 
 registerCalendarSyncCrons();
 
+// Mail packages: seed default Morning package, then check every minute whether a package is due.
+void seedMorningMailPackages()
+  .then((n) => {
+    if (n > 0) console.log(`[MailPackage] Seeded Morning package for ${n} organisation(s)`);
+  })
+  .catch((err) => console.error('[MailPackage] Seed failed', err));
+
+cron.schedule('* * * * *', async () => {
+  try {
+    await tickMailPackages();
+  } catch (error) {
+    console.error('[Cron] Mail package tick error:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
 // Recover stuck Momentum award claims (claim without confirmed signal).
 // Runs every 15 minutes; no-op when the claim collection is empty.
 cron.schedule('*/15 * * * *', async () => {
@@ -776,6 +799,7 @@ const startServer = async () => {
     console.log('  - /api/erne ✅');
     console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
     console.log('  - Overdue tasks cron job: Daily at 3:00 AM UTC ⏰');
+    console.log('  - Mail packages cron: every minute (admin schedule) ✉️');
     console.log('');
     
     // Clean up any process using the port before starting

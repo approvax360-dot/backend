@@ -84,6 +84,8 @@ model User {
   grantedFolderPermissions  FolderPermission[]     @relation("FolderPermissionGrantedBy")
   departmentMemberships     DepartmentMembership[]
   authorizationAudits       AuthorizationAudit[]   @relation("AuthorizationAuditActor")
+  requestedRequisitions     RecruitmentRequisition[] @relation("RequisitionRequester")
+  assignedHrRequisitions    RecruitmentRequisition[] @relation("RequisitionHr")
 
   // Chat Relations
   conversationsCreated Conversation[]            @relation("ConversationCreator")
@@ -145,6 +147,7 @@ model User {
 
   // Snag management
   snagMemberships     SnagProjectMember[]
+  snagLevelPools      SnagLevelPool[]
   snagsCreated        SnagItem[]          @relation("SnagCreator")
   snagsDenaging       SnagItem[]          @relation("SnagDenager")
   snagsApproving      SnagItem[]          @relation("SnagApprover")
@@ -174,6 +177,7 @@ model Department {
   infoDeskContactItems InfoDeskItem[]         @relation("InfoDeskContactDepartment")
   infoDeskRecipients   InfoDeskRecipient[]    @relation("InfoDeskRecipientDepartment")
   accessMemberships    DepartmentMembership[]
+  recruitmentRequisitions RecruitmentRequisition[]
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
 
@@ -216,6 +220,7 @@ model Project {
   snagLocations    SnagLocation[]
   snagItems        SnagItem[]
   snagUnitProgress SnagUnitProgress[]
+  snagLevelPools   SnagLevelPool[]
 
   @@index([createdById])
   @@index([organizationId])
@@ -1801,6 +1806,11 @@ model Organization {
   accessProfiles          AccessProfile[]
   departmentMemberships   DepartmentMembership[]
   authorizationAudits     AuthorizationAudit[]
+  mailPackages            MailPackage[]
+  mailPackageRuns         MailPackageRun[]
+  recruitmentRequisitions RecruitmentRequisition[]
+  consultancies           Consultancy[]
+  candidates              Candidate[]
 
   // PCS org registries & library
   pcsPlanningUnitTypes         PcsPlanningUnitType[]
@@ -2710,6 +2720,26 @@ model SnagProjectMember {
   @@map("snag_project_members")
 }
 
+/// Per-project, per-unit-level people pools — prefill create snag (less input)
+model SnagLevelPool {
+  id        String  @id @default(uuid()) @map("_id")
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// 1 | 2 | 3 | 4(customer)
+  unitLevel Int
+  /// snagger | denager | approver
+  role      String
+  createdAt DateTime @default(now())
+
+  @@unique([projectId, userId, unitLevel, role])
+  @@index([projectId])
+  @@index([projectId, unitLevel])
+  @@index([userId])
+  @@map("snag_level_pools")
+}
+
 model SnagLocation {
   id             String        @id @default(uuid()) @map("_id")
   projectId      String
@@ -2866,4 +2896,290 @@ model SnagDecision {
   @@index([snagId])
   @@index([snagId, level])
   @@map("snag_decisions")
+}
+
+/// Admin-defined outbound mail packages (e.g. Morning package).
+model MailPackage {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  slug           String
+  description    String?
+  enabled        Boolean      @default(true)
+  timezone       String       @default("Asia/Kolkata")
+  sendHour       Int          @default(8)
+  sendMinute     Int          @default(30)
+  /// JSON array of section keys
+  sections       String       @default("[]")
+  /// From-address used for this package (catalog: task@, hr@, ...)
+  fromEmail      String       @default("task@approvax360.cloud")
+  /// all = every active org user (morning default); selected = audienceUserIds
+  audienceMode   String       @default("all")
+  /// JSON array of user ids when audienceMode is selected
+  audienceUserIds String      @default("[]")
+  /// Seeded by code on boot; still editable
+  isSystem       Boolean      @default(false)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  runs     MailPackageRun[]
+  sendLogs MailPackageSendLog[]
+
+  @@unique([organizationId, slug])
+  @@index([organizationId, enabled])
+  @@map("mail_packages")
+}
+
+model MailPackageRun {
+  id             String       @id @default(uuid()) @map("_id")
+  packageId      String
+  package        MailPackage  @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  /// YYYY-MM-DD in package timezone
+  sendDate       String
+  status         String       @default("running") // running | completed | failed
+  poolSize       Int          @default(0)
+  sentCount      Int          @default(0)
+  skippedCount   Int          @default(0)
+  errorCount     Int          @default(0)
+  startedAt      DateTime     @default(now())
+  finishedAt     DateTime?
+  errorMessage   String?
+
+  @@unique([packageId, sendDate])
+  @@index([organizationId, sendDate])
+  @@map("mail_package_runs")
+}
+
+model MailPackageSendLog {
+  id        String      @id @default(uuid()) @map("_id")
+  packageId String
+  package   MailPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  userId    String
+  sendDate  String
+  status    String // sent | skipped_empty | skipped_no_email | skipped_no_mailer | error
+  createdAt DateTime    @default(now())
+
+  @@unique([packageId, userId, sendDate])
+  @@index([packageId, sendDate])
+  @@map("mail_package_send_logs")
+}
+
+model RecruitmentRequisition {
+  id                    String       @id @default(uuid()) @map("_id")
+  organizationId        String
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  requisitionCode       String
+  departmentId          String
+  department            Department   @relation(fields: [departmentId], references: [id])
+  requestedById         String
+  requestedBy           User         @relation("RequisitionRequester", fields: [requestedById], references: [id])
+  assignedHrUserId      String
+  assignedHrUser        User         @relation("RequisitionHr", fields: [assignedHrUserId], references: [id])
+  jobTitle              String
+  positions             Int          @default(1)
+  employmentType        String       @default("permanent")
+  jobDescription        String?
+  requiredSkills        String?
+  experienceMin         Int?
+  experienceMax         Int?
+  qualification         String?
+  salaryMin             Float?
+  salaryMax             Float?
+  workLocation          String?
+  priority              String       @default("normal")
+  targetJoiningDate     DateTime?
+  justification         String?
+  vacancyType           String       @default("new")
+  replacementEmployee   String?
+  jdAttachmentUrl       String?
+  status                String       @default("submitted")
+  hrRemarks             String?
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+
+  applications CandidateApplication[]
+  stages       InterviewStage[]
+  activities   RecruitmentActivity[]
+
+  @@unique([organizationId, requisitionCode])
+  @@index([organizationId, status])
+  @@index([departmentId])
+  @@index([assignedHrUserId])
+  @@map("recruitment_requisitions")
+}
+
+model Consultancy {
+  id             String       @id @default(uuid()) @map("_id")
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  contactPerson  String?
+  email          String?
+  phone          String?
+  specialization String?
+  status         String       @default("active")
+  notes          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  submissions CandidateSubmission[]
+
+  @@index([organizationId, status])
+  @@map("consultancies")
+}
+
+model Candidate {
+  id               String       @id @default(uuid()) @map("_id")
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name             String
+  email            String
+  phone            String?
+  totalExperience  Float?
+  currentCompany   String?
+  currentCtc       Float?
+  expectedCtc      Float?
+  noticePeriod     String?
+  location         String?
+  resumeUrl        String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  applications CandidateApplication[]
+
+  @@unique([organizationId, email])
+  @@index([organizationId, name])
+  @@map("candidates")
+}
+
+model CandidateApplication {
+  id                 String                 @id @default(uuid()) @map("_id")
+  organizationId     String
+  requisitionId      String
+  requisition        RecruitmentRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  candidateId        String
+  candidate          Candidate              @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  status             String                 @default("received")
+  screeningRemarks   String?
+  assignedRecruiterId String?
+  decision           String?
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+
+  submissions CandidateSubmission[]
+  interviews  InterviewSchedule[]
+  offer       OfferRecord?
+
+  @@unique([requisitionId, candidateId])
+  @@index([organizationId, status])
+  @@index([requisitionId])
+  @@map("candidate_applications")
+}
+
+model CandidateSubmission {
+  id             String               @id @default(uuid()) @map("_id")
+  applicationId  String
+  application    CandidateApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  sourceType     String
+  consultancyId  String?
+  consultancy    Consultancy?         @relation(fields: [consultancyId], references: [id], onDelete: SetNull)
+  submittedAt    DateTime             @default(now())
+  notes          String?
+
+  @@index([applicationId])
+  @@map("candidate_submissions")
+}
+
+model InterviewStage {
+  id             String                 @id @default(uuid()) @map("_id")
+  requisitionId  String
+  requisition    RecruitmentRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  name           String
+  roundOrder     Int
+  focus          String?
+  interviewerIds String                 @default("[]")
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  interviews InterviewSchedule[]
+
+  @@index([requisitionId, roundOrder])
+  @@map("interview_stages")
+}
+
+model InterviewSchedule {
+  id               String               @id @default(uuid()) @map("_id")
+  organizationId   String
+  applicationId    String
+  application      CandidateApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  stageId          String
+  stage            InterviewStage       @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  scheduledAt      DateTime
+  durationMinutes  Int                  @default(60)
+  timezone         String               @default("Asia/Kolkata")
+  mode             String               @default("online")
+  location         String?
+  meetingLink      String?
+  interviewerIds   String               @default("[]")
+  status           String               @default("scheduled")
+  mailSentAt       DateTime?
+  calendarSynced   Boolean              @default(false)
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  evaluations InterviewEvaluation[]
+
+  @@index([applicationId])
+  @@index([organizationId, scheduledAt])
+  @@map("interview_schedules")
+}
+
+model InterviewEvaluation {
+  id              String            @id @default(uuid()) @map("_id")
+  scheduleId      String
+  schedule        InterviewSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  interviewerId   String
+  scores          String            @default("{}")
+  recommendation  String?
+  strengths       String?
+  improvements    String?
+  remarks         String?
+  submittedAt     DateTime          @default(now())
+
+  @@unique([scheduleId, interviewerId])
+  @@map("interview_evaluations")
+}
+
+model OfferRecord {
+  id                 String               @id @default(uuid()) @map("_id")
+  applicationId      String               @unique
+  application        CandidateApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  offeredCtc         Float?
+  designation        String?
+  departmentId       String?
+  reportingManager   String?
+  joiningDate        DateTime?
+  status             String               @default("draft")
+  notes              String?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  @@map("offer_records")
+}
+
+model RecruitmentActivity {
+  id             String                  @id @default(uuid()) @map("_id")
+  requisitionId  String
+  requisition    RecruitmentRequisition  @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  applicationId  String?
+  actorId        String?
+  type           String
+  message        String
+  createdAt      DateTime                @default(now())
+
+  @@index([requisitionId, createdAt])
+  @@map("recruitment_activities")
 }

@@ -168,6 +168,15 @@ const processInboundEvent = async (
         metadata: { documentId: link.sourceId, source: 'google_delete' },
       });
       scheduleMeetingSync(link.sourceId);
+    } else if (link.sourceType === 'interview') {
+      await prisma.interviewSchedule.update({
+        where: { id: link.sourceId },
+        data: { status: 'cancelled' },
+      }).catch(() => undefined);
+      await prisma.calendarEventLink.update({
+        where: { id: link.id },
+        data: { status: 'orphaned', lastPulledAt: new Date() },
+      });
     } else if (link.sourceType === 'personal_task') {
       await prisma.personalTask.update({
         where: { id: link.sourceId },
@@ -191,6 +200,23 @@ const processInboundEvent = async (
 
   const window = parseGoogleInstant(event);
   if (!window) return;
+
+  if (link.sourceType === 'interview') {
+    const durationMinutes = Math.max(15, Math.round((window.endAt.getTime() - window.startAt.getTime()) / 60000));
+    await prisma.interviewSchedule.update({
+      where: { id: link.sourceId },
+      data: {
+        scheduledAt: window.startAt,
+        durationMinutes,
+        status: 'rescheduled',
+      },
+    }).catch(() => undefined);
+    await prisma.calendarEventLink.update({
+      where: { id: link.id },
+      data: { lastPulledAt: new Date(), status: 'synced' },
+    });
+    return;
+  }
 
   if (link.sourceType === 'personal_task') {
     await prisma.personalTask.update({
