@@ -148,6 +148,11 @@ server {
     listen 80;
     server_name your-domain.com api.your-domain.com;
 
+    # Required for task attachments (app allows up to 2MB per file).
+    # Default nginx is 1m — uploads ~1MB+ fail BEFORE Node, and the browser
+    # often shows a misleading CORS error (proxy 413 has no CORS headers).
+    client_max_body_size 10m;
+
     location / {
         proxy_pass http://localhost:3001;
         proxy_http_version 1.1;
@@ -158,12 +163,17 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_cache_bypass $http_upgrade;
+        proxy_request_buffering off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
         
         # WebSocket support for Socket.IO
         proxy_set_header Connection "upgrade";
     }
 }
 ```
+
+**Coolify / Traefik / Caddy:** set the equivalent body-size limit to **at least 10MB** on `api-testing` and prod API (e.g. Traefik `buffering.maxRequestBodyBytes`, or Caddy does not default to 1MB — nginx/Coolify proxy often does).
 
 Enable the site:
 

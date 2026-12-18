@@ -62,6 +62,14 @@ import eventRoutes from './routes/events';
 import { mobileSyncGuard } from './middleware/mobileSyncGuard';
 import { sseEventMiddleware } from './middleware/sseEventMiddleware';
 import pcsRoutes from './pcs/routes';
+import snagRoutes from './routes/snag';
+import mailPackageRoutes from './routes/mailPackages';
+import recruitmentRoutes from './routes/recruitment';
+import appReleaseRoutes from './routes/appReleases';
+import gmailRoutes from './routes/gmail';
+import interviewResponseRoutes from './routes/interviewResponse';
+import { seedMorningMailPackages } from './services/mail/seedMailPackages';
+import { tickMailPackages } from './services/mail/mailPackageRunner';
 import prisma from './database';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
@@ -69,6 +77,7 @@ import { updateOverdueTasks } from './services/overdueTaskService';
 import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
 import { moduleReadCache } from './information/cache/tabCache';
+import { startLookupWarmAndIdleKeepAlive } from './services/lookupWarmService';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
@@ -218,6 +227,8 @@ app.options('*', (req, res) => {
   const allowedOrigins = [
     'https://www.approvax360.cloud',
     'https://approvax360.cloud',
+    'https://testing.approvax360.cloud',
+    'https://api-testing.approvax360.cloud',
     'http://localhost:5173',
     'http://localhost:3000',
     'http://localhost:5174',
@@ -561,6 +572,12 @@ app.use('/api/erne', erneRoutes);
 app.use('/api/momentum', momentumRoutes);
 app.use('/api/my-rhythm', personalRhythmRoutes);
 app.use('/api/pcs', pcsRoutes);
+app.use('/api/snag', snagRoutes);
+app.use('/api/mail-packages', mailPackageRoutes);
+app.use('/api/recruitment', recruitmentRoutes);
+app.use('/api/app-releases', appReleaseRoutes);
+app.use('/api/gmail', gmailRoutes);
+app.use('/api/interview-response', interviewResponseRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {
@@ -707,6 +724,23 @@ cron.schedule('15 0 * * *', async () => {
 
 registerCalendarSyncCrons();
 
+// Mail packages: seed default Morning package, then check every minute whether a package is due.
+void seedMorningMailPackages()
+  .then((n) => {
+    if (n > 0) console.log(`[MailPackage] Seeded Morning package for ${n} organisation(s)`);
+  })
+  .catch((err) => console.error('[MailPackage] Seed failed', err));
+
+cron.schedule('* * * * *', async () => {
+  try {
+    await tickMailPackages();
+  } catch (error) {
+    console.error('[Cron] Mail package tick error:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+
 // Recover stuck Momentum award claims (claim without confirmed signal).
 // Runs every 15 minutes; no-op when the claim collection is empty.
 cron.schedule('*/15 * * * *', async () => {
@@ -771,6 +805,7 @@ const startServer = async () => {
     console.log('  - /api/erne ✅');
     console.log('  - Recurring tasks cron job: Daily at 2:00 AM UTC 🔄');
     console.log('  - Overdue tasks cron job: Daily at 3:00 AM UTC ⏰');
+    console.log('  - Mail packages cron: every minute (admin schedule) ✉️');
     console.log('');
     
     // Clean up any process using the port before starting
@@ -783,12 +818,16 @@ const startServer = async () => {
       console.log(`🔗 Test personal tasks route: http://localhost:${PORT}/api/personal-tasks/test`);
       console.log(`🔔 Socket.IO server initialized`);
 
-      // Shared tab read cache (tasks, approvals, meetings, InfoDesk, notes,
-      // cheques, reminders, waiting-on): Plan B on cold miss, Plan A on hits.
+      // Shared tab + lookup read cache: Plan B on cold miss, Plan A on hits.
       const cacheStats = moduleReadCache.getStats();
       console.log(
         `[module-cache] ready (empty=${moduleReadCache.isEmpty} size=${cacheStats.size} log=logs/module-read-cache.log)`,
       );
+
+      // Phase 2: boot-warm slim users/projects/depts + idle Mongo ping/re-warm.
+      void startLookupWarmAndIdleKeepAlive().catch((err: any) => {
+        console.warn('[lookup-warm] start failed:', err?.message || err);
+      });
 
       // Warm frequently used ERNE TTS responses in background.
       void prewarmElevenLabsCache().catch((err: any) => {

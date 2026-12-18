@@ -30,6 +30,12 @@ type RawTaskRow = {
   } | null;
   project: { id: string; name: string; color?: string | null } | null;
   folder: { id: string; name: string; color?: string | null } | null;
+  departmentId?: string | null;
+  parentTaskId?: string | null;
+  recurrenceType?: string | null;
+  reminderType?: string | null;
+  lastReminderSentAt?: Date | null;
+  reminderAcknowledgedAt?: Date | null;
   flag: { id: string; name: string; color?: string | null } | null;
   _count: {
     subtasks: number;
@@ -78,6 +84,16 @@ export function mapTaskToSummaryItem(
       : null,
     folder: task.folder
       ? { id: task.folder.id, name: task.folder.name, color: task.folder.color ?? null }
+      : null,
+    departmentId: task.departmentId ?? null,
+    parentTaskId: task.parentTaskId ?? null,
+    recurrenceType: task.recurrenceType ?? null,
+    reminderType: task.reminderType ?? null,
+    lastReminderSentAt: task.lastReminderSentAt
+      ? task.lastReminderSentAt.toISOString()
+      : null,
+    reminderAcknowledgedAt: task.reminderAcknowledgedAt
+      ? task.reminderAcknowledgedAt.toISOString()
       : null,
     approvalType: task.approvalType,
     requiresResubmission: task.requiresResubmission,

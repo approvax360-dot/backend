@@ -2,44 +2,75 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateLookupDepartmentsForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
+
+const DEPARTMENT_LIST_SELECT = {
+  id: true,
+  name: true,
+  parentId: true,
+  organizationId: true,
+  isDiscontinued: true,
+  createdAt: true,
+  updatedAt: true,
+  parent: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+  children: {
+    select: {
+      id: true,
+      name: true,
+    },
+  },
+  _count: {
+    select: {
+      users: true,
+      tasks: true,
+    },
+  },
+} as const;
 
 export const getDepartments = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const orgFilter = buildOrganizationFilter(req);
-    const { includeDiscontinued } = req.query;
-    
-    const departments = await prisma.department.findMany({
-      where: orgFilter,
-      include: {
-        parent: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        children: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        _count: {
-          select: {
-            users: true,
-            tasks: true,
-          },
-        },
+    const includeDiscontinued = req.query.includeDiscontinued === 'true';
+
+    const orgId =
+      (orgFilter as { organizationId?: string }).organizationId ??
+      req.user?.organizationId ??
+      null;
+    const cacheKey = buildCacheKey(
+      TAB_NS.lookupDepartments,
+      orgId,
+      fingerprintQuery([includeDiscontinued]),
+    );
+
+    const departments = await moduleReadCache.getOrLoad(
+      cacheKey,
+      async () => {
+        // Org-scoped select only (indexed organizationId). Discontinued filter
+        // stays in-app so legacy docs missing the field are not dropped.
+        const rows = await prisma.department.findMany({
+          where: orgFilter,
+          select: DEPARTMENT_LIST_SELECT,
+          orderBy: { name: 'asc' },
+        });
+        return includeDiscontinued
+          ? rows
+          : rows.filter((dept) => !dept.isDiscontinued);
       },
-      orderBy: { name: 'asc' },
-    });
+      { route: 'GET /departments', orgId },
+    );
 
-    // Filter out discontinued departments on the application level
-    // This handles cases where the field doesn't exist yet in MongoDB documents
-    const filteredDepartments = includeDiscontinued === 'true' 
-      ? departments 
-      : departments.filter((dept: any) => !dept.isDiscontinued);
-
-    res.json(filteredDepartments);
+    res.json(departments);
   } catch (error: any) {
     console.error('Get departments error:', error);
     res.status(500).json({ error: 'Failed to fetch departments' });
@@ -81,28 +112,10 @@ export const createDepartment = async (req: AuthRequest, res: Response): Promise
         organizationId: orgId || undefined,
         isDiscontinued: isDiscontinued || false,
       },
-      include: {
-        parent: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        children: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        _count: {
-          select: {
-            users: true,
-            tasks: true,
-          },
-        },
-      },
+      select: DEPARTMENT_LIST_SELECT,
     });
 
+    invalidateLookupDepartmentsForOrg(department.organizationId ?? orgId);
     res.status(201).json(department);
   } catch (error: any) {
     console.error('Create department error:', error);
@@ -197,28 +210,10 @@ export const updateDepartment = async (req: AuthRequest, res: Response): Promise
     const department = await prisma.department.update({
       where: { id },
       data: updateData,
-      include: {
-        parent: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        children: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-        _count: {
-          select: {
-            users: true,
-            tasks: true,
-          },
-        },
-      },
+      select: DEPARTMENT_LIST_SELECT,
     });
 
+    invalidateLookupDepartmentsForOrg(existingDept.organizationId);
     res.json(department);
   } catch (error: any) {
     console.error('Update department error:', error);
@@ -237,10 +232,12 @@ export const deleteDepartment = async (req: AuthRequest, res: Response): Promise
   try {
     const { id } = req.params;
 
-    // Check if department has users or tasks
+    // Check if department has users or tasks — select only what delete needs
     const department = await prisma.department.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        organizationId: true,
         _count: {
           select: {
             users: true,
@@ -282,6 +279,7 @@ export const deleteDepartment = async (req: AuthRequest, res: Response): Promise
       where: { id },
     });
 
+    invalidateLookupDepartmentsForOrg(department.organizationId);
     res.json({ message: 'Department deleted successfully' });
   } catch (error: any) {
     console.error('Delete department error:', error);

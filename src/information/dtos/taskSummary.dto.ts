@@ -35,6 +35,12 @@ export interface TaskSummaryItemDto {
   creator: { id: string; name: string; email: string } | null;
   project: { id: string; name: string; color?: string | null } | null;
   folder: { id: string; name: string; color?: string | null } | null;
+  departmentId: string | null;
+  parentTaskId: string | null;
+  recurrenceType: string | null;
+  reminderType: string | null;
+  lastReminderSentAt: string | null;
+  reminderAcknowledgedAt: string | null;
   approvalType: string;
   requiresResubmission: boolean;
   permissions: {

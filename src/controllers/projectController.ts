@@ -2,6 +2,13 @@ import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { buildOrganizationFilter, getUserOrganizationId, verifyOrganizationAccess } from '../utils/organizationFilter';
+import {
+  buildCacheKey,
+  fingerprintQuery,
+  invalidateLookupProjectsForOrg,
+  moduleReadCache,
+  TAB_NS,
+} from '../information/cache/tabCache';
 
 export const createProject = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -26,11 +33,22 @@ export const createProject = async (req: AuthRequest, res: Response): Promise<vo
         createdById: req.user!.userId,
         organizationId: orgId || undefined,
       },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        color: true,
+        isArchived: true,
+        pcsEnabled: true,
+        createdById: true,
+        organizationId: true,
+        createdAt: true,
+        updatedAt: true,
         createdBy: { select: { id: true, name: true, email: true } },
       },
     });
 
+    invalidateLookupProjectsForOrg(project.organizationId ?? orgId);
     res.status(201).json(project);
   } catch (error: any) {
     console.error('Create project error:', error);
@@ -40,29 +58,55 @@ export const createProject = async (req: AuthRequest, res: Response): Promise<vo
 
 export const getProjects = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { includeArchived } = req.query;
+    const includeArchived = req.query.includeArchived === 'true';
     const orgFilter = buildOrganizationFilter(req);
 
-    const where: any = {
+    // Indexed filter: organizationId + isArchived
+    const where: Record<string, unknown> = {
       ...orgFilter,
     };
-    if (includeArchived !== 'true') {
+    if (!includeArchived) {
       where.isArchived = false;
     }
 
-    const projects = await prisma.project.findMany({
-      where,
-      include: {
-        createdBy: { select: { id: true, name: true, email: true } },
-        _count: {
+    const orgId =
+      (orgFilter as { organizationId?: string }).organizationId ??
+      req.user?.organizationId ??
+      null;
+    const cacheKey = buildCacheKey(
+      TAB_NS.lookupProjects,
+      orgId,
+      fingerprintQuery([includeArchived]),
+    );
+
+    const projects = await moduleReadCache.getOrLoad(
+      cacheKey,
+      async () =>
+        prisma.project.findMany({
+          where,
           select: {
-            tasks: true,
-            folders: true,
+            id: true,
+            name: true,
+            description: true,
+            color: true,
+            isArchived: true,
+            pcsEnabled: true,
+            createdById: true,
+            organizationId: true,
+            createdAt: true,
+            updatedAt: true,
+            createdBy: { select: { id: true, name: true, email: true } },
+            _count: {
+              select: {
+                tasks: true,
+                folders: true,
+              },
+            },
           },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+          orderBy: { createdAt: 'desc' },
+        }),
+      { route: 'GET /projects', orgId },
+    );
 
     res.json(projects);
   } catch (error: any) {
@@ -174,11 +218,22 @@ export const updateProject = async (req: AuthRequest, res: Response): Promise<vo
     const updated = await prisma.project.update({
       where: { id },
       data: updateData,
-      include: {
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        color: true,
+        isArchived: true,
+        pcsEnabled: true,
+        createdById: true,
+        organizationId: true,
+        createdAt: true,
+        updatedAt: true,
         createdBy: { select: { id: true, name: true, email: true } },
       },
     });
 
+    invalidateLookupProjectsForOrg(project.organizationId);
     res.json(updated);
   } catch (error: any) {
     console.error('Update project error:', error);
@@ -217,6 +272,7 @@ export const deleteProject = async (req: AuthRequest, res: Response): Promise<vo
       where: { id },
     });
 
+    invalidateLookupProjectsForOrg(project.organizationId);
     res.json({ message: 'Project deleted successfully' });
   } catch (error: any) {
     console.error('Delete project error:', error);
@@ -255,11 +311,22 @@ export const archiveProject = async (req: AuthRequest, res: Response): Promise<v
     const updated = await prisma.project.update({
       where: { id },
       data: { isArchived: archive !== false }, // Default to true if not specified
-      include: {
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        color: true,
+        isArchived: true,
+        pcsEnabled: true,
+        createdById: true,
+        organizationId: true,
+        createdAt: true,
+        updatedAt: true,
         createdBy: { select: { id: true, name: true, email: true } },
       },
     });
 
+    invalidateLookupProjectsForOrg(project.organizationId);
     res.json(updated);
   } catch (error: any) {
     console.error('Archive project error:', error);
@@ -346,6 +413,7 @@ export const duplicateProject = async (req: AuthRequest, res: Response): Promise
       },
     });
 
+    invalidateLookupProjectsForOrg(project.organizationId);
     res.status(201).json(createdProject);
   } catch (error: any) {
     console.error('Duplicate project error:', error);
