@@ -1,8 +1,33 @@
 import { sendMail } from '../mail/mailTransport';
 import { MAIL_DOMAIN } from '../mail/mailSenders';
 import { appBaseUrl } from '../mail/mailTransport';
+import { canSendViaGmail, sendViaUserGmail } from '../gmail/gmailService';
 
 const HR_FROM = `hr@${MAIL_DOMAIN}`;
+
+export type RecruitmentMailSender = {
+  userId: string;
+  organizationId?: string | null;
+  name?: string | null;
+};
+
+async function sendCandidateMail(
+  sender: RecruitmentMailSender | undefined,
+  trigger: string,
+  mail: { to: string; subject: string; html: string; attachments?: { filename: string; path: string }[] },
+): Promise<{ ok: boolean; error?: string; via: 'gmail' | 'hr' }> {
+  if (sender && canSendViaGmail(sender.organizationId, sender.userId)) {
+    const viaGmail = await sendViaUserGmail(sender.userId, {
+      ...mail,
+      trigger,
+      fromName: sender.name || undefined,
+    });
+    if (viaGmail.ok) return { ok: true, via: 'gmail' };
+    console.warn(`[recruitmentMail] Gmail send failed for ${sender.userId}, using HR mailbox:`, viaGmail.error);
+  }
+  const sent = await sendMail({ ...mail, fromEmail: HR_FROM });
+  return { ...sent, via: 'hr' };
+}
 
 function escapeHtml(value: string): string {
   return String(value)
@@ -57,7 +82,9 @@ export async function sendInterviewScheduledMails(opts: {
   panelNames: string[];
   workspaceUrl: string;
   rescheduled?: boolean;
-}): Promise<{ candidateOk: boolean; interviewerOk: number; errors: string[] }> {
+  sender?: RecruitmentMailSender;
+  responseUrls?: { accept: string; reschedule: string; decline: string };
+}): Promise<{ candidateOk: boolean; candidateVia?: 'gmail' | 'hr'; interviewerOk: number; errors: string[] }> {
   const errors: string[] = [];
   const place =
     opts.mode === 'offline'
@@ -79,18 +106,29 @@ export async function sendInterviewScheduledMails(opts: {
        ${row('Mode', opts.mode === 'offline' ? 'Offline' : 'Online')}
        ${row(opts.mode === 'offline' ? 'Address' : 'Meeting link', place)}
      </table>
-     <p>If you need to reschedule, reply to this email or contact HR.</p>`,
+     ${
+       opts.responseUrls
+         ? `<p style="margin-top:18px;font-weight:700;color:#0f172a;">Please confirm your availability</p>
+     <table cellpadding="0" cellspacing="0"><tr>
+       <td style="padding:0 8px 8px 0;"><a href="${opts.responseUrls.accept}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:10px 16px;border-radius:10px;">Accept</a></td>
+       <td style="padding:0 8px 8px 0;"><a href="${opts.responseUrls.reschedule}" style="display:inline-block;background:#d97706;color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:10px 16px;border-radius:10px;">Request reschedule</a></td>
+       <td style="padding:0 0 8px 0;"><a href="${opts.responseUrls.decline}" style="display:inline-block;background:#e11d48;color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:10px 16px;border-radius:10px;">Decline</a></td>
+     </tr></table>
+     <p style="color:#64748b;font-size:12px;">Your interview is confirmed once you accept.</p>`
+         : '<p>If you need to reschedule, reply to this email or contact HR.</p>'
+     }`,
   );
 
   let candidateOk = false;
+  let candidateVia: 'gmail' | 'hr' | undefined;
   if (opts.candidate.email) {
-    const sent = await sendMail({
+    const sent = await sendCandidateMail(opts.sender, opts.rescheduled ? 'interview_rescheduled' : 'interview_scheduled', {
       to: opts.candidate.email,
       subject: `${opts.rescheduled ? 'Interview rescheduled' : 'Interview scheduled'} — ${opts.jobTitle}`,
       html: candidateHtml,
-      fromEmail: HR_FROM,
     });
     candidateOk = sent.ok;
+    candidateVia = sent.via;
     if (!sent.ok) errors.push(sent.error || 'Candidate mail failed');
   } else {
     errors.push('Candidate has no email');
@@ -112,6 +150,7 @@ export async function sendInterviewScheduledMails(opts: {
          ${row(opts.mode === 'offline' ? 'Address' : 'Meeting link', place)}
          ${row('Panel', opts.panelNames.join(', '))}
          ${row('Resume', opts.resumeUrl || 'Available in ApprovaX360')}
+         ${opts.responseUrls ? row('Status', 'Draft, waiting for candidate confirmation') : ''}
        </table>
        ${opts.jobDescription ? `<p style="margin-top:16px;"><strong>Job description</strong><br/>${escapeHtml(opts.jobDescription).slice(0, 1200)}</p>` : ''}
        <p style="margin-top:18px;"><a href="${opts.workspaceUrl}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font-size:13px;font-weight:700;padding:10px 16px;border-radius:10px;">Open evaluation</a></p>`,
@@ -126,7 +165,7 @@ export async function sendInterviewScheduledMails(opts: {
     else errors.push(sent.error || `Mail failed for ${interviewer.email}`);
   }
 
-  return { candidateOk, interviewerOk, errors };
+  return { candidateOk, candidateVia, interviewerOk, errors };
 }
 
 export async function sendOfferLetterMail(opts: {
@@ -143,7 +182,8 @@ export async function sendOfferLetterMail(opts: {
   emailSubject?: string | null;
   emailBody?: string | null;
   attachments?: { filename: string; path: string }[];
-}): Promise<{ ok: boolean; error?: string }> {
+  sender?: RecruitmentMailSender;
+}): Promise<{ ok: boolean; error?: string; via?: 'gmail' | 'hr' }> {
   if (!opts.candidate.email) return { ok: false, error: 'Candidate has no email' };
   const customBody = String(opts.emailBody || '').trim();
   const bodyHtml = customBody
@@ -167,11 +207,10 @@ export async function sendOfferLetterMail(opts: {
      <p style="margin-top:16px;">Please reply to this email to confirm acceptance or decline the offer.</p>
      <p>Regards,<br/>HR Team<br/>ApprovaX360</p>`;
   const html = wrap('Offer letter', bodyHtml);
-  return sendMail({
+  return sendCandidateMail(opts.sender, 'offer_letter', {
     to: opts.candidate.email,
     subject: String(opts.emailSubject || '').trim() || `Offer letter — ${opts.designation || opts.jobTitle}`,
     html,
-    fromEmail: HR_FROM,
     attachments: opts.attachments,
   });
 }

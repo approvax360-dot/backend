@@ -65,6 +65,9 @@ import pcsRoutes from './pcs/routes';
 import snagRoutes from './routes/snag';
 import mailPackageRoutes from './routes/mailPackages';
 import recruitmentRoutes from './routes/recruitment';
+import appReleaseRoutes from './routes/appReleases';
+import gmailRoutes from './routes/gmail';
+import interviewResponseRoutes from './routes/interviewResponse';
 import { seedMorningMailPackages } from './services/mail/seedMailPackages';
 import { tickMailPackages } from './services/mail/mailPackageRunner';
 import prisma from './database';
@@ -572,6 +575,9 @@ app.use('/api/pcs', pcsRoutes);
 app.use('/api/snag', snagRoutes);
 app.use('/api/mail-packages', mailPackageRoutes);
 app.use('/api/recruitment', recruitmentRoutes);
+app.use('/api/app-releases', appReleaseRoutes);
+app.use('/api/gmail', gmailRoutes);
+app.use('/api/interview-response', interviewResponseRoutes);
 // Register personal tasks routes - FORCE REBUILD v2
 console.log('[Server] About to register personal tasks routes...');
 app.use('/api/personal-tasks', (req, res, next) => {

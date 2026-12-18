@@ -25,6 +25,7 @@ import {
   previewResumeFile,
   scanResume,
   scheduleInterview,
+  scheduleInterviewsBulk,
   submitEvaluation,
   reviewCandidate,
   updateApplication,
@@ -59,6 +60,7 @@ router.get('/candidates', listCandidates);
 router.put('/applications/:applicationId', updateApplication);
 router.put('/applications/:applicationId/review', reviewCandidate);
 router.post('/applications/:applicationId/interviews', scheduleInterview);
+router.post('/requisitions/:id/interviews/bulk', scheduleInterviewsBulk);
 router.put('/interviews/:scheduleId', updateInterview);
 router.post('/interviews/:scheduleId/evaluations', submitEvaluation);
 router.put('/applications/:applicationId/offer', saveOffer);

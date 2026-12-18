@@ -12,6 +12,14 @@ import {
   createSnagLocation,
   downloadSnagLocationTemplate,
   importSnagLocations,
+  updateSnagLocation,
+  deleteSnagLocation,
+  exportSnagList,
+  listSnagWorkfronts,
+  createSnagWorkfront,
+  updateSnagWorkfront,
+  deleteSnagWorkfront,
+  adoptSnagWorkfrontType,
   createSnagItem,
   getSnagItem,
   assignSnagDenager,
@@ -55,6 +63,14 @@ router.post(
   excelUpload.single('file'),
   importSnagLocations
 );
+router.put('/projects/:projectId/locations/:id', updateSnagLocation);
+router.delete('/projects/:projectId/locations/:id', deleteSnagLocation);
+router.get('/projects/:projectId/snags/export', exportSnagList);
+router.get('/projects/:projectId/workfronts', listSnagWorkfronts);
+router.post('/projects/:projectId/workfronts', createSnagWorkfront);
+router.put('/projects/:projectId/workfronts/:id', updateSnagWorkfront);
+router.delete('/projects/:projectId/workfronts/:id', deleteSnagWorkfront);
+router.post('/projects/:projectId/workfronts/:id/adopt', adoptSnagWorkfrontType);
 router.post('/projects/:projectId/items', createSnagItem);
 
 router.get('/items/:id', getSnagItem);

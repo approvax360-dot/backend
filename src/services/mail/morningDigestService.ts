@@ -10,6 +10,8 @@ import { appBaseUrl } from './mailTransport';
 
 const SECTION_CAP = 15;
 const DONE = ['completed', 'approved'];
+/** Statuses where the assignee has submitted and the task now waits on approvers. */
+const SUBMITTED_FOR_APPROVAL = ['pending_approval', 'completed'];
 
 type DigestTask = {
   id: string;
@@ -67,7 +69,7 @@ export async function loadOrgSnapshot(organizationId: string, timezone: string):
   const yesterday = addDaysYmd(today, -1);
   const yWin = dayWindow(yesterday, timezone);
 
-  const [users, tasks, forwards, pendingApprovers] = await Promise.all([
+  const [users, tasks, forwards, pendingApprovals] = await Promise.all([
     prisma.user.findMany({
       where: { organizationId, active: true },
       select: { id: true, name: true, email: true },
@@ -96,43 +98,59 @@ export async function loadOrgSnapshot(organizationId: string, timezone: string):
     }),
     prisma.taskApprover.findMany({
       where: { organizationId, status: 'pending' },
-      select: {
-        approverUserId: true,
-        levelOrder: true,
-        status: true,
-        task: {
-          select: {
-            id: true,
-            title: true,
-            status: true,
-            dueDate: true,
-            assigneeId: true,
-            createdAt: true,
-            requiresResubmission: true,
-            approvers: { select: { levelOrder: true, status: true } },
-          },
-        },
-      },
+      select: { taskId: true },
     }),
   ]);
 
   const yesterdayForwardTo = new Set(forwards.map((f) => `${f.toUserId}:${f.taskId}`));
 
+  const pendingTaskIds = [...new Set(pendingApprovals.map((row) => row.taskId))];
+  const submittedTasks = pendingTaskIds.length
+    ? await prisma.task.findMany({
+        where: { id: { in: pendingTaskIds }, organizationId, status: { in: SUBMITTED_FOR_APPROVAL } },
+        select: {
+          id: true,
+          title: true,
+          dueDate: true,
+          assigneeId: true,
+          createdAt: true,
+          requiresResubmission: true,
+        },
+      })
+    : [];
+  const approverRows = submittedTasks.length
+    ? await prisma.taskApprover.findMany({
+        where: { taskId: { in: submittedTasks.map((t) => t.id) } },
+        select: { taskId: true, approverUserId: true, levelOrder: true, status: true },
+      })
+    : [];
+  const approversByTask = new Map<string, typeof approverRows>();
+  for (const row of approverRows) {
+    const list = approversByTask.get(row.taskId) || [];
+    list.push(row);
+    approversByTask.set(row.taskId, list);
+  }
+
   const approvalsByUser = new Map<string, DigestTask[]>();
-  for (const row of pendingApprovers) {
-    if (!row.task || DONE.includes(row.task.status)) continue;
-    if (!isNextApprover(row, row.task.approvers || [])) continue;
-    const list = approvalsByUser.get(row.approverUserId) || [];
-    list.push({
-      id: row.task.id,
-      title: row.task.title,
-      status: row.task.status,
-      dueDate: row.task.dueDate,
-      assigneeId: row.task.assigneeId,
-      createdAt: row.task.createdAt,
-      requiresResubmission: row.task.requiresResubmission,
-    });
-    approvalsByUser.set(row.approverUserId, list);
+  for (const task of submittedTasks) {
+    const approvers = approversByTask.get(task.id) || [];
+    const notified = new Set<string>();
+    for (const approver of approvers) {
+      if (approver.status !== 'pending' || notified.has(approver.approverUserId)) continue;
+      if (!isNextApprover(approver, approvers)) continue;
+      notified.add(approver.approverUserId);
+      const list = approvalsByUser.get(approver.approverUserId) || [];
+      list.push({
+        id: task.id,
+        title: task.title,
+        status: 'pending_approval',
+        dueDate: task.dueDate,
+        assigneeId: task.assigneeId,
+        createdAt: task.createdAt,
+        requiresResubmission: task.requiresResubmission,
+      });
+      approvalsByUser.set(approver.approverUserId, list);
+    }
   }
 
   return { users, tasks, yesterdayForwardTo, approvalsByUser };

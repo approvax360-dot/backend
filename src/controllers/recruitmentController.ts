@@ -19,6 +19,11 @@ import { addWorkLocation, DEFAULT_WORK_LOCATION, listWorkLocations, updateWorkLo
 import { getOfferExtras, saveOfferExtras, type OfferExtras, type OfferFile } from '../services/recruitment/offerExtras';
 import { getOfferTemplate, renderOfferTemplate, saveOfferTemplate } from '../services/recruitment/offerTemplate';
 import { syncInterviewCalendar } from '../services/recruitment/recruitmentCalendar';
+import {
+  getInterviewConfirmation,
+  interviewResponseUrls,
+  resetInterviewConfirmation,
+} from '../services/recruitment/interviewConfirmation';
 
 const DEFAULT_STAGES = [
   { name: 'Technical Screening', roundOrder: 1, focus: 'Core skills' },
@@ -52,8 +57,12 @@ function serializeStage(stage: { interviewerIds: string } & Record<string, unkno
   return { ...stage, interviewerIds: parseIdList(stage.interviewerIds) };
 }
 
-function serializeSchedule(row: { interviewerIds: string } & Record<string, unknown>) {
-  return { ...row, interviewerIds: parseIdList(row.interviewerIds) };
+function serializeSchedule(row: { id: string; interviewerIds: string } & Record<string, unknown>) {
+  return {
+    ...row,
+    interviewerIds: parseIdList(row.interviewerIds),
+    candidateConfirmation: getInterviewConfirmation(row.id),
+  };
 }
 
 const MAX_RESCHEDULES_PER_ROUND = 2;
@@ -980,107 +989,201 @@ export const reviewCandidate = async (req: AuthRequest, res: Response): Promise<
   }
 };
 
+type ScheduleInterviewInput = {
+  applicationId: string;
+  stageId: string;
+  scheduledAt?: string;
+  durationMinutes?: number;
+  timezone?: string;
+  mode?: string;
+  location?: string | null;
+  meetingLink?: string | null;
+  interviewerIds?: unknown;
+  requisitionId?: string;
+  actorId: string;
+  actorName?: string;
+  organizationId: string | null;
+};
+
+type ScheduleInterviewResult =
+  | { ok: true; schedule: ReturnType<typeof serializeSchedule> & { mail?: unknown } }
+  | { ok: false; status: number; error: string };
+
+async function createScheduledInterview(input: ScheduleInterviewInput): Promise<ScheduleInterviewResult> {
+  const app = await prisma.candidateApplication.findUnique({
+    where: { id: input.applicationId },
+    include: { candidate: true, requisition: true },
+  });
+  if (!app || app.organizationId !== input.organizationId) {
+    return { ok: false, status: 404, error: 'Application not found' };
+  }
+  if (input.requisitionId && app.requisitionId !== input.requisitionId) {
+    return { ok: false, status: 400, error: 'Candidate does not belong to this requisition' };
+  }
+  if (!recruitmentOpen(app.requisition.status)) {
+    return { ok: false, status: 400, error: 'Approve the requisition before scheduling interviews' };
+  }
+  if (!['shortlisted', 'interview_scheduled', 'in_progress'].includes(app.status)) {
+    return { ok: false, status: 400, error: 'The requester must shortlist this candidate before interview scheduling' };
+  }
+  const stage = await prisma.interviewStage.findUnique({ where: { id: String(input.stageId || '') } });
+  if (!stage || stage.requisitionId !== app.requisitionId) {
+    return { ok: false, status: 400, error: 'Select an interview stage' };
+  }
+  const existing = await prisma.interviewSchedule.findFirst({
+    where: { applicationId: app.id, stageId: stage.id, status: { not: 'cancelled' } },
+    select: { id: true },
+  });
+  if (existing) {
+    return { ok: false, status: 400, error: `${stage.name} is already scheduled for ${app.candidate.name}` };
+  }
+  const interviewerIds = parseIdList(
+    Array.isArray(input.interviewerIds) && input.interviewerIds.length ? input.interviewerIds : stage.interviewerIds,
+  );
+  if (!interviewerIds.length) {
+    return { ok: false, status: 400, error: `Assign at least one interviewer for ${stage.name}` };
+  }
+  if (!input.scheduledAt) {
+    return { ok: false, status: 400, error: 'Interview date and time are required' };
+  }
+  const schedule = await prisma.interviewSchedule.create({
+    data: {
+      organizationId: app.organizationId,
+      applicationId: app.id,
+      stageId: stage.id,
+      scheduledAt: new Date(input.scheduledAt),
+      durationMinutes: Number(input.durationMinutes) || 60,
+      timezone: input.timezone || 'Asia/Kolkata',
+      mode: input.mode || 'online',
+      location: input.location || null,
+      meetingLink: input.meetingLink || null,
+      interviewerIds: JSON.stringify(interviewerIds),
+      status: 'scheduled',
+    },
+  });
+  await prisma.candidateApplication.update({
+    where: { id: app.id },
+    data: { status: 'interview_scheduled' },
+  });
+
+  const interviewers = await prisma.user.findMany({
+    where: { id: { in: interviewerIds } },
+    select: { id: true, name: true, email: true },
+  });
+  const whenLabel = new Date(schedule.scheduledAt).toLocaleString('en-IN', { timeZone: schedule.timezone });
+  resetInterviewConfirmation(schedule.id, schedule.scheduledAt, input.actorId);
+  const mail = await sendInterviewScheduledMails({
+    candidate: { name: app.candidate.name, email: app.candidate.email },
+    interviewers,
+    jobTitle: app.requisition.jobTitle,
+    roundName: stage.name,
+    whenLabel,
+    mode: schedule.mode,
+    location: schedule.location,
+    meetingLink: schedule.meetingLink,
+    durationMinutes: schedule.durationMinutes,
+    resumeUrl: app.candidate.resumeUrl,
+    jobDescription: app.requisition.jobDescription,
+    panelNames: interviewers.map((u) => u.name),
+    workspaceUrl: recruitmentWorkspaceUrl(app.requisitionId),
+    sender: { userId: input.actorId, organizationId: input.organizationId, name: input.actorName },
+    responseUrls: interviewResponseUrls(schedule.id, schedule.scheduledAt),
+  });
+  await prisma.interviewSchedule.update({
+    where: { id: schedule.id },
+    data: { mailSentAt: mail.candidateOk || mail.interviewerOk ? new Date() : null },
+  });
+  await syncInterviewCalendar(schedule.id).catch((err) => console.error('[recruitment] calendar', err));
+  for (const interviewer of interviewers) {
+    await createNotification({
+      userId: interviewer.id,
+      type: 'interview_scheduled',
+      title: 'Interview scheduled',
+      message: `${app.candidate.name} · ${stage.name}`,
+      link: `/recruitment/requisitions/${app.requisitionId}`,
+    }).catch(() => undefined);
+  }
+  await logActivity({
+    requisitionId: app.requisitionId,
+    applicationId: app.id,
+    actorId: input.actorId,
+    type: 'interview_scheduled',
+    message: `${stage.name} scheduled for ${app.candidate.name}`,
+  });
+  return { ok: true, schedule: { ...serializeSchedule(schedule), mail } };
+}
+
 export const scheduleInterview = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (!(await isHrUser(req))) {
       res.status(403).json({ error: 'HR only' });
       return;
     }
-    const app = await prisma.candidateApplication.findUnique({
-      where: { id: req.params.applicationId },
-      include: { candidate: true, requisition: true },
-    });
-    if (!app || app.organizationId !== orgId(req)) {
-      res.status(404).json({ error: 'Application not found' });
-      return;
-    }
-    if (!recruitmentOpen(app.requisition.status)) {
-      res.status(400).json({ error: 'Approve the requisition before scheduling interviews' });
-      return;
-    }
-    if (!['shortlisted', 'interview_scheduled', 'in_progress'].includes(app.status)) {
-      res.status(400).json({ error: 'The requester must shortlist this candidate before interview scheduling' });
-      return;
-    }
-    const stage = await prisma.interviewStage.findUnique({ where: { id: String(req.body.stageId || '') } });
-    if (!stage || stage.requisitionId !== app.requisitionId) {
-      res.status(400).json({ error: 'Select an interview stage' });
-      return;
-    }
-    const interviewerIds = parseIdList(req.body.interviewerIds?.length ? req.body.interviewerIds : stage.interviewerIds);
-    if (!interviewerIds.length) {
-      res.status(400).json({ error: 'Assign at least one interviewer' });
-      return;
-    }
-    if (!req.body.scheduledAt) {
-      res.status(400).json({ error: 'Interview date and time are required' });
-      return;
-    }
-    const schedule = await prisma.interviewSchedule.create({
-      data: {
-        organizationId: app.organizationId,
-        applicationId: app.id,
-        stageId: stage.id,
-        scheduledAt: new Date(req.body.scheduledAt),
-        durationMinutes: Number(req.body.durationMinutes) || 60,
-        timezone: req.body.timezone || 'Asia/Kolkata',
-        mode: req.body.mode || 'online',
-        location: req.body.location || null,
-        meetingLink: req.body.meetingLink || null,
-        interviewerIds: JSON.stringify(interviewerIds),
-        status: 'scheduled',
-      },
-    });
-    await prisma.candidateApplication.update({
-      where: { id: app.id },
-      data: { status: 'interview_scheduled' },
-    });
-
-    const interviewers = await prisma.user.findMany({
-      where: { id: { in: interviewerIds } },
-      select: { id: true, name: true, email: true },
-    });
-    const whenLabel = new Date(schedule.scheduledAt).toLocaleString('en-IN', { timeZone: schedule.timezone });
-    const mail = await sendInterviewScheduledMails({
-      candidate: { name: app.candidate.name, email: app.candidate.email },
-      interviewers,
-      jobTitle: app.requisition.jobTitle,
-      roundName: stage.name,
-      whenLabel,
-      mode: schedule.mode,
-      location: schedule.location,
-      meetingLink: schedule.meetingLink,
-      durationMinutes: schedule.durationMinutes,
-      resumeUrl: app.candidate.resumeUrl,
-      jobDescription: app.requisition.jobDescription,
-      panelNames: interviewers.map((u) => u.name),
-      workspaceUrl: recruitmentWorkspaceUrl(app.requisitionId),
-    });
-    await prisma.interviewSchedule.update({
-      where: { id: schedule.id },
-      data: { mailSentAt: mail.candidateOk || mail.interviewerOk ? new Date() : null },
-    });
-    await syncInterviewCalendar(schedule.id).catch((err) => console.error('[recruitment] calendar', err));
-    for (const interviewer of interviewers) {
-      await createNotification({
-        userId: interviewer.id,
-        type: 'interview_scheduled',
-        title: 'Interview scheduled',
-        message: `${app.candidate.name} · ${stage.name}`,
-        link: `/recruitment/requisitions/${app.requisitionId}`,
-      }).catch(() => undefined);
-    }
-    await logActivity({
-      requisitionId: app.requisitionId,
-      applicationId: app.id,
+    const result = await createScheduledInterview({
+      applicationId: req.params.applicationId,
+      stageId: String(req.body.stageId || ''),
+      scheduledAt: req.body.scheduledAt,
+      durationMinutes: req.body.durationMinutes,
+      timezone: req.body.timezone,
+      mode: req.body.mode,
+      location: req.body.location,
+      meetingLink: req.body.meetingLink,
+      interviewerIds: req.body.interviewerIds,
       actorId: req.user!.userId,
-      type: 'interview_scheduled',
-      message: `${stage.name} scheduled for ${app.candidate.name}`,
+      actorName: req.user!.name,
+      organizationId: orgId(req),
     });
-    res.status(201).json({ ...serializeSchedule(schedule), mail });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json(result.schedule);
   } catch (e) {
     console.error('scheduleInterview', e);
     res.status(500).json({ error: 'Failed to schedule interview' });
+  }
+};
+
+export const scheduleInterviewsBulk = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await isHrUser(req))) {
+      res.status(403).json({ error: 'HR only' });
+      return;
+    }
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!items.length) {
+      res.status(400).json({ error: 'Add at least one interview slot' });
+      return;
+    }
+    const scheduled: unknown[] = [];
+    const failed: { applicationId?: string; stageId?: string; error: string }[] = [];
+    for (const item of items) {
+      const result = await createScheduledInterview({
+        applicationId: String(item?.applicationId || ''),
+        stageId: String(item?.stageId || ''),
+        scheduledAt: item?.scheduledAt,
+        durationMinutes: item?.durationMinutes ?? req.body.durationMinutes,
+        timezone: item?.timezone || req.body.timezone,
+        mode: item?.mode || req.body.mode,
+        location: item?.location ?? req.body.location,
+        meetingLink: item?.meetingLink ?? req.body.meetingLink,
+        interviewerIds: item?.interviewerIds?.length ? item.interviewerIds : req.body.interviewerIds,
+        requisitionId: req.params.id,
+        actorId: req.user!.userId,
+        actorName: req.user!.name,
+        organizationId: orgId(req),
+      });
+      if (result.ok) scheduled.push(result.schedule);
+      else failed.push({ applicationId: item?.applicationId, stageId: item?.stageId, error: result.error });
+    }
+    if (!scheduled.length) {
+      res.status(400).json({ error: failed[0]?.error || 'Failed to schedule interviews', failed });
+      return;
+    }
+    res.status(201).json({ scheduled, failed, count: scheduled.length });
+  } catch (e) {
+    console.error('scheduleInterviewsBulk', e);
+    res.status(500).json({ error: 'Failed to schedule interviews' });
   }
 };
 
@@ -1133,6 +1236,9 @@ export const updateInterview = async (req: AuthRequest, res: Response): Promise<
         select: { id: true, name: true, email: true },
       });
       const whenLabel = new Date(updated.scheduledAt).toLocaleString('en-IN', { timeZone: updated.timezone });
+      if (rescheduled || !getInterviewConfirmation(updated.id)) {
+        resetInterviewConfirmation(updated.id, updated.scheduledAt, req.user!.userId);
+      }
       await sendInterviewScheduledMails({
         candidate: { name: schedule.application.candidate.name, email: schedule.application.candidate.email },
         interviewers,
@@ -1148,6 +1254,8 @@ export const updateInterview = async (req: AuthRequest, res: Response): Promise<
         panelNames: interviewers.map((u) => u.name),
         workspaceUrl: recruitmentWorkspaceUrl(schedule.application.requisitionId),
         rescheduled: true,
+        sender: { userId: req.user!.userId, organizationId: req.user!.organizationId, name: req.user!.name },
+        responseUrls: interviewResponseUrls(updated.id, updated.scheduledAt),
       });
       for (const interviewer of interviewers) {
         await createNotification({
@@ -1469,6 +1577,7 @@ export const sendOfferLetter = async (req: AuthRequest, res: Response): Promise<
         { filename: extras.letterName || path.basename(letterDisk), path: letterDisk },
         ...extraFiles,
       ],
+      sender: { userId: req.user!.userId, organizationId: req.user!.organizationId, name: req.user!.name },
     });
     await logActivity({
       requisitionId: app.requisitionId,

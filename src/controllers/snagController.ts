@@ -4,7 +4,31 @@ import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { notifyTaskAssigned } from '../services/notificationService';
-import { sheetToJson } from '../utils/excelUtils';
+import {
+  LocationIndex,
+  SNAG_LOCATION_TYPES,
+  importGridSnags,
+  importParsedLocations,
+  isStandardSnagSheet,
+  loadGoogleSheetWorkbook,
+  loadXlsxWorkbook,
+  normalizeEntityType,
+  parseGridSheet,
+  parseLocationWorkbook,
+} from '../services/snagLocationImport';
+import {
+  buildSnagListWorkbook,
+  importSnagListRows,
+  missingSnagListColumns,
+  parseSnagListSheet,
+  SnagListRow,
+} from '../services/snagListImport';
+import { addWorkfront, listWorkfronts, matchWorkfront, removeWorkfront, updateWorkfront } from '../services/snagWorkfronts';
+
+function allowedLocationTypes(projectId: string): string[] {
+  return [...SNAG_LOCATION_TYPES, ...listWorkfronts(projectId).map((w) => w.key)];
+}
+import { readSnagItemMeta } from '../services/snagItemMeta';
 import { getSnagLevelNames, saveSnagLevelNames, snagTrade } from '../services/snagLevelNames';
 
 const userBrief = { id: true, name: true, email: true } as const;
@@ -425,7 +449,7 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const [config, members, locations, items, unitProgressRows, levelPools] = await Promise.all([
+    const [config, members, locations, rawItems, unitProgressRows, levelPools] = await Promise.all([
       prisma.snagProjectConfig.findUnique({ where: { projectId: req.params.projectId } }),
       prisma.snagProjectMember.findMany({
         where: { projectId: req.params.projectId },
@@ -462,6 +486,23 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
+    const itemMeta = readSnagItemMeta();
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    const isOpenItem = (status: string) => status !== 'closed' && status !== 'rejected';
+    const items = rawItems.map((item) => {
+      const m = itemMeta[item.id];
+      return {
+        ...item,
+        dueDate: m?.dueDate || null,
+        subUnit: m?.subUnit || null,
+        subCategory: m?.subCategory || null,
+        categoryLabel: m?.categoryLabel || null,
+        remark: m?.remark || null,
+      };
+    });
+    const isOverdueItem = (item: (typeof items)[number]) =>
+      isOpenItem(item.status) && !!item.dueDate && item.dueDate < todayYmd;
+
     const denagers = members.filter((m) => m.enrolled && m.isDenager);
     const unitProgress: Record<string, ReturnType<typeof unitLevelAvailability>> = {};
     for (const loc of locations) {
@@ -470,11 +511,25 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
     }
 
     // Unit board: units/areas with status color for UI
-    const unitLike = locations.filter((l) => l.type === 'unit' || l.type === 'lobby' || l.type === 'area');
+    const unitLike = locations.filter((l) => l.type !== 'building' && l.type !== 'floor');
+    const locationById = new Map(locations.map((l) => [l.id, l]));
+    const itemsByLocation = new Map<string, typeof items>();
+    for (const item of items) {
+      const list = itemsByLocation.get(item.locationId) || [];
+      list.push(item);
+      itemsByLocation.set(item.locationId, list);
+    }
     const unitBoard = unitLike.map((loc) => {
       const prog = unitProgress[loc.id];
-      const locItems = items.filter((i) => i.locationId === loc.id);
+      const locItems = itemsByLocation.get(loc.id) || [];
       const open = locItems.filter((i) => i.status !== 'closed' && i.status !== 'rejected');
+      const parentLoc = loc.parentId ? locationById.get(loc.parentId) : undefined;
+      const towerLoc =
+        parentLoc?.type === 'building'
+          ? parentLoc
+          : parentLoc?.parentId
+            ? locationById.get(parentLoc.parentId)
+            : undefined;
       const needsDenage = open.some((i) =>
         ['awaiting_denage', 'clarification'].includes(i.status)
       );
@@ -485,16 +540,22 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       else if (waitingApproval || prog?.level1Done || prog?.level2Done || open.length > 0) {
         statusColor = 'blue';
       }
-      const parent = loc.parentId ? locations.find((p) => p.id === loc.parentId) : null;
       return {
         id: loc.id,
         name: loc.name,
         type: loc.type,
+        sortOrder: loc.sortOrder,
         parentId: loc.parentId,
-        parentName: parent?.name || null,
-        parentType: parent?.type || null,
+        parentName: parentLoc?.name || null,
+        parentType: parentLoc?.type || null,
+        towerId: towerLoc?.type === 'building' ? towerLoc.id : null,
+        towerName: towerLoc?.type === 'building' ? towerLoc.name : null,
+        floorName: parentLoc?.type === 'floor' ? parentLoc.name : null,
         statusColor,
         openCount: open.length,
+        openCivil: open.filter((i) => snagTrade(i.category) === 'civil').length,
+        openMep: open.filter((i) => snagTrade(i.category) === 'mep').length,
+        overdueCount: open.filter(isOverdueItem).length,
         totalCount: locItems.length,
         progress: prog,
       };
@@ -546,6 +607,7 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       ).length,
       done: items.filter((item) => item.status === 'closed').length,
       rejected: items.filter((item) => item.status === 'rejected').length,
+      overdue: items.filter(isOverdueItem).length,
     };
 
     res.json({
@@ -561,6 +623,7 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       levelPools,
       poolsByLevel,
       levelNames: getSnagLevelNames(req.params.projectId),
+      workfronts: listWorkfronts(req.params.projectId),
       dashboard,
     });
   } catch (error: any) {
@@ -720,9 +783,8 @@ export const createSnagLocation = async (req: AuthRequest, res: Response): Promi
       res.status(400).json({ error: 'name and type are required' });
       return;
     }
-    const allowed = ['building', 'floor', 'lobby', 'unit', 'area'];
-    if (!allowed.includes(type)) {
-      res.status(400).json({ error: `type must be one of ${allowed.join(', ')}` });
+    if (!allowedLocationTypes(req.params.projectId).includes(type)) {
+      res.status(400).json({ error: 'Pick a workfront, tower or floor as the type' });
       return;
     }
 
@@ -1608,7 +1670,7 @@ export const markSnagCustomerReady = async (req: AuthRequest, res: Response): Pr
   }
 };
 
-/** Excel template: Tower/Building → Floor → Unit/Lobby/Area */
+/** Excel template: one sheet per entity kind (Units, Lobbies, Refuge areas …) */
 export const downloadSnagLocationTemplate = async (
   req: AuthRequest,
   res: Response
@@ -1618,56 +1680,10 @@ export const downloadSnagLocationTemplate = async (
       res.status(403).json({ error: 'Admin only' });
       return;
     }
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet('Locations');
-    sheet.columns = [
-      { header: 'Tower / Building', key: 'tower', width: 22 },
-      { header: 'Floor', key: 'floor', width: 14 },
-      { header: 'Type', key: 'type', width: 12 },
-      { header: 'Name', key: 'name', width: 18 },
-      { header: 'Sort Order', key: 'sort', width: 12 },
-    ];
-    sheet.addRows([
-      { tower: 'Tower A', floor: 'Ground', type: 'lobby', name: 'Main Lobby', sort: 1 },
-      { tower: 'Tower A', floor: 'Ground', type: 'unit', name: 'Shop 1', sort: 2 },
-      { tower: 'Tower A', floor: '1', type: 'unit', name: '101', sort: 1 },
-      { tower: 'Tower A', floor: '1', type: 'unit', name: '102', sort: 2 },
-      { tower: 'Tower A', floor: '2', type: 'unit', name: '201', sort: 1 },
-      { tower: 'Tower B', floor: '1', type: 'unit', name: 'B-101', sort: 1 },
-      { tower: 'Tower B', floor: '1', type: 'area', name: 'Corridor', sort: 10 },
-    ]);
-
-    const inst = workbook.addWorksheet('Instructions');
-    inst.columns = [
-      { header: 'Column', key: 'c', width: 20 },
-      { header: 'Required', key: 'r', width: 10 },
-      { header: 'Description', key: 'd', width: 70 },
-    ];
-    inst.addRows([
-      {
-        c: 'Tower / Building',
-        r: 'Yes',
-        d: 'Block / tower / building name. Created once per distinct value.',
-      },
-      { c: 'Floor', r: 'Yes', d: 'Floor name under that tower (e.g. Ground, 1, 2, Basement).' },
-      {
-        c: 'Type',
-        r: 'Yes',
-        d: 'unit | lobby | area (what sits on the floor). Default: unit.',
-      },
-      { c: 'Name', r: 'Yes', d: 'Unit / lobby / area name (e.g. 101, Main Lobby).' },
-      { c: 'Sort Order', r: 'No', d: 'Optional number for display order on that floor.' },
-    ]);
-
+    const workbook = await buildSnagListWorkbook(req.params.projectId, { includeSnags: false });
     const buf = await workbook.xlsx.writeBuffer();
-    res.setHeader(
-      'Content-Type',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    );
-    res.setHeader(
-      'Content-Disposition',
-      'attachment; filename="snag_units_import_template.xlsx"'
-    );
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="snag_list_template.xlsx"');
     res.send(Buffer.from(buf as ArrayBuffer));
   } catch (error: any) {
     console.error('downloadSnagLocationTemplate', error);
@@ -1675,7 +1691,140 @@ export const downloadSnagLocationTemplate = async (
   }
 };
 
-/** Import tower → floor → unit/lobby/area from Excel */
+/** Export every snag in the standard upload format (+ Workfronts sheet). */
+export const exportSnagList = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const workbook = await buildSnagListWorkbook(req.params.projectId, { includeSnags: true });
+    const buf = await workbook.xlsx.writeBuffer();
+    const safeName = String(access.project.name || 'project').replace(/[^\w-]+/g, '_').slice(0, 40);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="snag_list_${safeName}.xlsx"`);
+    res.send(Buffer.from(buf as ArrayBuffer));
+  } catch (error: any) {
+    console.error('exportSnagList', error);
+    res.status(500).json({ error: 'Failed to export snags' });
+  }
+};
+
+/** Rename / retype / move a workfront (or tower / floor). */
+export const updateSnagLocation = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const loc = await prisma.snagLocation.findFirst({ where: { id: req.params.id, projectId: req.params.projectId } });
+    if (!loc) {
+      res.status(404).json({ error: 'Workfront not found' });
+      return;
+    }
+    const { name, type, parentId, sortOrder } = req.body || {};
+    const data: Record<string, unknown> = {};
+    if (name !== undefined) {
+      const trimmed = String(name).trim();
+      if (!trimmed) {
+        res.status(400).json({ error: 'Name is required' });
+        return;
+      }
+      data.name = trimmed;
+    }
+    if (type !== undefined) {
+      const projectWorkfronts = listWorkfronts(req.params.projectId);
+      const resolved = allowedLocationTypes(req.params.projectId).includes(type)
+        ? type
+        : matchWorkfront(projectWorkfronts, String(type))?.key || normalizeEntityType(type);
+      if (!resolved) {
+        res.status(400).json({ error: 'Pick a workfront, tower or floor as the type' });
+        return;
+      }
+      data.type = resolved;
+    }
+    if (parentId !== undefined) {
+      if (parentId) {
+        if (parentId === loc.id) {
+          res.status(400).json({ error: 'A workfront cannot be its own parent' });
+          return;
+        }
+        const parent = await prisma.snagLocation.findFirst({ where: { id: parentId, projectId: req.params.projectId } });
+        if (!parent || (parent.type !== 'building' && parent.type !== 'floor')) {
+          res.status(400).json({ error: 'Parent must be a tower or floor of this project' });
+          return;
+        }
+        if (parent.parentId === loc.id) {
+          res.status(400).json({ error: 'Cannot move a tower under its own floor' });
+          return;
+        }
+      }
+      data.parentId = parentId || null;
+    }
+    if (typeof sortOrder === 'number') data.sortOrder = sortOrder;
+    const updated = await prisma.snagLocation.update({ where: { id: loc.id }, data });
+    res.json(updated);
+  } catch (error: any) {
+    console.error('updateSnagLocation', error);
+    res.status(500).json({ error: 'Failed to update workfront' });
+  }
+};
+
+/** Remove a workfront. Blocked when it has children; snags need `force=true`. */
+export const deleteSnagLocation = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Admin only' });
+      return;
+    }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const loc = await prisma.snagLocation.findFirst({ where: { id: req.params.id, projectId: req.params.projectId } });
+    if (!loc) {
+      res.status(404).json({ error: 'Workfront not found' });
+      return;
+    }
+    const children = await prisma.snagLocation.count({ where: { parentId: loc.id } });
+    if (children) {
+      res.status(409).json({ error: `Remove the ${children} workfront(s) under "${loc.name}" first`, children });
+      return;
+    }
+    const snags = await prisma.snagItem.findMany({
+      where: { locationId: loc.id },
+      select: { id: true, denageTaskId: true, verifyTaskId: true },
+    });
+    const force = String(req.query.force ?? req.body?.force ?? '') === 'true';
+    if (snags.length && !force) {
+      res.status(409).json({ error: `"${loc.name}" has ${snags.length} snag(s). Delete them too?`, snags: snags.length, needsForce: true });
+      return;
+    }
+    for (const snag of snags) {
+      await completeSnagTask(snag.denageTaskId);
+      await completeSnagTask(snag.verifyTaskId);
+      await prisma.snagItem.delete({ where: { id: snag.id } });
+    }
+    await prisma.snagUnitProgress.deleteMany({ where: { locationId: loc.id } });
+    await prisma.snagLocation.delete({ where: { id: loc.id } });
+    res.json({ ok: true, id: loc.id, deletedSnags: snags.length });
+  } catch (error: any) {
+    console.error('deleteSnagLocation', error);
+    res.status(500).json({ error: 'Failed to delete workfront' });
+  }
+};
+
+/**
+ * Import towers → floors → units / lobbies / refuge … from every sheet of an
+ * uploaded workbook or a Google Sheet link. `dryRun=true` returns a preview only.
+ */
 export const importSnagLocations = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (!isAdmin(req)) {
@@ -1688,132 +1837,251 @@ export const importSnagLocations = async (req: AuthRequest, res: Response): Prom
       return;
     }
     const file = (req as any).file;
-    if (!file?.buffer) {
-      res.status(400).json({ error: 'Upload an Excel .xlsx file' });
-      return;
-    }
+    const sheetUrl = String(req.body?.sheetUrl || '').trim();
+    const dryRun = String(req.body?.dryRun ?? req.query.dryRun ?? '') === 'true';
+    const defaultTower = String(req.body?.defaultTower || '').trim() || undefined;
 
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(file.buffer);
-    const sheet =
-      workbook.getWorksheet('Locations') ||
-      workbook.worksheets.find((w) => w.name.toLowerCase().includes('location')) ||
-      workbook.worksheets[0];
-    if (!sheet) {
-      res.status(400).json({ error: 'No worksheet found' });
-      return;
-    }
-
-    const rows = sheetToJson(sheet);
-    const norm = (v: unknown) => String(v ?? '').trim();
-    const pick = (row: Record<string, unknown>, keys: string[]) => {
-      for (const k of Object.keys(row)) {
-        const lk = k.toLowerCase().replace(/\s+/g, '');
-        if (keys.some((x) => lk.includes(x))) return norm(row[k]);
-      }
-      return '';
-    };
-
-    let created = 0;
-    let skipped = 0;
-    const errors: string[] = [];
-    const buildingCache = new Map<string, string>();
-    const floorCache = new Map<string, string>();
-
-    const existing = await prisma.snagLocation.findMany({
-      where: { projectId: req.params.projectId },
-    });
-    for (const loc of existing) {
-      if (loc.type === 'building') buildingCache.set(loc.name.toLowerCase(), loc.id);
-    }
-    for (const loc of existing) {
-      if (loc.type === 'floor' && loc.parentId) {
-        floorCache.set(`${loc.parentId}::${loc.name.toLowerCase()}`, loc.id);
-      }
-    }
-
-    const orgId = access.project.organizationId ?? undefined;
-
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const tower = pick(row, ['tower', 'building', 'block']);
-      const floor = pick(row, ['floor']);
-      let type = pick(row, ['type']).toLowerCase() || 'unit';
-      const name = pick(row, ['name', 'unit', 'lobby', 'area']);
-      const sortRaw = pick(row, ['sort']);
-      const sortOrder = sortRaw && !Number.isNaN(Number(sortRaw)) ? Number(sortRaw) : i;
-
-      if (!tower || !floor || !name) {
-        errors.push(`Row ${i + 2}: Tower, Floor, and Name are required`);
-        continue;
-      }
-      if (!['unit', 'lobby', 'area'].includes(type)) {
-        if (type === 'shop' || type === 'flat' || type === 'apartment') type = 'unit';
-        else type = 'unit';
-      }
-
+    let workbook: ExcelJS.Workbook;
+    if (file?.buffer) {
       try {
-        let buildingId = buildingCache.get(tower.toLowerCase());
-        if (!buildingId) {
-          const b = await prisma.snagLocation.create({
-            data: {
-              projectId: req.params.projectId,
-              organizationId: orgId,
-              name: tower,
-              type: 'building',
-              sortOrder: 0,
-            },
-          });
-          buildingId = b.id;
-          buildingCache.set(tower.toLowerCase(), buildingId);
-          created++;
-        }
-
-        const floorKey = `${buildingId}::${floor.toLowerCase()}`;
-        let floorId = floorCache.get(floorKey);
-        if (!floorId) {
-          const f = await prisma.snagLocation.create({
-            data: {
-              projectId: req.params.projectId,
-              organizationId: orgId,
-              name: floor,
-              type: 'floor',
-              parentId: buildingId,
-              sortOrder: 0,
-            },
-          });
-          floorId = f.id;
-          floorCache.set(floorKey, floorId);
-          created++;
-        }
-
-        const siblings = await prisma.snagLocation.findMany({
-          where: { projectId: req.params.projectId, parentId: floorId, type },
-        });
-        if (siblings.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
-          skipped++;
-          continue;
-        }
-        await prisma.snagLocation.create({
-          data: {
-            projectId: req.params.projectId,
-            organizationId: orgId,
-            name,
-            type,
-            parentId: floorId,
-            sortOrder,
-          },
-        });
-        created++;
+        workbook = await loadXlsxWorkbook(file.buffer);
       } catch (e: any) {
-        errors.push(`Row ${i + 2}: ${e?.message || 'failed'}`);
+        res.status(400).json({ error: e?.message || 'Could not read the Excel file' });
+        return;
       }
+    } else if (sheetUrl) {
+      try {
+        workbook = await loadGoogleSheetWorkbook(sheetUrl);
+      } catch (e: any) {
+        res.status(400).json({ error: e?.message || 'Could not read the Google Sheet' });
+        return;
+      }
+    } else {
+      res.status(400).json({ error: 'Upload an Excel .xlsx file or paste a Google Sheet link' });
+      return;
     }
 
-    res.json({ created, skipped, errors: errors.slice(0, 30), errorCount: errors.length });
+    const parsed = parseLocationWorkbook(workbook, { defaultTower });
+    const grids = workbook.worksheets
+      .map((sheet) => parseGridSheet(sheet, { defaultTower }))
+      .filter((g): g is NonNullable<typeof g> => !!g);
+    const projectWorkfronts = listWorkfronts(req.params.projectId);
+    for (const grid of grids) {
+      const wf = matchWorkfront(projectWorkfronts, grid.sheet);
+      if (wf) grid.type = wf.key;
+    }
+    const listSheets: { sheet: string; rows: number; missingColumns: string[] }[] = [];
+    const listRows: SnagListRow[] = [];
+    for (const sheet of workbook.worksheets) {
+      if (!isStandardSnagSheet(sheet)) continue;
+      const rows = parseSnagListSheet(sheet) || [];
+      listSheets.push({ sheet: sheet.name, rows: rows.length, missingColumns: missingSnagListColumns(sheet) });
+      listRows.push(...rows);
+    }
+    if (!parsed.rows.length && !grids.length && !listRows.length) {
+      res.status(400).json({
+        error: 'No rows found. Use the standard snag list (Snag point, Workfront …), a workfront list (Tower, Floor, Name) or a floor-wise checklist grid.',
+        sheets: parsed.sheets,
+        errors: parsed.errors.slice(0, 30),
+      });
+      return;
+    }
+    const orgId = access.project.organizationId ?? undefined;
+    const index = await LocationIndex.load(req.params.projectId, orgId, dryRun);
+    await importParsedLocations(index, parsed.rows);
+    const unitLevel = [1, 2, 3, 4].includes(Number(req.body?.unitLevel)) ? Number(req.body.unitLevel) : 1;
+    const snags = grids.length
+      ? await importGridSnags({
+          index,
+          sheets: grids,
+          projectId: req.params.projectId,
+          organizationId: orgId,
+          createdById: req.user!.userId,
+          unitLevel,
+          includeDone: String(req.body?.includeDone ?? 'true') !== 'false',
+          dryRun,
+          onCloseExisting: async (item) => {
+            await completeSnagTask(item.denageTaskId);
+            await completeSnagTask(item.verifyTaskId);
+          },
+        })
+      : null;
+    const snagList = listRows.length
+      ? await importSnagListRows({
+          rows: listRows,
+          index,
+          projectId: req.params.projectId,
+          organizationId: orgId,
+          createdById: req.user!.userId,
+          unitLevel,
+          createMissingLocations: String(req.body?.createLocations ?? 'true') !== 'false',
+          defaultTower,
+          dryRun,
+          createDenageTask: async ({ snagId, title, vendorName, denagerId }) => {
+            const task = await createDenageTask({
+              snagId,
+              title: `L${unitLevel}: ${title}`,
+              vendorName,
+              projectId: req.params.projectId,
+              organizationId: orgId,
+              creatorId: req.user!.userId,
+              denagerId,
+              reason: 'Snag imported from the snag list sheet.',
+            });
+            return task.id;
+          },
+          completeTasks: async (item) => {
+            await completeSnagTask(item.denageTaskId);
+            await completeSnagTask(item.verifyTaskId);
+          },
+        })
+      : null;
+    res.json({
+      dryRun,
+      created: index.created,
+      skipped: index.skipped,
+      createdByType: index.createdByType,
+      snags,
+      snagList: snagList ? { ...snagList, sheets: listSheets } : null,
+      grids: grids.map((g) => {
+        let pending = 0;
+        let done = 0;
+        const overdueBefore = new Date().toISOString().slice(0, 10);
+        let overdue = 0;
+        for (const point of g.points) {
+          for (const cell of point.cells.values()) {
+            if (cell.kind === 'done') done += 1;
+            else {
+              pending += 1;
+              if (cell.kind === 'due' && cell.dueDate < overdueBefore) overdue += 1;
+            }
+          }
+        }
+        return {
+          sheet: g.sheet,
+          tower: g.tower,
+          type: g.type,
+          headerRow: g.headerRow,
+          floors: [...new Set(g.entities.map((e) => e.floor || 'Tower level'))],
+          entities: g.entities.length,
+          points: g.points.length,
+          pending,
+          done,
+          overdue,
+          samplePoints: g.points.slice(0, 5).map((p) => ({ title: p.title, contractor: p.contractor })),
+          sampleEntities: g.entities.slice(0, 8).map((e) => `${e.floor ? `F${e.floor} · ` : ''}${e.name}`),
+        };
+      }),
+      rows: parsed.rows.length,
+      inferredFloors: parsed.rows.filter((r) => r.floorInferred).length,
+      sheets: parsed.sheets,
+      sample: parsed.rows.slice(0, 12),
+      errors: parsed.errors.slice(0, 30),
+      errorCount: parsed.errors.length,
+    });
   } catch (error: any) {
     console.error('importSnagLocations', error);
     res.status(500).json({ error: 'Failed to import locations', details: error.message });
+  }
+};
+
+async function workfrontAccess(req: AuthRequest, res: Response, adminOnly: boolean): Promise<boolean> {
+  if (adminOnly && !isAdmin(req)) {
+    res.status(403).json({ error: 'Admin only' });
+    return false;
+  }
+  const access = await assertProjectAccess(req, req.params.projectId);
+  if (!access.ok) {
+    res.status(access.status).json({ error: access.error });
+    return false;
+  }
+  return true;
+}
+
+async function workfrontsWithCounts(projectId: string) {
+  const list = listWorkfronts(projectId);
+  const grouped = await prisma.snagLocation.groupBy({ by: ['type'], where: { projectId }, _count: { _all: true } });
+  const counts = new Map(grouped.map((g) => [g.type, g._count._all]));
+  return list.map((w) => ({ ...w, locationCount: counts.get(w.key) || 0 }));
+}
+
+/** Project workfronts (Common lobby, Offices, Refuge floor, Podium …) — the values allowed in the sheet's Workfront column. */
+export const listSnagWorkfronts = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await workfrontAccess(req, res, false))) return;
+    res.json({ workfronts: await workfrontsWithCounts(req.params.projectId) });
+  } catch (error: any) {
+    console.error('listSnagWorkfronts', error);
+    res.status(500).json({ error: 'Failed to load workfronts' });
+  }
+};
+
+export const createSnagWorkfront = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await workfrontAccess(req, res, true))) return;
+    const names = Array.isArray(req.body?.names) ? req.body.names : [req.body?.name];
+    const created = [];
+    for (const name of names) created.push(addWorkfront(req.params.projectId, { name, aliases: req.body?.aliases }));
+    res.status(201).json({ created, workfronts: await workfrontsWithCounts(req.params.projectId) });
+  } catch (error: any) {
+    res.status(400).json({ error: error?.message || 'Failed to add workfront' });
+  }
+};
+
+export const updateSnagWorkfront = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await workfrontAccess(req, res, true))) return;
+    updateWorkfront(req.params.projectId, req.params.id, req.body || {});
+    res.json({ workfronts: await workfrontsWithCounts(req.params.projectId) });
+  } catch (error: any) {
+    res.status(400).json({ error: error?.message || 'Failed to update workfront' });
+  }
+};
+
+/** Remove a workfront. Blocked while locations still use it. */
+export const deleteSnagWorkfront = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await workfrontAccess(req, res, true))) return;
+    const wf = listWorkfronts(req.params.projectId).find((w) => w.id === req.params.id);
+    if (!wf) {
+      res.status(404).json({ error: 'Workfront not found' });
+      return;
+    }
+    const inUse = await prisma.snagLocation.count({ where: { projectId: req.params.projectId, type: wf.key } });
+    if (inUse) {
+      res.status(409).json({ error: `"${wf.name}" is used by ${inUse} location(s). Move or remove them first.`, locations: inUse });
+      return;
+    }
+    removeWorkfront(req.params.projectId, wf.id);
+    res.json({ workfronts: await workfrontsWithCounts(req.params.projectId) });
+  } catch (error: any) {
+    console.error('deleteSnagWorkfront', error);
+    res.status(500).json({ error: 'Failed to remove workfront' });
+  }
+};
+
+/** Re-type every location of an older type (unit, lobby …) to this workfront. */
+export const adoptSnagWorkfrontType = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await workfrontAccess(req, res, true))) return;
+    const wf = listWorkfronts(req.params.projectId).find((w) => w.id === req.params.id);
+    const from = String(req.body?.type || '');
+    if (!wf) {
+      res.status(404).json({ error: 'Workfront not found' });
+      return;
+    }
+    if (!from || from === 'building' || from === 'floor' || from === wf.key) {
+      res.status(400).json({ error: 'Pick a location type to link' });
+      return;
+    }
+    const result = await prisma.snagLocation.updateMany({
+      where: { projectId: req.params.projectId, type: from },
+      data: { type: wf.key },
+    });
+    res.json({ moved: result.count, workfronts: await workfrontsWithCounts(req.params.projectId) });
+  } catch (error: any) {
+    console.error('adoptSnagWorkfrontType', error);
+    res.status(500).json({ error: 'Failed to link locations' });
   }
 };
 
