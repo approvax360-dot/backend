@@ -7,6 +7,7 @@ import {
   enableSnagProject,
   getSnagProject,
   upsertSnagMembers,
+  updateSnagProjectManagers,
   upsertSnagLevelPools,
   updateSnagLevelNames,
   createSnagLocation,
@@ -54,6 +55,7 @@ router.get('/eligible-projects', listEligibleProjects);
 router.post('/projects/:projectId/enable', enableSnagProject);
 router.get('/projects/:projectId', getSnagProject);
 router.put('/projects/:projectId/members', upsertSnagMembers);
+router.put('/projects/:projectId/managers', updateSnagProjectManagers);
 router.put('/projects/:projectId/level-pools', upsertSnagLevelPools);
 router.put('/projects/:projectId/level-names', updateSnagLevelNames);
 router.post('/projects/:projectId/locations', createSnagLocation);

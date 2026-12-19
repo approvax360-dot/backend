@@ -29,6 +29,7 @@ function allowedLocationTypes(projectId: string): string[] {
   return [...SNAG_LOCATION_TYPES, ...listWorkfronts(projectId).map((w) => w.key)];
 }
 import { readSnagItemMeta } from '../services/snagItemMeta';
+import { isProjectManager, listProjectManagers, projectsManagedBy, setProjectManagers } from '../services/snagProjectManagers';
 import { getSnagLevelNames, saveSnagLevelNames, snagTrade } from '../services/snagLevelNames';
 
 const userBrief = { id: true, name: true, email: true } as const;
@@ -121,6 +122,17 @@ function isAdmin(req: AuthRequest): boolean {
   return req.user?.role === 'admin' || !!req.user?.isSuperAdmin;
 }
 
+/** Org admins, plus users an admin made "Snag project manager" of this project. */
+function canManage(req: AuthRequest, projectId: string): boolean {
+  return isAdmin(req) || isProjectManager(projectId, req.user?.userId);
+}
+
+function denyUnlessManager(req: AuthRequest, res: Response): boolean {
+  if (canManage(req, req.params.projectId)) return false;
+  res.status(403).json({ error: 'Admin or snag project manager only' });
+  return true;
+}
+
 async function getMembership(projectId: string, userId: string) {
   return prisma.snagProjectMember.findUnique({
     where: { projectId_userId: { projectId, userId } },
@@ -156,7 +168,7 @@ async function assertProjectAccess(
   if (isAdmin(req)) return { ok: true, project, membership: null };
 
   const membership = await getMembership(projectId, req.user!.userId);
-  if (!membership?.enrolled) {
+  if (!membership?.enrolled && !isProjectManager(projectId, req.user!.userId)) {
     return { ok: false, error: 'Not enrolled in this snag project', status: 403 };
   }
   return { ok: true, project, membership };
@@ -322,14 +334,16 @@ export const listSnagProjects = async (req: AuthRequest, res: Response): Promise
       select: { projectId: true, isSnagger: true, isDenager: true, isCustomer: true, isLevel2: true },
     });
     const allowed = new Map(my.map((m) => [m.projectId, m]));
+    const managed = new Set(projectsManagedBy(req.user!.userId));
     res.json(
       configs
-        .filter((c) => allowed.has(c.projectId) && !c.project.isArchived)
+        .filter((c) => (allowed.has(c.projectId) || managed.has(c.projectId)) && !c.project.isArchived)
         .map((c) => ({
           ...c.project,
           snagEnabled: true,
           configId: c.id,
           myRoles: allowed.get(c.projectId),
+          isManager: managed.has(c.projectId),
         })),
     );
   } catch (error: any) {
@@ -610,10 +624,17 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       overdue: items.filter(isOverdueItem).length,
     };
 
+    const managerIds = listProjectManagers(req.params.projectId);
+    const managers = managerIds.length
+      ? await prisma.user.findMany({ where: { id: { in: managerIds } }, select: userBrief })
+      : [];
+
     res.json({
       project: access.project,
       config,
       myMembership: access.membership,
+      canManage: canManage(req, req.params.projectId),
+      managers,
       members,
       denagers,
       locations,
@@ -632,13 +653,37 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
   }
 };
 
-/** Replace level-wise people pools for a project (admin). Body: { pools: [{ unitLevel, role, userId }] } */
-export const upsertSnagLevelPools = async (req: AuthRequest, res: Response): Promise<void> => {
+/** Admin picks the users who may set up this snag project. Body: { userIds: string[] } */
+export const updateSnagProjectManagers = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     if (!isAdmin(req)) {
       res.status(403).json({ error: 'Admin only' });
       return;
     }
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const requested: string[] = Array.isArray(req.body?.userIds) ? req.body.userIds.map(String) : [];
+    const valid = requested.length
+      ? await prisma.user.findMany({
+          where: { id: { in: requested }, ...(access.project.organizationId ? { organizationId: access.project.organizationId } : {}) },
+          select: userBrief,
+        })
+      : [];
+    setProjectManagers(req.params.projectId, valid.map((u) => u.id));
+    res.json({ managers: valid });
+  } catch (error: any) {
+    console.error('updateSnagProjectManagers', error);
+    res.status(500).json({ error: 'Failed to save project managers' });
+  }
+};
+
+/** Replace level-wise people pools for a project (admin). Body: { pools: [{ unitLevel, role, userId }] } */
+export const upsertSnagLevelPools = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -702,10 +747,7 @@ export const upsertSnagLevelPools = async (req: AuthRequest, res: Response): Pro
 
 export const updateSnagLevelNames = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -721,10 +763,7 @@ export const updateSnagLevelNames = async (req: AuthRequest, res: Response): Pro
 
 export const upsertSnagMembers = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -768,10 +807,7 @@ export const upsertSnagMembers = async (req: AuthRequest, res: Response): Promis
 
 export const createSnagLocation = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -1676,10 +1712,7 @@ export const downloadSnagLocationTemplate = async (
   res: Response
 ): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const workbook = await buildSnagListWorkbook(req.params.projectId, { includeSnags: false });
     const buf = await workbook.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -1714,10 +1747,7 @@ export const exportSnagList = async (req: AuthRequest, res: Response): Promise<v
 /** Rename / retype / move a workfront (or tower / floor). */
 export const updateSnagLocation = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -1779,10 +1809,7 @@ export const updateSnagLocation = async (req: AuthRequest, res: Response): Promi
 /** Remove a workfront. Blocked when it has children; snags need `force=true`. */
 export const deleteSnagLocation = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -1827,10 +1854,7 @@ export const deleteSnagLocation = async (req: AuthRequest, res: Response): Promi
  */
 export const importSnagLocations = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (!isAdmin(req)) {
-      res.status(403).json({ error: 'Admin only' });
-      return;
-    }
+    if (denyUnlessManager(req, res)) return;
     const access = await assertProjectAccess(req, req.params.projectId);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error });
@@ -1986,10 +2010,7 @@ export const importSnagLocations = async (req: AuthRequest, res: Response): Prom
 };
 
 async function workfrontAccess(req: AuthRequest, res: Response, adminOnly: boolean): Promise<boolean> {
-  if (adminOnly && !isAdmin(req)) {
-    res.status(403).json({ error: 'Admin only' });
-    return false;
-  }
+  if (adminOnly && denyUnlessManager(req, res)) return false;
   const access = await assertProjectAccess(req, req.params.projectId);
   if (!access.ok) {
     res.status(access.status).json({ error: access.error });
@@ -2098,9 +2119,9 @@ export const deleteSnagItem = async (req: AuthRequest, res: Response): Promise<v
       res.status(access.status).json({ error: access.error });
       return;
     }
-    const can = isAdmin(req) || item.createdById === req.user!.userId;
+    const can = canManage(req, item.projectId) || item.createdById === req.user!.userId;
     if (!can) {
-      res.status(403).json({ error: 'Only creator or admin can delete' });
+      res.status(403).json({ error: 'Only creator, admin or snag project manager can delete' });
       return;
     }
 
