@@ -3,6 +3,7 @@ module.exports = {
     {
       name: 'approvax360-backend',
       script: 'dist/server.js',
+      cwd: __dirname,
       instances: 1,
       exec_mode: 'fork',
       env: {

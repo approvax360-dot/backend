@@ -1,5 +1,8 @@
 // Load environment variables FIRST, before any other imports
 import dotenv from 'dotenv';
+import { resolve as resolvePath } from 'path';
+// PM2 may start the app from another directory, so load the .env next to package.json first.
+dotenv.config({ path: resolvePath(__dirname, '..', '.env') });
 dotenv.config();
 
 import express from 'express';
