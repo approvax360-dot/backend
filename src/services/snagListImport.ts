@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { randomUUID } from 'crypto';
+import type { Prisma } from '@prisma/client';
 import prisma from '../database';
 import { LocationIndex, ENTITY_TYPE_LABELS, inferFloorFromName } from './snagLocationImport';
 import { readSnagItemMeta, writeSnagItemMeta, SnagItemMeta } from './snagItemMeta';
@@ -90,19 +91,52 @@ export function findSnagListHeader(sheet: ExcelJS.Worksheet): { row: number; col
   return null;
 }
 
-/** Everything except Remark (and Floor / Tower / Status / Snag ID) must be filled for a new snag. */
-export const REQUIRED_SNAG_COLUMNS: SnagListKey[] = [
-  'title',
-  'description',
-  'workfront',
-  'unit',
-  'subUnit',
-  'category',
-  'subCategory',
-  'assignee',
-  'vendor',
-  'dueDate',
-];
+/** Must be filled for a new snag. Description, Sub-unit, Sub-category, Due date, Attachment, Remark, Stage and Tower are optional. */
+export const REQUIRED_SNAG_COLUMNS: SnagListKey[] = ['title', 'workfront', 'floor', 'unit', 'category', 'assignee', 'vendor'];
+
+/** "2,3,5-8" → ["2","3","5","6","7","8"]. */
+function splitList(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/[,;\n]+/)) {
+    const part = raw.trim();
+    if (!part) continue;
+    const range = part.match(/^(\d+)\s*(?:-|to)\s*(\d+)$/i);
+    if (range && Number(range[2]) >= Number(range[1]) && Number(range[2]) - Number(range[1]) <= 500) {
+      for (let n = Number(range[1]); n <= Number(range[2]); n++) out.push(String(n));
+    } else {
+      out.push(part);
+    }
+  }
+  return [...new Set(out)];
+}
+
+/** Unit "5" on floor 12 → "1205"; ground floor → "005"; anything else is used as written. */
+function unitNameFor(floor: string, unit: string, workfrontName: string): string {
+  if (!/^\d{1,2}$/.test(unit)) return unit;
+  const f = floor.trim().toLowerCase();
+  const floorNo = /^\d+$/.test(f) ? f : /^(g|gf|ground)/.test(f) ? '0' : '';
+  const number = floorNo ? `${floorNo}${unit.padStart(2, '0')}` : `${floor.trim()}-${unit}`;
+  return workfrontName ? `${workfrontName} ${number}` : number;
+}
+
+/** A row whose Floor / Unit cells hold comma-separated lists becomes one row per floor × unit. */
+export function expandSnagListRows(rows: SnagListRow[], workfrontName: (text: string) => string): SnagListRow[] {
+  const out: SnagListRow[] = [];
+  for (const row of rows) {
+    const floors = splitList(row.floor);
+    const units = splitList(row.unit);
+    const isList = floors.length > 1 || units.length > 1 || units.some((u) => /^\d{1,2}$/.test(u));
+    if (!isList || !floors.length || !units.length) {
+      out.push(row);
+      continue;
+    }
+    const prefix = workfrontName(row.workfront);
+    for (const floor of floors) {
+      for (const unit of units) out.push({ ...row, floor, unit: unitNameFor(floor, unit, prefix) });
+    }
+  }
+  return out;
+}
 const headerOf = (key: SnagListKey) => SNAG_LIST_COLUMNS.find((c) => c.key === key)!.header;
 
 export function missingSnagListColumns(sheet: ExcelJS.Worksheet): string[] {
@@ -225,6 +259,8 @@ export type SnagListSummary = {
   duplicateRows: string[];
   /** Rows without Snag ID that matched a snag already in Snagger (updated instead of created again). */
   alreadyInSnagger: number;
+  /** Rows after splitting comma-separated Floor / Unit cells into one per unit. */
+  expandedUnits: number;
   errors: string[];
 };
 
@@ -238,8 +274,12 @@ export async function importSnagListRows(opts: {
   createMissingLocations: boolean;
   defaultTower?: string;
   dryRun: boolean;
-  createDenageTask: (args: { snagId: string; title: string; vendorName: string | null; denagerId: string }) => Promise<string>;
+  /** Task row for the denager; written in bulk with the snags. */
+  buildDenageTask: (args: { taskId: string; snagId: string; title: string; vendorName: string | null; denagerId: string }) => Prisma.TaskCreateManyInput;
+  /** One notification per assignee after the import (denagerId → number of snags). */
+  notifyAssignees: (counts: Map<string, number>) => Promise<void>;
   completeTasks: (item: { denageTaskId: string | null; verifyTaskId: string | null }) => Promise<void>;
+  onProgress?: (progress: { phase: string; done: number; total: number }) => void;
 }): Promise<SnagListSummary> {
   const summary: SnagListSummary = {
     rows: opts.rows.length,
@@ -258,10 +298,14 @@ export async function importSnagListRows(opts: {
     duplicates: 0,
     duplicateRows: [],
     alreadyInSnagger: 0,
+    expandedUnits: 0,
     errors: [],
   };
 
   const workfrontDefs = listWorkfronts(opts.projectId);
+  const rows = expandSnagListRows(opts.rows, (text) => matchWorkfront(workfrontDefs, text)?.name || text.trim());
+  summary.expandedUnits = rows.length;
+  const incompleteWhere = new Set<string>();
   const locations = await prisma.snagLocation.findMany({
     where: { projectId: opts.projectId },
     select: { id: true, name: true, type: true, parentId: true },
@@ -288,24 +332,87 @@ export async function importSnagListRows(opts: {
 
   const existing = await prisma.snagItem.findMany({
     where: { projectId: opts.projectId },
-    select: { id: true, locationId: true, title: true, status: true, description: true, vendorName: true, category: true, denageTaskId: true, verifyTaskId: true },
+    select: {
+      id: true,
+      locationId: true,
+      title: true,
+      status: true,
+      description: true,
+      vendorName: true,
+      category: true,
+      denagerId: true,
+      denageTaskId: true,
+      verifyTaskId: true,
+    },
   });
   const meta = readSnagItemMeta();
-  const norm = (text: string | undefined) =>
+  const norm = (text: string | null | undefined) =>
     (text || '')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, ' ')
       .trim();
-  const snagKey = (locationId: string, subUnit: string | undefined, title: string) => `${locationId}::${norm(subUnit)}::${norm(title)}`;
+  /** Same snag = same place, sub-unit, snag point, category, vendor and assignee. */
+  const snagKey = (
+    locationId: string,
+    subUnit: string | null | undefined,
+    title: string,
+    category: string | null | undefined,
+    vendor: string | null | undefined,
+    assigneeId: string | null | undefined,
+  ) => [locationId, norm(subUnit), norm(title), norm(category), norm(vendor), assigneeId || ''].join('::');
+  const assigneeKeyOf = (row: SnagListRow) =>
+    opts.unitLevel === 4 ? '' : findUser(row.assignee)?.id || norm(row.assignee);
+  const rowKey = (locationId: string, row: SnagListRow) =>
+    snagKey(locationId, row.subUnit, row.title, row.category, row.vendor, assigneeKeyOf(row));
+  /** Snags imported before category labels were stored only know Civil / MEP. */
+  const legacyRowKey = (locationId: string, row: SnagListRow) =>
+    snagKey(locationId, row.subUnit, row.title, `trade ${tradeOf(row.category, row.title)}`, row.vendor, assigneeKeyOf(row));
+  /** Duplicate row in the sheet only when every column matches. */
+  const fullRowKey = (locationId: string, row: SnagListRow) =>
+    row.snagId
+      ? `id::${row.snagId}`
+      : [
+          rowKey(locationId, row),
+          norm(row.description),
+          norm(row.subCategory),
+          norm(row.dueDateRaw),
+          norm(row.attachmentsRaw),
+          norm(row.remark),
+          norm(row.status),
+        ].join('::');
   const seenInSheet = new Map<string, string>();
   const existingById = new Map(existing.map((s) => [s.id, s]));
-  const existingByKey = new Map(existing.map((s) => [snagKey(s.locationId, meta[s.id]?.subUnit, s.title), s]));
+  const existingByKey = new Map<string, (typeof existing)[number]>();
+  for (const s of existing) {
+    const m = meta[s.id];
+    const category = m?.categoryLabel || `trade ${storedTrade(s.category)}`;
+    existingByKey.set(snagKey(s.locationId, m?.subUnit, s.title, category, s.vendorName, s.denagerId), s);
+  }
   const metaPatch: Record<string, SnagItemMeta> = {};
   const unknownWorkfronts = new Map<string, string[]>();
   const unknownAssignees = new Set<string>();
   const createdLocations = new Set<string>();
 
-  for (const row of opts.rows) {
+  const BATCH = 500;
+  const snagBuffer: Prisma.SnagItemCreateManyInput[] = [];
+  const taskBuffer: Prisma.TaskCreateManyInput[] = [];
+  const attachmentBuffer: Prisma.SnagAttachmentCreateManyInput[] = [];
+  const assignedCounts = new Map<string, number>();
+  const flush = async () => {
+    if (taskBuffer.length) await prisma.task.createMany({ data: taskBuffer.splice(0) });
+    if (snagBuffer.length) await prisma.snagItem.createMany({ data: snagBuffer.splice(0) });
+    if (attachmentBuffer.length) await prisma.snagAttachment.createMany({ data: attachmentBuffer.splice(0) });
+  };
+  const phase = opts.dryRun ? 'Checking rows' : 'Saving snags';
+  opts.onProgress?.({ phase, done: 0, total: rows.length });
+  let processed = 0;
+
+  for (const row of rows) {
+    processed += 1;
+    if (processed % 250 === 0) {
+      opts.onProgress?.({ phase, done: processed, total: rows.length });
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     const where = `${row.sheet} row ${row.row}`;
     if (!row.title) {
       summary.errors.push(`${where}: Snag point is empty`);
@@ -320,6 +427,7 @@ export async function importSnagListRows(opts: {
         title: row.title,
         description: row.description,
         workfront: row.workfront,
+        floor: row.floor,
         unit: row.unit,
         subUnit: row.subUnit,
         category: row.category,
@@ -345,8 +453,11 @@ export async function importSnagListRows(opts: {
         problems.push(`assignee "${row.assignee}" is not a user in this organisation`);
       }
       if (problems.length || !wf) {
-        summary.incompleteRows += 1;
-        summary.errors.push(`${where}: ${problems.join('; ')}`);
+        if (!incompleteWhere.has(where)) {
+          incompleteWhere.add(where);
+          summary.incompleteRows += 1;
+          summary.errors.push(`${where}: ${problems.join('; ')}`);
+        }
         continue;
       }
       const placeName = row.unit;
@@ -369,10 +480,12 @@ export async function importSnagListRows(opts: {
         summary.errors.push(`${where}: ${wf.name} "${placeName}"${floor ? ` on floor ${floor}` : ''} not found`);
         continue;
       }
-      current = opts.index.isPlaceholder(locationId) ? undefined : existingByKey.get(snagKey(locationId, row.subUnit, row.title));
+      current = opts.index.isPlaceholder(locationId)
+        ? undefined
+        : existingByKey.get(rowKey(locationId, row)) || existingByKey.get(legacyRowKey(locationId, row));
     }
 
-    const dupKey = current ? `id::${current.id}` : snagKey(locationId, row.subUnit, row.title);
+    const dupKey = fullRowKey(locationId, row);
     const firstRow = seenInSheet.get(dupKey);
     if (firstRow) {
       summary.duplicates += 1;
@@ -447,7 +560,7 @@ export async function importSnagListRows(opts: {
     if (wantsClosed) summary.closed += 1;
     summary.byStage[stageLabel(status)] = (summary.byStage[stageLabel(status)] || 0) + 1;
     const id = randomUUID();
-    existingByKey.set(snagKey(locationId, row.subUnit, row.title), {
+    existingByKey.set(rowKey(locationId, row), {
       id,
       locationId,
       title: row.title,
@@ -455,53 +568,56 @@ export async function importSnagListRows(opts: {
       description: row.description || null,
       vendorName: row.vendor || null,
       category: trade,
+      denagerId,
       denageTaskId: null,
       verifyTaskId: null,
     });
     if (opts.dryRun) continue;
 
-    await prisma.snagItem.create({
-      data: {
-        id,
-        projectId: opts.projectId,
-        organizationId: opts.organizationId,
-        locationId,
-        title: row.title,
-        description: row.description || null,
-        category: trade,
-        vendorName: row.vendor || null,
-        unitLevel: opts.unitLevel,
-        status,
-        currentLevel: isCustomerLayer ? 3 : 1,
-        createdById: opts.createdById,
-        denagerId,
-        approverId: opts.createdById,
-        readyForCustomer: isCustomerLayer || status === 'awaiting_customer',
-        closedAt: wantsClosed ? new Date() : null,
-        ...(row.attachments.length
-          ? {
-              attachments: {
-                create: row.attachments.map((url) => ({ kind: 'defect', url, uploadedById: opts.createdById })),
-              },
-            }
-          : {}),
-      },
+    const taskId = needsDenageTask && denagerId ? randomUUID() : null;
+    if (taskId && denagerId) {
+      taskBuffer.push(opts.buildDenageTask({ taskId, snagId: id, title: row.title, vendorName: row.vendor || null, denagerId }));
+      assignedCounts.set(denagerId, (assignedCounts.get(denagerId) || 0) + 1);
+    }
+    snagBuffer.push({
+      id,
+      projectId: opts.projectId,
+      organizationId: opts.organizationId,
+      locationId,
+      title: row.title,
+      description: row.description || null,
+      category: trade,
+      vendorName: row.vendor || null,
+      unitLevel: opts.unitLevel,
+      status,
+      currentLevel: isCustomerLayer ? 3 : 1,
+      createdById: opts.createdById,
+      denagerId,
+      approverId: opts.createdById,
+      denageTaskId: taskId,
+      readyForCustomer: isCustomerLayer || status === 'awaiting_customer',
+      closedAt: wantsClosed ? new Date() : null,
     });
-    if (needsDenageTask && denagerId) {
-      const taskId = await opts.createDenageTask({ snagId: id, title: row.title, vendorName: row.vendor || null, denagerId });
-      await prisma.snagItem.update({ where: { id }, data: { denageTaskId: taskId } });
+    for (const url of row.attachments) {
+      attachmentBuffer.push({ snagId: id, kind: 'defect', url, uploadedById: opts.createdById });
     }
     metaPatch[id] = rowMeta;
+    if (snagBuffer.length >= BATCH) await flush();
   }
 
-  if (!opts.dryRun && Object.keys(metaPatch).length) writeSnagItemMeta(metaPatch);
+  if (!opts.dryRun) {
+    await flush();
+    if (Object.keys(metaPatch).length) writeSnagItemMeta(metaPatch);
+    if (assignedCounts.size) await opts.notifyAssignees(assignedCounts);
+  }
+  opts.onProgress?.({ phase, done: rows.length, total: rows.length });
   summary.unknownAssignees = [...unknownAssignees].slice(0, 30);
-  summary.unknownWorkfronts = [...unknownWorkfronts].slice(0, 30).map(([name, rows]) => ({ name, rows: rows.slice(0, 10) }));
-  summary.missingWorkfrontRows = summary.missingWorkfrontRows.slice(0, 20);
+  summary.unknownWorkfronts = [...unknownWorkfronts].slice(0, 30).map(([name, where]) => ({ name, rows: [...new Set(where)].slice(0, 10) }));
+  summary.missingWorkfrontRows = [...new Set(summary.missingWorkfrontRows)].slice(0, 20);
   summary.createdLocations = [...createdLocations].slice(0, 30);
   summary.stageDiffs = summary.stageDiffs.slice(0, 100);
   summary.duplicateRows = summary.duplicateRows.slice(0, 100);
-  summary.errors = summary.errors.slice(0, 300);
+  summary.errors = [...new Set(summary.errors)].slice(0, 300);
   return summary;
 }
 

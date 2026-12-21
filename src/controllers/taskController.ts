@@ -4,6 +4,7 @@ import path from 'path';
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 import { Response } from 'express';
+import { getTaskListOrder } from '../services/userTaskPrefs';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
@@ -780,7 +781,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
           },
         },
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
     });
 
     // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)

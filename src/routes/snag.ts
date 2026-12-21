@@ -13,8 +13,10 @@ import {
   createSnagLocation,
   downloadSnagLocationTemplate,
   importSnagLocations,
+  getSnagImportJobStatus,
   updateSnagLocation,
   deleteSnagLocation,
+  bulkDeleteSnagLocations,
   exportSnagList,
   listSnagWorkfronts,
   createSnagWorkfront,
@@ -65,6 +67,8 @@ router.post(
   excelUpload.single('file'),
   importSnagLocations
 );
+router.get('/projects/:projectId/import-jobs/:jobId', getSnagImportJobStatus);
+router.post('/projects/:projectId/locations/bulk-delete', bulkDeleteSnagLocations);
 router.put('/projects/:projectId/locations/:id', updateSnagLocation);
 router.delete('/projects/:projectId/locations/:id', deleteSnagLocation);
 router.get('/projects/:projectId/snags/export', exportSnagList);
