@@ -15,6 +15,20 @@ function approvalStepLabel(
   return `${levelOrder} of ${total}`;
 }
 
+/** Turn start = latest action by an earlier level; level 1 (or no prior action) uses submission time. */
+function waitingSinceFor(
+  levelOrder: number,
+  approvers: Array<{ levelOrder: number; actionAt?: Date | null }>,
+  fallback: Date,
+): string {
+  let latest: Date | null = null;
+  for (const a of approvers) {
+    if (a.levelOrder >= levelOrder || !a.actionAt) continue;
+    if (!latest || a.actionAt > latest) latest = a.actionAt;
+  }
+  return (latest ?? fallback).toISOString();
+}
+
 export function mapTaskApprovalToAttentionItem(
   approval: TaskApprovalRow,
   pendingOnly: boolean,
@@ -44,6 +58,9 @@ export function mapTaskApprovalToAttentionItem(
     targetUrl: `/tasks/${task.id}`,
     targetId: task.id,
     entityStatus: task.status,
+    approverId: approval.approver?.id ?? approval.approverUserId,
+    approverName: approval.approver?.name ?? null,
+    waitingSince: waitingSinceFor(approval.levelOrder, approvers, task.updatedAt ?? task.createdAt),
   };
 }
 
@@ -76,6 +93,9 @@ export function mapDocumentApprovalToAttentionItem(
     targetUrl: `/documents/${doc.id}`,
     targetId: doc.id,
     entityStatus: doc.status,
+    approverId: approval.approver?.id ?? approval.approverUserId,
+    approverName: approval.approver?.name ?? null,
+    waitingSince: waitingSinceFor(approval.levelOrder, approvers, doc.updatedAt ?? doc.createdAt),
   };
 }
 
@@ -103,6 +123,9 @@ export function mapDueDateChangeToAttentionItem(
     currentDueDate: task.dueDate?.toISOString() ?? null,
     newDueDate: request.newDueDate.toISOString(),
     reason: request.reason,
+    approverId: task.creator?.id ?? task.creatorId,
+    approverName: task.creator?.name ?? null,
+    waitingSince: request.requestedDate.toISOString(),
   };
 }
 
@@ -125,6 +148,8 @@ export function mapTaskApprovalHistoryItem(approval: TaskApprovalRow): ApprovalA
     targetUrl: `/tasks/${approval.task.id}`,
     targetId: approval.task.id,
     entityStatus: approval.task.status,
+    approverId: approval.approver?.id ?? approval.approverUserId,
+    approverName: approval.approver?.name ?? null,
   };
 }
 
@@ -148,6 +173,8 @@ export function mapDocumentApprovalHistoryItem(
     targetUrl: `/documents/${approval.document.id}`,
     targetId: approval.document.id,
     entityStatus: approval.document.status,
+    approverId: approval.approver?.id ?? approval.approverUserId,
+    approverName: approval.approver?.name ?? null,
   };
 }
 
@@ -172,6 +199,8 @@ export function mapDueDateChangeHistoryItem(request: DueDateChangeRow): Approval
     currentDueDate: request.task.dueDate?.toISOString() ?? null,
     newDueDate: request.newDueDate.toISOString(),
     reason: request.reason,
+    approverId: request.task.creator?.id ?? request.task.creatorId,
+    approverName: request.task.creator?.name ?? null,
   };
 }
 

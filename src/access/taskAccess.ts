@@ -3,6 +3,7 @@ import { AuthorizedContext } from '../middleware/authorizedContext';
 import { authorize } from './authorizationService';
 import { ResourceAction, ResourceContext } from './types';
 import { taskPolicy } from './policies/taskPolicy';
+import { buildCacheKey, moduleReadCache, SHORT_TTL_MS, TAB_NS } from '../information/cache/tabCache';
 
 const getViewAllDepartmentIds = async (ctx: AuthorizedContext): Promise<string[]> => {
   if (!ctx.organizationId || ctx.role === 'admin' || ctx.isSuperAdmin) return [];
@@ -35,17 +36,27 @@ const getViewAllDepartmentIds = async (ctx: AuthorizedContext): Promise<string[]
 
 export const buildTaskAccessWhere = async (ctx: AuthorizedContext): Promise<any> => {
   if (ctx.role === 'admin' || ctx.isSuperAdmin) return {};
+  return moduleReadCache.getOrLoad(
+    buildCacheKey(TAB_NS.taskAccess, ctx.organizationId, ctx.userId, ctx.role),
+    () => loadTaskAccessWhere(ctx),
+    { route: 'task-access', orgId: ctx.organizationId },
+    SHORT_TTL_MS,
+  );
+};
 
-  const approverTaskIds = await prisma.taskApprover.findMany({
-    where: { approverUserId: ctx.userId },
-    select: { taskId: true },
-  });
-  const assignedSubtaskParents = await prisma.subtask.findMany({
-    where: { assigneeId: ctx.userId },
-    select: { parentTaskId: true },
-    distinct: ['parentTaskId'],
-  });
-  const allDepartmentIds = await getViewAllDepartmentIds(ctx);
+const loadTaskAccessWhere = async (ctx: AuthorizedContext): Promise<any> => {
+  const [approverTaskIds, assignedSubtaskParents, allDepartmentIds] = await Promise.all([
+    prisma.taskApprover.findMany({
+      where: { approverUserId: ctx.userId },
+      select: { taskId: true },
+    }),
+    prisma.subtask.findMany({
+      where: { assigneeId: ctx.userId },
+      select: { parentTaskId: true },
+      distinct: ['parentTaskId'],
+    }),
+    getViewAllDepartmentIds(ctx),
+  ]);
 
   const or: any[] = [
     { creatorId: ctx.userId },

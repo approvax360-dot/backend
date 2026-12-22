@@ -5,6 +5,7 @@ import fs from 'fs';
 import { authenticate } from '../middleware/auth';
 import { requireFeature } from '../middleware/featureAccess';
 import { tenantPipeline } from '../middleware/authPipeline';
+import { getMyTaskPrefs, updateMyTaskPrefs } from '../controllers/taskPrefsController';
 import {
   createTask,
   getTasks,
@@ -130,6 +131,8 @@ const excelUpload = multer({
 });
 
 router.get('/counts', getTaskCounts);
+router.get('/preferences', getMyTaskPrefs);
+router.put('/preferences', updateMyTaskPrefs);
 router.get('/summary', ...tenantPipeline, getTaskSummary);
 router.get('/reminder-diagnostics', getReminderDiagnostics);
 router.get('/approval/bucket', requireFeature('approval_bucket'), ...tenantPipeline, getApprovalBucket);

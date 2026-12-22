@@ -2,6 +2,7 @@ import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { getOrganizationUserIds } from '../utils/organizationFilter';
+import { moduleReadCache, notifUnreadKey, SHORT_TTL_MS } from '../information/cache/tabCache';
 
 export const getNotifications = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -37,12 +38,12 @@ export const getUnreadCount = async (req: AuthRequest, res: Response): Promise<v
   try {
     const userId = req.user!.userId;
 
-    const count = await prisma.notification.count({
-      where: {
-        userId,
-        read: false,
-      },
-    });
+    const count = await moduleReadCache.getOrLoad(
+      notifUnreadKey(userId),
+      () => prisma.notification.count({ where: { userId, read: false } }),
+      { route: 'notif-unread', orgId: req.user!.organizationId },
+      SHORT_TTL_MS,
+    );
 
     res.json({ count });
   } catch (error: any) {

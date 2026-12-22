@@ -3,7 +3,9 @@ import ExcelJS from 'exceljs';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
-import { notifyTaskAssigned } from '../services/notificationService';
+import { createNotification, NotificationTypes, notifyTaskAssigned } from '../services/notificationService';
+import { getSnagImportJob, startSnagImportJob } from '../services/snagImportJobs';
+import { moduleReadCache, SHORT_TTL_MS, snagProjectCacheKey, TAB_NS } from '../information/cache/tabCache';
 import {
   LocationIndex,
   SNAG_LOCATION_TYPES,
@@ -31,6 +33,7 @@ function allowedLocationTypes(projectId: string): string[] {
 import { readSnagItemMeta } from '../services/snagItemMeta';
 import { isProjectManager, listProjectManagers, projectsManagedBy, setProjectManagers } from '../services/snagProjectManagers';
 import { getSnagLevelNames, saveSnagLevelNames, snagTrade } from '../services/snagLevelNames';
+import { uploadBufferToCloudinary } from '../utils/cloudinary';
 
 const userBrief = { id: true, name: true, email: true } as const;
 
@@ -455,6 +458,61 @@ export const enableSnagProject = async (req: AuthRequest, res: Response): Promis
   }
 };
 
+const SNAG_LIST_INCLUDE = {
+  location: { select: { id: true, name: true, type: true, parentId: true } },
+  createdBy: { select: userBrief },
+  denager: { select: userBrief },
+  approver: { select: userBrief },
+  _count: { select: { iterations: true, attachments: true, decisions: true } },
+} as const;
+
+function withSnagMeta<T extends { id: string }>(rows: T[], itemMeta: ReturnType<typeof readSnagItemMeta>) {
+  return rows.map((item) => {
+    const m = itemMeta[item.id];
+    return {
+      ...item,
+      dueDate: m?.dueDate || null,
+      subUnit: m?.subUnit || null,
+      subCategory: m?.subCategory || null,
+      categoryLabel: m?.categoryLabel || null,
+      remark: m?.remark || null,
+    };
+  });
+}
+
+/** Full snag rows for a batch of units: GET /projects/:projectId/items?locationIds=a,b,c */
+export const listSnagItemsForLocations = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const locationIds = String(req.query.locationIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 500);
+    if (!locationIds.length) {
+      res.json({ items: [] });
+      return;
+    }
+    const rows = await prisma.snagItem.findMany({
+      where: { projectId: req.params.projectId, locationId: { in: locationIds } },
+      include: SNAG_LIST_INCLUDE,
+      orderBy: { updatedAt: 'desc' },
+    });
+    res.json({ items: withSnagMeta(rows, readSnagItemMeta()) });
+  } catch (error: any) {
+    console.error('listSnagItemsForLocations', error);
+    res.status(500).json({ error: 'Failed to load snags' });
+  }
+};
+
+/**
+ * `?lite=1` returns counts only (board + dashboard) without snag rows, so a project with
+ * thousands of snags paints at once; the page then fetches rows per unit batch.
+ */
 export const getSnagProject = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const access = await assertProjectAccess(req, req.params.projectId);
@@ -462,66 +520,84 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       res.status(access.status).json({ error: access.error });
       return;
     }
+    const projectId = req.params.projectId;
+    const lite = String(req.query.lite || '') === '1';
+    const data = lite
+      ? await moduleReadCache.getOrLoad(
+          snagProjectCacheKey(projectId),
+          () => buildSnagProjectData(projectId, true),
+          { route: 'snag-project', orgId: req.user!.organizationId },
+          SHORT_TTL_MS,
+        )
+      : await buildSnagProjectData(projectId, false);
 
+    if (!data) {
+      res.status(404).json({ error: 'Snag not enabled on this project' });
+      return;
+    }
+
+    res.json({
+      ...data,
+      project: access.project,
+      myMembership: access.membership,
+      canManage: canManage(req, projectId),
+      itemsLite: lite,
+      levelNames: getSnagLevelNames(projectId),
+      workfronts: listWorkfronts(projectId),
+    });
+  } catch (error: any) {
+    console.error('getSnagProject', error);
+    res.status(500).json({ error: 'Failed to load snag project' });
+  }
+};
+
+/** Project-wide part of the Snagger payload (same for every viewer), or null when snag is off. */
+async function buildSnagProjectData(projectId: string, lite: boolean) {
     const [config, members, locations, rawItems, unitProgressRows, levelPools] = await Promise.all([
-      prisma.snagProjectConfig.findUnique({ where: { projectId: req.params.projectId } }),
+      prisma.snagProjectConfig.findUnique({ where: { projectId: projectId } }),
       prisma.snagProjectMember.findMany({
-        where: { projectId: req.params.projectId },
+        where: { projectId: projectId },
         include: { user: { select: userBrief } },
         orderBy: { createdAt: 'asc' },
       }),
       prisma.snagLocation.findMany({
-        where: { projectId: req.params.projectId },
+        where: { projectId: projectId },
         orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
       }),
-      prisma.snagItem.findMany({
-        where: { projectId: req.params.projectId },
-        include: {
-          location: { select: { id: true, name: true, type: true, parentId: true } },
-          createdBy: { select: userBrief },
-          denager: { select: userBrief },
-          approver: { select: userBrief },
-          _count: { select: { iterations: true, attachments: true, decisions: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
-      }),
+      lite
+        ? prisma.snagItem.findMany({
+            where: { projectId: projectId },
+            select: { id: true, locationId: true, status: true, category: true },
+          })
+        : prisma.snagItem.findMany({
+            where: { projectId: projectId },
+            include: SNAG_LIST_INCLUDE,
+            orderBy: { updatedAt: 'desc' },
+          }),
       prisma.snagUnitProgress.findMany({
-        where: { projectId: req.params.projectId },
+        where: { projectId: projectId },
       }),
       prisma.snagLevelPool.findMany({
-        where: { projectId: req.params.projectId },
+        where: { projectId: projectId },
         include: { user: { select: userBrief } },
         orderBy: [{ unitLevel: 'asc' }, { role: 'asc' }],
       }),
     ]);
 
-    if (!config?.enabled) {
-      res.status(404).json({ error: 'Snag not enabled on this project' });
-      return;
-    }
+    if (!config?.enabled) return null;
 
     const itemMeta = readSnagItemMeta();
     const todayYmd = new Date().toISOString().slice(0, 10);
     const isOpenItem = (status: string) => status !== 'closed' && status !== 'rejected';
-    const items = rawItems.map((item) => {
-      const m = itemMeta[item.id];
-      return {
-        ...item,
-        dueDate: m?.dueDate || null,
-        subUnit: m?.subUnit || null,
-        subCategory: m?.subCategory || null,
-        categoryLabel: m?.categoryLabel || null,
-        remark: m?.remark || null,
-      };
-    });
+    const items = withSnagMeta(rawItems as { id: string; locationId: string; status: string; category: string }[], itemMeta);
     const isOverdueItem = (item: (typeof items)[number]) =>
       isOpenItem(item.status) && !!item.dueDate && item.dueDate < todayYmd;
 
     const denagers = members.filter((m) => m.enrolled && m.isDenager);
     const unitProgress: Record<string, ReturnType<typeof unitLevelAvailability>> = {};
+    const progressByLocation = new Map(unitProgressRows.map((p) => [p.locationId, p]));
     for (const loc of locations) {
-      const row = unitProgressRows.find((p) => p.locationId === loc.id) || null;
-      unitProgress[loc.id] = unitLevelAvailability(row);
+      unitProgress[loc.id] = unitLevelAvailability(progressByLocation.get(loc.id) || null);
     }
 
     // Unit board: units/areas with status color for UI
@@ -624,34 +700,25 @@ export const getSnagProject = async (req: AuthRequest, res: Response): Promise<v
       overdue: items.filter(isOverdueItem).length,
     };
 
-    const managerIds = listProjectManagers(req.params.projectId);
+    const managerIds = listProjectManagers(projectId);
     const managers = managerIds.length
       ? await prisma.user.findMany({ where: { id: { in: managerIds } }, select: userBrief })
       : [];
 
-    res.json({
-      project: access.project,
+    return {
       config,
-      myMembership: access.membership,
-      canManage: canManage(req, req.params.projectId),
       managers,
       members,
       denagers,
       locations,
-      items,
+      items: lite ? [] : items,
       unitProgress,
       unitBoard,
       levelPools,
       poolsByLevel,
-      levelNames: getSnagLevelNames(req.params.projectId),
-      workfronts: listWorkfronts(req.params.projectId),
       dashboard,
-    });
-  } catch (error: any) {
-    console.error('getSnagProject', error);
-    res.status(500).json({ error: 'Failed to load snag project' });
-  }
-};
+    };
+}
 
 /** Admin picks the users who may set up this snag project. Body: { userIds: string[] } */
 export const updateSnagProjectManagers = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -841,6 +908,56 @@ export const createSnagLocation = async (req: AuthRequest, res: Response): Promi
   }
 };
 
+/** Geotag sent alongside a photoUrl: `{ latitude, longitude, accuracy?, capturedAt? }`. */
+function parsePhotoGeo(raw: unknown): {
+  latitude?: number;
+  longitude?: number;
+  geoAccuracy?: number;
+  capturedAt?: Date;
+} {
+  if (!raw || typeof raw !== 'object') return {};
+  const g = raw as Record<string, unknown>;
+  const lat = Number(g.latitude);
+  const lng = Number(g.longitude);
+  const out: { latitude?: number; longitude?: number; geoAccuracy?: number; capturedAt?: Date } = {};
+  if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+    out.latitude = lat;
+    out.longitude = lng;
+    const acc = Number(g.accuracy);
+    if (Number.isFinite(acc) && acc >= 0) out.geoAccuracy = acc;
+  }
+  if (g.capturedAt) {
+    const d = new Date(String(g.capturedAt));
+    if (!Number.isNaN(d.getTime())) out.capturedAt = d;
+  }
+  return out;
+}
+
+const SNAG_CLOUD_FOLDER = 'Snagger';
+
+/** Snag photos must be cloud links from `/snag/photos`, never server-local paths. */
+const isCloudPhotoUrl = (v: unknown): v is string => typeof v === 'string' && /^https:\/\//i.test(v.trim());
+
+/** Snag defect / denage photo → Cloudinary `Snagger/` folder. Returns the secure URL to pass as `photoUrl`. */
+export const uploadSnagPhoto = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: 'No photo uploaded' });
+      return;
+    }
+    const uploaded = await uploadBufferToCloudinary(
+      req.file.buffer,
+      req.file.originalname || `snag_${Date.now()}.jpg`,
+      req.file.mimetype || 'image/jpeg',
+      SNAG_CLOUD_FOLDER,
+    );
+    res.status(201).json({ url: uploaded.secure_url, publicId: uploaded.public_id });
+  } catch (error: any) {
+    console.error('uploadSnagPhoto', error);
+    res.status(500).json({ error: error?.message || 'Failed to upload photo' });
+  }
+};
+
 export const createSnagItem = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const access = await assertProjectAccess(req, req.params.projectId);
@@ -862,6 +979,7 @@ export const createSnagItem = async (req: AuthRequest, res: Response): Promise<v
       approverId,
       vendorName,
       photoUrl,
+      photoGeo,
       unitLevel: unitLevelRaw,
     } = req.body || {};
     if (!title || !locationId) {
@@ -875,6 +993,10 @@ export const createSnagItem = async (req: AuthRequest, res: Response): Promise<v
     }
     if (!photoUrl || typeof photoUrl !== 'string') {
       res.status(400).json({ error: 'Photo is mandatory' });
+      return;
+    }
+    if (!isCloudPhotoUrl(photoUrl)) {
+      res.status(400).json({ error: 'Photo must be uploaded to cloud storage first' });
       return;
     }
 
@@ -975,6 +1097,7 @@ export const createSnagItem = async (req: AuthRequest, res: Response): Promise<v
             {
               kind: isCustomerLayer ? 'other' : 'defect',
               url: String(photoUrl),
+              ...parsePhotoGeo(photoGeo),
               uploadedById: req.user!.userId,
             },
           ],
@@ -1184,9 +1307,13 @@ export const submitSnagProof = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
-    const { remarks, photoUrl } = req.body || {};
+    const { remarks, photoUrl, photoGeo } = req.body || {};
     if (!photoUrl || typeof photoUrl !== 'string') {
       res.status(400).json({ error: 'Photo is mandatory for denage' });
+      return;
+    }
+    if (!isCloudPhotoUrl(photoUrl)) {
+      res.status(400).json({ error: 'Photo must be uploaded to cloud storage first' });
       return;
     }
 
@@ -1210,6 +1337,7 @@ export const submitSnagProof = async (req: AuthRequest, res: Response): Promise<
               snagId: item.id,
               kind: 'proof',
               url: String(photoUrl),
+              ...parsePhotoGeo(photoGeo),
               uploadedById: req.user!.userId,
             },
           ],
@@ -1271,6 +1399,52 @@ async function completeSnagTask(taskId: string | null | undefined) {
 }
 
 const completeVerifyTask = completeSnagTask;
+
+/** Remove the denage / verify tasks of deleted snags, with their subtasks, comments … and notifications. */
+async function deleteSnagTasks(snags: { denageTaskId?: string | null; verifyTaskId?: string | null }[]) {
+  const ids = [...new Set(snags.flatMap((s) => [s.denageTaskId, s.verifyTaskId]).filter((id): id is string => !!id))];
+  for (let i = 0; i < ids.length; i += 500) {
+    const taskIds = ids.slice(i, i + 500);
+    try {
+      const subtaskIds = (await prisma.subtask.findMany({ where: { parentTaskId: { in: taskIds } }, select: { id: true } })).map((s) => s.id);
+      if (subtaskIds.length) {
+        await prisma.subtaskDependency.deleteMany({ where: { OR: [{ subtaskId: { in: subtaskIds } }, { dependsOnId: { in: subtaskIds } }] } });
+        await prisma.subtaskChecklistItem.deleteMany({ where: { subtaskId: { in: subtaskIds } } });
+        await prisma.subtaskAttachment.deleteMany({ where: { subtaskId: { in: subtaskIds } } });
+        await prisma.subtaskActivity.deleteMany({ where: { subtaskId: { in: subtaskIds } } });
+        await prisma.subtaskComment.deleteMany({ where: { subtaskId: { in: subtaskIds } } });
+        await prisma.subtaskBaselineHistory.deleteMany({ where: { subtaskId: { in: subtaskIds } } });
+        await prisma.subtask.deleteMany({ where: { id: { in: subtaskIds } } });
+      }
+      const byTask = { taskId: { in: taskIds } };
+      await prisma.taskNode.deleteMany({ where: byTask });
+      await prisma.taskApprover.deleteMany({ where: byTask });
+      await prisma.comment.deleteMany({ where: byTask });
+      await prisma.attachment.deleteMany({ where: byTask });
+      await prisma.checklistItem.deleteMany({ where: byTask });
+      await prisma.taskActivity.deleteMany({ where: byTask });
+      await prisma.reminderAcknowledgment.deleteMany({ where: byTask });
+      await prisma.dueDateChangeRequest.deleteMany({ where: byTask });
+      await prisma.task.updateMany({ where: { parentTaskId: { in: taskIds } }, data: { parentTaskId: null } });
+      await prisma.task.deleteMany({ where: { id: { in: taskIds } } });
+      await prisma.notification.deleteMany({ where: { link: { in: taskIds.map((id) => `/tasks/${id}`) } } });
+      moduleReadCache.deleteByPrefix(`${TAB_NS.notifUnread}:`);
+    } catch (e) {
+      console.warn('deleteSnagTasks', e);
+    }
+  }
+  return ids.length;
+}
+
+/** The import's "Snags assigned" summary has no task link; drop it once the project has no snags left. */
+async function clearImportNoticesIfEmpty(projectId: string) {
+  try {
+    if (await prisma.snagItem.count({ where: { projectId } })) return;
+    await prisma.notification.deleteMany({ where: { title: 'Snags assigned', link: `/pcs/projects/${projectId}/snag` } });
+  } catch (e) {
+    console.warn('clearImportNoticesIfEmpty', e);
+  }
+}
 
 /**
  * Level-wise actions only (no bypass):
@@ -1834,13 +2008,11 @@ export const deleteSnagLocation = async (req: AuthRequest, res: Response): Promi
       res.status(409).json({ error: `"${loc.name}" has ${snags.length} snag(s). Delete them too?`, snags: snags.length, needsForce: true });
       return;
     }
-    for (const snag of snags) {
-      await completeSnagTask(snag.denageTaskId);
-      await completeSnagTask(snag.verifyTaskId);
-      await prisma.snagItem.delete({ where: { id: snag.id } });
-    }
+    await deleteSnagTasks(snags);
+    if (snags.length) await prisma.snagItem.deleteMany({ where: { id: { in: snags.map((s) => s.id) } } });
     await prisma.snagUnitProgress.deleteMany({ where: { locationId: loc.id } });
     await prisma.snagLocation.delete({ where: { id: loc.id } });
+    if (snags.length) await clearImportNoticesIfEmpty(req.params.projectId);
     res.json({ ok: true, id: loc.id, deletedSnags: snags.length });
   } catch (error: any) {
     console.error('deleteSnagLocation', error);
@@ -1848,9 +2020,242 @@ export const deleteSnagLocation = async (req: AuthRequest, res: Response): Promi
   }
 };
 
+/** Delete many locations at once. Body: { ids: string[], force?: boolean }. Children are removed before parents. */
+export const bulkDeleteSnagLocations = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (denyUnlessManager(req, res)) return;
+    const access = await assertProjectAccess(req, req.params.projectId);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+    const ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+    if (!ids.length) {
+      res.status(400).json({ error: 'Nothing selected' });
+      return;
+    }
+    const all = await prisma.snagLocation.findMany({
+      where: { projectId: req.params.projectId },
+      select: { id: true, name: true, parentId: true },
+    });
+    const selected = new Set(ids.filter((id) => all.some((l) => l.id === id)));
+    const blocked = all.filter((l) => l.parentId && selected.has(l.parentId) && !selected.has(l.id));
+    if (blocked.length) {
+      res.status(409).json({
+        error: `Select what is inside first: ${blocked.slice(0, 5).map((l) => l.name).join(', ')}${blocked.length > 5 ? '…' : ''}`,
+      });
+      return;
+    }
+    const snags = await prisma.snagItem.findMany({
+      where: { locationId: { in: [...selected] } },
+      select: { id: true, denageTaskId: true, verifyTaskId: true },
+    });
+    if (snags.length && req.body?.force !== true) {
+      res.status(409).json({ error: `The selected locations have ${snags.length} snag(s). Delete them too?`, snags: snags.length, needsForce: true });
+      return;
+    }
+    await deleteSnagTasks(snags);
+    if (snags.length) await prisma.snagItem.deleteMany({ where: { id: { in: snags.map((s) => s.id) } } });
+    await prisma.snagUnitProgress.deleteMany({ where: { locationId: { in: [...selected] } } });
+
+    const depth = (id: string): number => {
+      let d = 0;
+      let cur = all.find((l) => l.id === id);
+      while (cur?.parentId && d < 10) {
+        d += 1;
+        cur = all.find((l) => l.id === cur!.parentId);
+      }
+      return d;
+    };
+    const ordered = [...selected].sort((a, b) => depth(b) - depth(a));
+    for (const id of ordered) await prisma.snagLocation.delete({ where: { id } });
+    if (snags.length) await clearImportNoticesIfEmpty(req.params.projectId);
+    res.json({ ok: true, deleted: ordered.length, deletedSnags: snags.length });
+  } catch (error: any) {
+    console.error('bulkDeleteSnagLocations', error);
+    res.status(500).json({ error: 'Failed to delete locations' });
+  }
+};
+
+class ImportInputError extends Error {}
+
+type SnagImportInput = {
+  projectId: string;
+  userId: string;
+  organizationId: string | undefined;
+  fileBuffer?: Buffer;
+  sheetUrl: string;
+  dryRun: boolean;
+  defaultTower?: string;
+  unitLevel: number;
+  includeDone: boolean;
+  createLocations: boolean;
+};
+
+type ImportProgress = (progress: { phase: string; done?: number; total?: number }) => void;
+
+async function runSnagImport(input: SnagImportInput, update: ImportProgress) {
+  const { projectId, organizationId: orgId, dryRun, defaultTower, unitLevel } = input;
+  update({ phase: 'Reading file' });
+  let workbook: ExcelJS.Workbook;
+  if (input.fileBuffer) {
+    try {
+      workbook = await loadXlsxWorkbook(input.fileBuffer);
+    } catch (e: any) {
+      throw new ImportInputError(e?.message || 'Could not read the Excel file');
+    }
+  } else if (input.sheetUrl) {
+    try {
+      workbook = await loadGoogleSheetWorkbook(input.sheetUrl);
+    } catch (e: any) {
+      throw new ImportInputError(e?.message || 'Could not read the Google Sheet');
+    }
+  } else {
+    throw new ImportInputError('Upload an Excel .xlsx file or paste a Google Sheet link');
+  }
+
+  update({ phase: 'Parsing sheets' });
+  const parsed = parseLocationWorkbook(workbook, { defaultTower });
+  const grids = workbook.worksheets
+    .map((sheet) => parseGridSheet(sheet, { defaultTower }))
+    .filter((g): g is NonNullable<typeof g> => !!g);
+  const projectWorkfronts = listWorkfronts(projectId);
+  for (const grid of grids) {
+    const wf = matchWorkfront(projectWorkfronts, grid.sheet);
+    if (wf) grid.type = wf.key;
+  }
+  const listSheets: { sheet: string; rows: number; missingColumns: string[] }[] = [];
+  const listRows: SnagListRow[] = [];
+  for (const sheet of workbook.worksheets) {
+    if (!isStandardSnagSheet(sheet)) continue;
+    const rows = parseSnagListSheet(sheet) || [];
+    listSheets.push({ sheet: sheet.name, rows: rows.length, missingColumns: missingSnagListColumns(sheet) });
+    listRows.push(...rows);
+  }
+  if (!parsed.rows.length && !grids.length && !listRows.length) {
+    throw new ImportInputError(
+      'No rows found. Use the standard snag list (Snag point, Workfront …), a workfront list (Tower, Floor, Name) or a floor-wise checklist grid.',
+    );
+  }
+  update({ phase: 'Parsing sheets', done: 0, total: listRows.length });
+
+  const index = await LocationIndex.load(projectId, orgId, dryRun);
+  if (parsed.rows.length) update({ phase: 'Adding locations' });
+  await importParsedLocations(index, parsed.rows);
+  if (grids.length) update({ phase: 'Reading checklist grids' });
+  const snags = grids.length
+    ? await importGridSnags({
+        index,
+        sheets: grids,
+        projectId,
+        organizationId: orgId,
+        createdById: input.userId,
+        unitLevel,
+        includeDone: input.includeDone,
+        dryRun,
+        onCloseExisting: async (item) => {
+          await completeSnagTask(item.denageTaskId);
+          await completeSnagTask(item.verifyTaskId);
+        },
+      })
+    : null;
+  const snagList = listRows.length
+    ? await importSnagListRows({
+        rows: listRows,
+        index,
+        projectId,
+        organizationId: orgId,
+        createdById: input.userId,
+        unitLevel,
+        createMissingLocations: input.createLocations,
+        defaultTower,
+        dryRun,
+        buildDenageTask: ({ taskId, snagId, title, vendorName, denagerId }) => ({
+          id: taskId,
+          title: `Denage: L${unitLevel}: ${title}`,
+          description: `Snag imported from the snag list sheet.${vendorName ? `\nVendor: ${vendorName}` : ''}\n\nOpen Snagger: /pcs/snag/items/${snagId}\nSnag ID: ${snagId}`,
+          creatorId: input.userId,
+          assigneeId: denagerId,
+          assigneeType: 'user',
+          organizationId: orgId,
+          projectId,
+          approvalType: 'none',
+          status: 'open',
+        }),
+        notifyAssignees: async (counts) => {
+          for (const [userId, count] of counts) {
+            try {
+              await createNotification({
+                userId,
+                type: NotificationTypes.TASK_ASSIGNED,
+                title: 'Snags assigned',
+                message: `${count} snag${count === 1 ? '' : 's'} assigned to you for denage from an uploaded snag list`,
+                link: `/pcs/projects/${projectId}/snag`,
+                metadata: { projectId, assignedBy: input.userId, count },
+              });
+            } catch (e) {
+              console.warn('snag import notify failed', userId, e);
+            }
+          }
+        },
+        completeTasks: async (item) => {
+          await completeSnagTask(item.denageTaskId);
+          await completeSnagTask(item.verifyTaskId);
+        },
+        onProgress: ({ phase, done, total }) => update({ phase, done, total }),
+      })
+    : null;
+
+  update({ phase: 'Finishing' });
+  return {
+    dryRun,
+    created: index.created,
+    skipped: index.skipped,
+    createdByType: index.createdByType,
+    snags,
+    snagList: snagList ? { ...snagList, sheets: listSheets } : null,
+    grids: grids.map((g) => {
+      let pending = 0;
+      let done = 0;
+      const overdueBefore = new Date().toISOString().slice(0, 10);
+      let overdue = 0;
+      for (const point of g.points) {
+        for (const cell of point.cells.values()) {
+          if (cell.kind === 'done') done += 1;
+          else {
+            pending += 1;
+            if (cell.kind === 'due' && cell.dueDate < overdueBefore) overdue += 1;
+          }
+        }
+      }
+      return {
+        sheet: g.sheet,
+        tower: g.tower,
+        type: g.type,
+        headerRow: g.headerRow,
+        floors: [...new Set(g.entities.map((e) => e.floor || 'Tower level'))],
+        entities: g.entities.length,
+        points: g.points.length,
+        pending,
+        done,
+        overdue,
+        samplePoints: g.points.slice(0, 5).map((p) => ({ title: p.title, contractor: p.contractor })),
+        sampleEntities: g.entities.slice(0, 8).map((e) => `${e.floor ? `F${e.floor} · ` : ''}${e.name}`),
+      };
+    }),
+    rows: parsed.rows.length,
+    inferredFloors: parsed.rows.filter((r) => r.floorInferred).length,
+    sheets: parsed.sheets,
+    sample: parsed.rows.slice(0, 12),
+    errors: parsed.errors.slice(0, 30),
+    errorCount: parsed.errors.length,
+  };
+}
+
 /**
- * Import towers → floors → units / lobbies / refuge … from every sheet of an
- * uploaded workbook or a Google Sheet link. `dryRun=true` returns a preview only.
+ * Import towers → floors → units / snags from an uploaded workbook or a Google Sheet link.
+ * `dryRun=true` returns a preview only. `async=true` runs in the background and returns a job id
+ * to poll at GET /projects/:projectId/import-jobs/:jobId (needed for large sheets).
  */
 export const importSnagLocations = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -1861,152 +2266,69 @@ export const importSnagLocations = async (req: AuthRequest, res: Response): Prom
       return;
     }
     const file = (req as any).file;
-    const sheetUrl = String(req.body?.sheetUrl || '').trim();
-    const dryRun = String(req.body?.dryRun ?? req.query.dryRun ?? '') === 'true';
-    const defaultTower = String(req.body?.defaultTower || '').trim() || undefined;
-
-    let workbook: ExcelJS.Workbook;
-    if (file?.buffer) {
-      try {
-        workbook = await loadXlsxWorkbook(file.buffer);
-      } catch (e: any) {
-        res.status(400).json({ error: e?.message || 'Could not read the Excel file' });
-        return;
-      }
-    } else if (sheetUrl) {
-      try {
-        workbook = await loadGoogleSheetWorkbook(sheetUrl);
-      } catch (e: any) {
-        res.status(400).json({ error: e?.message || 'Could not read the Google Sheet' });
-        return;
-      }
-    } else {
+    const input: SnagImportInput = {
+      projectId: req.params.projectId,
+      userId: req.user!.userId,
+      organizationId: access.project.organizationId ?? undefined,
+      fileBuffer: file?.buffer,
+      sheetUrl: String(req.body?.sheetUrl || '').trim(),
+      dryRun: String(req.body?.dryRun ?? req.query.dryRun ?? '') === 'true',
+      defaultTower: String(req.body?.defaultTower || '').trim() || undefined,
+      unitLevel: [1, 2, 3, 4].includes(Number(req.body?.unitLevel)) ? Number(req.body.unitLevel) : 1,
+      includeDone: String(req.body?.includeDone ?? 'true') !== 'false',
+      createLocations: String(req.body?.createLocations ?? 'true') !== 'false',
+    };
+    if (!input.fileBuffer && !input.sheetUrl) {
       res.status(400).json({ error: 'Upload an Excel .xlsx file or paste a Google Sheet link' });
       return;
     }
 
-    const parsed = parseLocationWorkbook(workbook, { defaultTower });
-    const grids = workbook.worksheets
-      .map((sheet) => parseGridSheet(sheet, { defaultTower }))
-      .filter((g): g is NonNullable<typeof g> => !!g);
-    const projectWorkfronts = listWorkfronts(req.params.projectId);
-    for (const grid of grids) {
-      const wf = matchWorkfront(projectWorkfronts, grid.sheet);
-      if (wf) grid.type = wf.key;
-    }
-    const listSheets: { sheet: string; rows: number; missingColumns: string[] }[] = [];
-    const listRows: SnagListRow[] = [];
-    for (const sheet of workbook.worksheets) {
-      if (!isStandardSnagSheet(sheet)) continue;
-      const rows = parseSnagListSheet(sheet) || [];
-      listSheets.push({ sheet: sheet.name, rows: rows.length, missingColumns: missingSnagListColumns(sheet) });
-      listRows.push(...rows);
-    }
-    if (!parsed.rows.length && !grids.length && !listRows.length) {
-      res.status(400).json({
-        error: 'No rows found. Use the standard snag list (Snag point, Workfront …), a workfront list (Tower, Floor, Name) or a floor-wise checklist grid.',
-        sheets: parsed.sheets,
-        errors: parsed.errors.slice(0, 30),
-      });
+    if (String(req.body?.async ?? req.query.async ?? '') === 'true') {
+      const job = startSnagImportJob(
+        { projectId: input.projectId, userId: input.userId, dryRun: input.dryRun },
+        (update) =>
+          runSnagImport(input, update).finally(() => moduleReadCache.delete(snagProjectCacheKey(input.projectId))),
+      );
+      res.status(202).json({ jobId: job.id });
       return;
     }
-    const orgId = access.project.organizationId ?? undefined;
-    const index = await LocationIndex.load(req.params.projectId, orgId, dryRun);
-    await importParsedLocations(index, parsed.rows);
-    const unitLevel = [1, 2, 3, 4].includes(Number(req.body?.unitLevel)) ? Number(req.body.unitLevel) : 1;
-    const snags = grids.length
-      ? await importGridSnags({
-          index,
-          sheets: grids,
-          projectId: req.params.projectId,
-          organizationId: orgId,
-          createdById: req.user!.userId,
-          unitLevel,
-          includeDone: String(req.body?.includeDone ?? 'true') !== 'false',
-          dryRun,
-          onCloseExisting: async (item) => {
-            await completeSnagTask(item.denageTaskId);
-            await completeSnagTask(item.verifyTaskId);
-          },
-        })
-      : null;
-    const snagList = listRows.length
-      ? await importSnagListRows({
-          rows: listRows,
-          index,
-          projectId: req.params.projectId,
-          organizationId: orgId,
-          createdById: req.user!.userId,
-          unitLevel,
-          createMissingLocations: String(req.body?.createLocations ?? 'true') !== 'false',
-          defaultTower,
-          dryRun,
-          createDenageTask: async ({ snagId, title, vendorName, denagerId }) => {
-            const task = await createDenageTask({
-              snagId,
-              title: `L${unitLevel}: ${title}`,
-              vendorName,
-              projectId: req.params.projectId,
-              organizationId: orgId,
-              creatorId: req.user!.userId,
-              denagerId,
-              reason: 'Snag imported from the snag list sheet.',
-            });
-            return task.id;
-          },
-          completeTasks: async (item) => {
-            await completeSnagTask(item.denageTaskId);
-            await completeSnagTask(item.verifyTaskId);
-          },
-        })
-      : null;
-    res.json({
-      dryRun,
-      created: index.created,
-      skipped: index.skipped,
-      createdByType: index.createdByType,
-      snags,
-      snagList: snagList ? { ...snagList, sheets: listSheets } : null,
-      grids: grids.map((g) => {
-        let pending = 0;
-        let done = 0;
-        const overdueBefore = new Date().toISOString().slice(0, 10);
-        let overdue = 0;
-        for (const point of g.points) {
-          for (const cell of point.cells.values()) {
-            if (cell.kind === 'done') done += 1;
-            else {
-              pending += 1;
-              if (cell.kind === 'due' && cell.dueDate < overdueBefore) overdue += 1;
-            }
-          }
-        }
-        return {
-          sheet: g.sheet,
-          tower: g.tower,
-          type: g.type,
-          headerRow: g.headerRow,
-          floors: [...new Set(g.entities.map((e) => e.floor || 'Tower level'))],
-          entities: g.entities.length,
-          points: g.points.length,
-          pending,
-          done,
-          overdue,
-          samplePoints: g.points.slice(0, 5).map((p) => ({ title: p.title, contractor: p.contractor })),
-          sampleEntities: g.entities.slice(0, 8).map((e) => `${e.floor ? `F${e.floor} · ` : ''}${e.name}`),
-        };
-      }),
-      rows: parsed.rows.length,
-      inferredFloors: parsed.rows.filter((r) => r.floorInferred).length,
-      sheets: parsed.sheets,
-      sample: parsed.rows.slice(0, 12),
-      errors: parsed.errors.slice(0, 30),
-      errorCount: parsed.errors.length,
-    });
+
+    try {
+      res.json(await runSnagImport(input, () => undefined));
+    } catch (e: any) {
+      if (e instanceof ImportInputError) {
+        res.status(400).json({ error: e.message });
+        return;
+      }
+      throw e;
+    }
   } catch (error: any) {
     console.error('importSnagLocations', error);
     res.status(500).json({ error: 'Failed to import locations', details: error.message });
   }
+};
+
+export const getSnagImportJobStatus = async (req: AuthRequest, res: Response): Promise<void> => {
+  const job = getSnagImportJob(req.params.jobId);
+  if (!job || job.projectId !== req.params.projectId) {
+    res.status(404).json({ error: 'Import not found (it may have finished more than an hour ago)' });
+    return;
+  }
+  if (job.userId !== req.user!.userId && !canManage(req, job.projectId)) {
+    res.status(403).json({ error: 'Access denied' });
+    return;
+  }
+  res.json({
+    id: job.id,
+    status: job.status,
+    phase: job.phase,
+    done: job.done,
+    total: job.total,
+    dryRun: job.dryRun,
+    elapsedMs: (job.finishedAt || Date.now()) - job.startedAt,
+    result: job.status === 'done' ? job.result : undefined,
+    error: job.error,
+  });
 };
 
 async function workfrontAccess(req: AuthRequest, res: Response, adminOnly: boolean): Promise<boolean> {
@@ -2119,16 +2441,14 @@ export const deleteSnagItem = async (req: AuthRequest, res: Response): Promise<v
       res.status(access.status).json({ error: access.error });
       return;
     }
-    const can = canManage(req, item.projectId) || item.createdById === req.user!.userId;
-    if (!can) {
-      res.status(403).json({ error: 'Only creator, admin or snag project manager can delete' });
+    if (!isAdmin(req)) {
+      res.status(403).json({ error: 'Only an admin can delete snags' });
       return;
     }
 
-    await completeSnagTask(item.denageTaskId);
-    await completeSnagTask(item.verifyTaskId);
-
+    await deleteSnagTasks([item]);
     await prisma.snagItem.delete({ where: { id: item.id } });
+    await clearImportNoticesIfEmpty(item.projectId);
     res.json({ ok: true, id: item.id });
   } catch (error: any) {
     console.error('deleteSnagItem', error);

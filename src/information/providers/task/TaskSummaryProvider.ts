@@ -22,6 +22,7 @@ import {
 import { taskFilterFingerprint } from './taskFilterFingerprint';
 import { countWorkspaceFocus } from '../../repositories/workspace/workspaceFocusRepository';
 import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
+import { getTaskListOrder, type TaskListOrder } from '../../../services/userTaskPrefs';
 
 export class TaskSummaryProvider {
   async getPage(
@@ -34,20 +35,21 @@ export class TaskSummaryProvider {
       TASK_SUMMARY_CONTRACT.maxPageSize,
     );
     const page = Math.max(1, params.page);
+    const order = getTaskListOrder(ctx.userId);
     const fingerprint = taskFilterFingerprint(req);
     const cacheKey = taskSummaryCacheKey(
       ctx.organizationId,
       ctx.userId,
       page,
       pageSize,
-      fingerprint,
+      order === 'oldest' ? `${fingerprint}|oldest` : fingerprint,
     );
 
     const wasCold = !taskReadCache.has(cacheKey);
 
     const result = await taskReadCache.getOrLoad(
       cacheKey,
-      () => this.loadPage(ctx, req, { page, pageSize }),
+      () => this.loadPage(ctx, req, { page, pageSize, order }),
       { route: 'task-summary', orgId: ctx.organizationId },
     );
 
@@ -63,10 +65,10 @@ export class TaskSummaryProvider {
   private async loadPage(
     ctx: AuthorizedContext,
     req: AuthRequest,
-    params: { page: number; pageSize: number },
+    params: { page: number; pageSize: number; order: TaskListOrder },
   ): Promise<TaskSummaryPageDto> {
-    const { page, pageSize } = params;
-    const { rows, total } = await findTaskSummaryPage(req, { page, pageSize });
+    const { page, pageSize, order } = params;
+    const { rows, total } = await findTaskSummaryPage(req, { page, pageSize, order });
     const taskIds = rows.map((r) => r.id);
 
     const [latestComments, pendingApproversMap, capabilityMap] = await Promise.all([
@@ -77,15 +79,14 @@ export class TaskSummaryProvider {
 
     const latestByTaskId = new Map(latestComments.map((c) => [c.taskId, c]));
 
-    const items = sortByDueDateAttention(
-      rows.map((row) =>
-        mapTaskToSummaryItem(row, {
-          latestComment: mapLatestComment(latestByTaskId.get(row.id)),
-          pendingApprovers: pendingApproversMap.get(row.id) ?? 0,
-          permissions: capabilityMap.get(row.id),
-        }),
-      ),
+    const mapped = rows.map((row) =>
+      mapTaskToSummaryItem(row, {
+        latestComment: mapLatestComment(latestByTaskId.get(row.id)),
+        pendingApprovers: pendingApproversMap.get(row.id) ?? 0,
+        permissions: capabilityMap.get(row.id),
+      }),
     );
+    const items = order === 'oldest' ? mapped : sortByDueDateAttention(mapped);
 
     return {
       items,

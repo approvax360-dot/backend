@@ -1,5 +1,6 @@
 import prisma from '../database';
 import { sseService } from './sseService';
+import { invalidateNotifUnreadForUser } from '../information/cache/tabCache';
 
 export interface CreateNotificationParams {
   userId: string;
@@ -25,6 +26,8 @@ export const createNotification = async (params: CreateNotificationParams, io?: 
         metadata: params.metadata ? JSON.stringify(params.metadata) : null,
       },
     });
+
+    invalidateNotifUnreadForUser(params.userId);
 
     // Emit via socket.io if available
     if (io) {

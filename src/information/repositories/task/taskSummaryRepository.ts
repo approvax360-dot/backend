@@ -2,6 +2,7 @@ import prisma from '../../../database';
 import { AuthRequest } from '../../../middleware/auth';
 import { buildTaskListWhere } from '../../../utils/taskListQuery';
 import { TASK_SUMMARY_CONTRACT } from '../../contracts/taskSummary.contract';
+import type { TaskListOrder } from '../../../services/userTaskPrefs';
 
 const SLIM_TASK_SELECT = {
   id: true,
@@ -37,6 +38,7 @@ const SLIM_TASK_SELECT = {
 export type TaskSummaryListParams = {
   page: number;
   pageSize: number;
+  order?: TaskListOrder;
 };
 
 export async function findTaskSummaryPage(
@@ -53,7 +55,7 @@ export async function findTaskSummaryPage(
 
   const [total, rows] = await Promise.all([
     prisma.task.count({ where }),
-    fetchTaskRows(where, skip, pageSize),
+    fetchTaskRows(where, skip, pageSize, params.order),
   ]);
 
   return { rows, total };
@@ -63,13 +65,14 @@ async function fetchTaskRows(
   where: Record<string, unknown>,
   skip: number,
   take: number,
+  order: TaskListOrder = 'default',
 ) {
   const rows = await prisma.task.findMany({
     where,
     skip,
     take,
     select: SLIM_TASK_SELECT,
-    orderBy: [{ dueDate: 'asc' }, { updatedAt: 'desc' }],
+    orderBy: order === 'oldest' ? [{ createdAt: 'asc' }] : [{ dueDate: 'asc' }, { updatedAt: 'desc' }],
   });
 
   // Hydrate creator/assignee separately — some tasks reference deleted users and

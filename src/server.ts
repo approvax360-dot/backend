@@ -64,6 +64,7 @@ import mobileAuditRoutes from './routes/mobileAudit';
 import eventRoutes from './routes/events';
 import { mobileSyncGuard } from './middleware/mobileSyncGuard';
 import { sseEventMiddleware } from './middleware/sseEventMiddleware';
+import { invalidateAllTaskCaches } from './information/cache/tabCache';
 import pcsRoutes from './pcs/routes';
 import snagRoutes from './routes/snag';
 import mailPackageRoutes from './routes/mailPackages';
@@ -668,6 +669,7 @@ cron.schedule('0 2 * * *', async () => {
   console.log('[Cron] Current time:', new Date().toISOString());
   try {
     const processResult = await processRecurringTasks();
+    invalidateAllTaskCaches();
     console.log(
       `[Cron] Recurring tasks processed. Created ${processResult.createdCount} new instance(s); ` +
       `skipped ${processResult.skippedCount}, errors ${processResult.errorCount}, advanced ${processResult.advancedCount}.`
@@ -687,6 +689,7 @@ cron.schedule('0 3 * * *', async () => {
   console.log('[Cron] Starting overdue tasks update...');
   try {
     const updatedCount = await updateOverdueTasks(io);
+    invalidateAllTaskCaches();
     console.log(`[Cron] Overdue tasks updated. Marked ${updatedCount} tasks as overdue.`);
   } catch (error) {
     console.error('[Cron] Error updating overdue tasks:', error);
@@ -701,6 +704,7 @@ cron.schedule('0 2 * * *', async () => {
   console.log('[Cron] Starting reminder processing...');
   try {
     const result = await processReminders(io);
+    invalidateAllTaskCaches();
     console.log(`[Cron] Reminders processed. Sent ${result.sent} reminders, ${result.errors} errors.`);
   } catch (error) {
     console.error('[Cron] Error processing reminders:', error);

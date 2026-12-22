@@ -6,6 +6,7 @@ import {
   listEligibleProjects,
   enableSnagProject,
   getSnagProject,
+  listSnagItemsForLocations,
   upsertSnagMembers,
   updateSnagProjectManagers,
   upsertSnagLevelPools,
@@ -13,8 +14,10 @@ import {
   createSnagLocation,
   downloadSnagLocationTemplate,
   importSnagLocations,
+  getSnagImportJobStatus,
   updateSnagLocation,
   deleteSnagLocation,
+  bulkDeleteSnagLocations,
   exportSnagList,
   listSnagWorkfronts,
   createSnagWorkfront,
@@ -28,6 +31,7 @@ import {
   decideSnagLevel,
   markSnagCustomerReady,
   deleteSnagItem,
+  uploadSnagPhoto,
 } from '../controllers/snagController';
 
 const router = Router();
@@ -50,10 +54,24 @@ const excelUpload = multer({
   },
 });
 
+const photoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(file.originalname)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only image files are allowed'));
+    }
+  },
+});
+
+router.post('/photos', photoUpload.single('file'), uploadSnagPhoto);
 router.get('/projects', listSnagProjects);
 router.get('/eligible-projects', listEligibleProjects);
 router.post('/projects/:projectId/enable', enableSnagProject);
 router.get('/projects/:projectId', getSnagProject);
+router.get('/projects/:projectId/items', listSnagItemsForLocations);
 router.put('/projects/:projectId/members', upsertSnagMembers);
 router.put('/projects/:projectId/managers', updateSnagProjectManagers);
 router.put('/projects/:projectId/level-pools', upsertSnagLevelPools);
@@ -65,6 +83,8 @@ router.post(
   excelUpload.single('file'),
   importSnagLocations
 );
+router.get('/projects/:projectId/import-jobs/:jobId', getSnagImportJobStatus);
+router.post('/projects/:projectId/locations/bulk-delete', bulkDeleteSnagLocations);
 router.put('/projects/:projectId/locations/:id', updateSnagLocation);
 router.delete('/projects/:projectId/locations/:id', deleteSnagLocation);
 router.get('/projects/:projectId/snags/export', exportSnagList);
