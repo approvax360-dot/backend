@@ -190,7 +190,8 @@ export async function uploadFileToCloudinary(
 export async function uploadBufferToCloudinary(
   buffer: Buffer,
   filename: string,
-  mimeType?: string
+  mimeType?: string,
+  folder: string = FOLDER_NAME,
 ): Promise<{ url: string; public_id: string; secure_url: string }> {
   const attempt = (publicId: string) =>
     new Promise<{ url: string; public_id: string; secure_url: string }>((resolve, reject) => {
@@ -205,7 +206,7 @@ export async function uploadBufferToCloudinary(
         // Avoid forcing format on raw (Excel etc.) — same bug as disk upload path.
         const uploadStream = cloudinary.uploader.upload_stream(
           {
-            folder: FOLDER_NAME,
+            folder,
             resource_type: resourceType,
             public_id: publicId,
             ...(isPdf && resourceType === 'image' ? { format: 'pdf' } : {}),

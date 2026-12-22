@@ -22,6 +22,7 @@ import {
   sortAttentionItems,
 } from '../../mappers/approvalAttention.mapper';
 import {
+  ApprovalScope,
   documentApproverRepository,
   dueDateChangeRepository,
   taskApproverRepository,
@@ -34,11 +35,13 @@ function pendingCacheKey(
   limit: number,
   cursor: string | null | undefined,
   types?: ApprovalAttentionType[],
+  scope: ApprovalScope = 'me',
 ): string {
   return buildCacheKey(
     TAB_NS.approvalsPending,
     ctx.organizationId,
-    ctx.userId,
+    // scope=all is org-wide, so every admin shares one entry instead of per-user keys.
+    scope === 'all' ? 'scope-all' : ctx.userId,
     String(limit),
     cursor ?? 'start',
     types?.join(',') ?? 'all',
@@ -49,6 +52,7 @@ export class ApprovalAttentionProvider {
   async collectPendingItems(
     ctx: AuthorizedContext,
     types?: ApprovalAttentionType[],
+    scope: ApprovalScope = 'me',
   ): Promise<ApprovalAttentionItemDto[]> {
     const includeTasks = !types?.length || types.includes('task');
     const includeDocs = !types?.length || types.includes('document');
@@ -56,12 +60,12 @@ export class ApprovalAttentionProvider {
 
     const [taskApprovals, documentApprovals, dueDateChanges] = await Promise.all([
       includeTasks
-        ? taskApproverRepository.findForUser(ctx, { pendingOnly: true })
+        ? taskApproverRepository.findForUser(ctx, { pendingOnly: true, scope })
         : Promise.resolve([]),
       includeDocs
-        ? documentApproverRepository.findForUser(ctx, { pendingOnly: true })
+        ? documentApproverRepository.findForUser(ctx, { pendingOnly: true, scope })
         : Promise.resolve([]),
-      includeDue ? dueDateChangeRepository.findPendingForCreator(ctx) : Promise.resolve([]),
+      includeDue ? dueDateChangeRepository.findPendingForCreator(ctx, scope) : Promise.resolve([]),
     ]);
 
     const items: ApprovalAttentionItemDto[] = [];
@@ -87,18 +91,20 @@ export class ApprovalAttentionProvider {
       limit?: number;
       cursor?: string | null;
       types?: ApprovalAttentionType[];
+      scope?: ApprovalScope;
     } = {},
   ): Promise<ApprovalAttentionPageDto> {
     const limit = Math.min(
       options.limit ?? APPROVAL_ATTENTION_CONTRACT.defaultPageSize,
       APPROVAL_ATTENTION_CONTRACT.maxPageSize,
     );
+    const scope = options.scope ?? 'me';
 
-    const cacheKey = pendingCacheKey(ctx, limit, options.cursor, options.types);
+    const cacheKey = pendingCacheKey(ctx, limit, options.cursor, options.types, scope);
 
     // Cursor pages are not cached (unstable); first page uses Plan A/B module cache.
     if (options.cursor) {
-      const all = await this.collectPendingItems(ctx, options.types);
+      const all = await this.collectPendingItems(ctx, options.types, scope);
       const { page, nextCursor } = paginateAttentionItems(all, limit, options.cursor);
       return {
         items: page,
@@ -111,7 +117,7 @@ export class ApprovalAttentionProvider {
     return moduleReadCache.getOrLoad(
       cacheKey,
       async () => {
-        const all = await this.collectPendingItems(ctx, options.types);
+        const all = await this.collectPendingItems(ctx, options.types, scope);
         const { page, nextCursor } = paginateAttentionItems(all, limit, options.cursor);
         return {
           items: page,
@@ -130,6 +136,7 @@ export class ApprovalAttentionProvider {
       status?: string;
       limit?: number;
       cursor?: string | null;
+      scope?: ApprovalScope;
     } = {},
   ): Promise<ApprovalHistoryPageDto> {
     const limit = Math.min(
@@ -137,11 +144,12 @@ export class ApprovalAttentionProvider {
       50,
     );
     const statusFilter = options.status;
+    const scope = options.scope ?? 'me';
 
     const [taskApprovals, documentApprovals, dueDateChanges] = await Promise.all([
-      taskApproverRepository.findHistoryForUser(ctx, statusFilter),
-      documentApproverRepository.findHistoryForUser(ctx, statusFilter),
-      dueDateChangeRepository.findHistoryForCreator(ctx, statusFilter),
+      taskApproverRepository.findHistoryForUser(ctx, statusFilter, scope),
+      documentApproverRepository.findHistoryForUser(ctx, statusFilter, scope),
+      dueDateChangeRepository.findHistoryForCreator(ctx, statusFilter, scope),
     ]);
 
     const items: ApprovalAttentionItemDto[] = [];

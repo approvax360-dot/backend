@@ -1,6 +1,7 @@
 import type { NextFunction, Response } from 'express';
 import type { AuthRequest } from './auth';
 import { sseService, SseEventType } from '../services/sseService';
+import { invalidateServerCachesForWrite } from '../information/cache/tabCache';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -62,6 +63,8 @@ export function sseEventMiddleware(
     const actorId = req.user?.userId || req.user?.id;
     const orgId = req.user?.organizationId || req.organizationId;
     if (!actorId) return;
+
+    invalidateServerCachesForWrite(rawPath, orgId, actorId);
 
     const method = req.method.toUpperCase();
     const clientSource =

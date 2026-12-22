@@ -24,7 +24,13 @@ import {
 } from '../services/sessionStateService';
 import { buildOrganizationFilter, verifyOrganizationAccess } from '../utils/organizationFilter';
 import { invalidateApprovalBucketForUser } from '../services/approvalBucketCount';
-import { invalidateMeetingsCachesForOrg } from '../information/cache/tabCache';
+import {
+  buildCacheKey,
+  invalidateMeetingsCachesForOrg,
+  moduleReadCache,
+  SHORT_TTL_MS,
+  TAB_NS,
+} from '../information/cache/tabCache';
 import { createNotification, NotificationTypes, createNotificationsForUsers } from '../services/notificationService';
 import { scheduleMeetingSync } from '../services/calendarSync/syncEngine';
 import { format } from 'date-fns';
@@ -2009,6 +2015,21 @@ export const getMyInvitations = async (req: AuthRequest, res: Response): Promise
       where.invitationStatus = status;
     }
 
+    const payload = await moduleReadCache.getOrLoad(
+      buildCacheKey(TAB_NS.docInvitations, req.user!.organizationId, userId, status),
+      () => loadMyInvitations(userId, where),
+      { route: 'doc-invitations', orgId: req.user!.organizationId },
+      SHORT_TTL_MS,
+    );
+    res.json(payload);
+  } catch (error: any) {
+    console.error('Get my invitations error:', error);
+    res.status(500).json({ error: 'Failed to fetch meeting invitations' });
+  }
+};
+
+async function loadMyInvitations(userId: string, where: { userId: string; invitationStatus?: string }) {
+  {
     const [participants, pendingCount, acceptedCount, declinedCount] = await Promise.all([
       prisma.documentParticipant.findMany({
         where,
@@ -2053,7 +2074,7 @@ export const getMyInvitations = async (req: AuthRequest, res: Response): Promise
     const projectById = new Map(projects.map((project) => [project.id, project]));
     const creatorById = new Map(creators.map((creator) => [creator.id, creator]));
 
-    res.json({
+    return {
       items: participants.map((p) => {
         const { projectId, createdById, ...documentFields } = p.document;
         return {
@@ -2072,12 +2093,9 @@ export const getMyInvitations = async (req: AuthRequest, res: Response): Promise
         };
       }),
       summary: { pendingCount, acceptedCount, declinedCount },
-    });
-  } catch (error: any) {
-    console.error('Get my invitations error:', error);
-    res.status(500).json({ error: 'Failed to fetch meeting invitations' });
+    };
   }
-};
+}
 
 // Respond to meeting invitation (accept or decline)
 export const respondToInvitation = async (req: AuthRequest, res: Response): Promise<void> => {

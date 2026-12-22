@@ -279,16 +279,11 @@ export async function buildTaskListWhere(req: AuthRequest): Promise<Record<strin
   }
 
   const orgUserIds = await getOrganizationUserIds(req);
-  const existingUserIds =
+  // orgUserIds already comes from the users collection, so it is the "existing users" set.
+  const userIdSet =
     orgUserIds.length > 0
-      ? await prisma.user.findMany({
-          where: { id: { in: orgUserIds } },
-          select: { id: true },
-        })
-      : await prisma.user.findMany({
-          select: { id: true },
-        });
-  const userIdSet = new Set(existingUserIds.map((u) => u.id));
+      ? new Set(orgUserIds)
+      : new Set((await prisma.user.findMany({ select: { id: true } })).map((u) => u.id));
 
   return {
     AND: [

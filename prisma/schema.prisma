@@ -2871,6 +2871,13 @@ model SnagAttachment {
   url          String
   fileName     String?
   mimeType     String?
+  /// Geotag captured with the photo (mobile camera); null when location was unavailable.
+  latitude     Float?
+  longitude    Float?
+  /// GPS accuracy radius in metres
+  geoAccuracy  Float?
+  /// Device time the photo was taken
+  capturedAt   DateTime?
   uploadedById String
   uploadedBy   User           @relation("SnagAttachmentUploader", fields: [uploadedById], references: [id])
   createdAt    DateTime       @default(now())

@@ -22,6 +22,11 @@ export interface ApprovalAttentionItemDto {
   currentDueDate?: string | null;
   newDueDate?: string | null;
   reason?: string | null;
+  /** Person the item is waiting on (shown when an admin views scope=all). */
+  approverId?: string | null;
+  approverName?: string | null;
+  /** When it became this approver's turn (previous level action, else submission). */
+  waitingSince?: string | null;
 }
 
 export interface ApprovalAttentionPageDto {

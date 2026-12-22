@@ -1,6 +1,7 @@
 import prisma from '../database';
 import { addDays, format, startOfDay } from 'date-fns';
 import { generateChecklistItems, ChecklistItem } from './erneService';
+import { invalidateNotifUnreadForUser } from '../information/cache/tabCache';
 
 export interface ERNETaskCreationResult {
   task: any;
@@ -172,6 +173,7 @@ export async function createTaskFromERNESlots(
         metadata: JSON.stringify({ taskId: task.id }),
       },
     });
+    invalidateNotifUnreadForUser(task.assigneeId);
 
     // Emit socket event
     if (io) {

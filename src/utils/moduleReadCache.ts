@@ -33,6 +33,7 @@ interface CacheEntry {
   expiresAt: number;
   bornAt: number;
   slideWindowHits: number;
+  ttlMs: number;
 }
 
 export interface ModuleReadCacheStats {
@@ -86,10 +87,15 @@ export class ModuleReadCache {
     };
   }
 
+  /**
+   * Cache-first read. `ttlMs` overrides the 7-day default for data that also
+   * changes outside HTTP writes (cron, notifications) and so needs a safety expiry.
+   */
   async getOrLoad<T>(
     key: string,
     producer: () => Promise<T>,
     meta?: { route?: string; orgId?: string | null },
+    ttlMs?: number,
   ): Promise<T> {
     const hit = this.get<T>(key);
     if (hit !== undefined) {
@@ -107,9 +113,13 @@ export class ModuleReadCache {
     this.misses++;
     this.track('miss', key, meta);
 
+    const generation = this.generation;
     const pending = (async () => {
       const value = await producer();
-      this.set(key, value);
+      // A write invalidated this key while we were loading — don't store pre-write data.
+      if (!this.invalidatedSince(key, generation)) {
+        this.set(key, value, ttlMs);
+      }
       return value;
     })();
 
@@ -117,7 +127,7 @@ export class ModuleReadCache {
     try {
       return await pending;
     } finally {
-      this.inflight.delete(key);
+      if (this.inflight.get(key) === pending) this.inflight.delete(key);
     }
   }
 
@@ -135,7 +145,9 @@ export class ModuleReadCache {
     this.store.delete(key);
 
     const remaining = entry.expiresAt - now;
-    if (remaining <= this.slideWindowMs) {
+    if (entry.ttlMs < this.ttlMs) {
+      // Short-TTL entries never slide; they expire on schedule.
+    } else if (remaining <= this.slideWindowMs) {
       entry.slideWindowHits += 1;
       if (entry.slideWindowHits >= this.slideMinHits) {
         entry.expiresAt = now + this.ttlMs;
@@ -153,7 +165,7 @@ export class ModuleReadCache {
     return entry.value as T;
   }
 
-  set<T>(key: string, value: T): void {
+  set<T>(key: string, value: T, ttlMs: number = this.ttlMs): void {
     const now = Date.now();
     if (this.store.has(key)) {
       this.store.delete(key);
@@ -163,17 +175,43 @@ export class ModuleReadCache {
 
     this.store.set(key, {
       value,
-      expiresAt: now + this.ttlMs,
+      expiresAt: now + ttlMs,
       bornAt: now,
       slideWindowHits: 0,
+      ttlMs,
     });
   }
 
   delete(key: string): void {
+    this.noteInvalidation(key);
     this.store.delete(key);
   }
 
+  /** Bumped on every invalidation so in-flight loads can tell they raced a write. */
+  private generation = 0;
+  private recentInvalidations: { prefix: string; generation: number }[] = [];
+
+  private noteInvalidation(prefix: string): void {
+    this.generation += 1;
+    // Requests arriving after a write must not join a load that started before it.
+    for (const key of [...this.inflight.keys()]) {
+      if (key.startsWith(prefix)) this.inflight.delete(key);
+    }
+    this.recentInvalidations.push({ prefix, generation: this.generation });
+    if (this.recentInvalidations.length > 500) this.recentInvalidations.splice(0, 250);
+  }
+
+  private invalidatedSince(key: string, generation: number): boolean {
+    for (let i = this.recentInvalidations.length - 1; i >= 0; i--) {
+      const inv = this.recentInvalidations[i];
+      if (inv.generation <= generation) return false;
+      if (key.startsWith(inv.prefix)) return true;
+    }
+    return false;
+  }
+
   deleteByPrefix(prefix: string): number {
+    this.noteInvalidation(prefix);
     let n = 0;
     for (const key of [...this.store.keys()]) {
       if (key.startsWith(prefix)) {
@@ -252,20 +290,22 @@ export class ModuleReadCache {
     }
     try {
       fs.appendFile(this.logPath, line + '\n', () => undefined);
-      void this.maybeRotateLog();
+      if (++this.writesSinceRotateCheck >= 500) {
+        this.writesSinceRotateCheck = 0;
+        this.maybeRotateLog();
+      }
     } catch {
       // best-effort
     }
   }
 
+  private writesSinceRotateCheck = 0;
+
   private maybeRotateLog(): void {
-    try {
-      const stat = fs.statSync(this.logPath);
-      if (stat.size < 5 * 1024 * 1024) return;
-      fs.renameSync(this.logPath, `${this.logPath}.${Date.now()}.bak`);
-    } catch {
-      // ignore
-    }
+    fs.stat(this.logPath, (err, stat) => {
+      if (err || stat.size < 5 * 1024 * 1024) return;
+      fs.rename(this.logPath, `${this.logPath}.${Date.now()}.bak`, () => undefined);
+    });
   }
 }
 

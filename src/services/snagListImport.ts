@@ -194,7 +194,7 @@ export function parseSnagListSheet(sheet: ExcelJS.Worksheet): SnagListRow[] | nu
       vendor: get('vendor'),
       dueDate: header.columns.dueDate != null ? parseDate(row.getCell(header.columns.dueDate)) : null,
       dueDateRaw: get('dueDate'),
-      attachments: get('attachments').split(/[\s,;]+/).filter((u) => /^https?:\/\//i.test(u) || u.startsWith('/uploads/')),
+      attachments: get('attachments').split(/[\s,;]+/).filter((u) => /^https?:\/\//i.test(u)),
       attachmentsRaw: get('attachments'),
       remark: get('remark'),
       status: get('status'),

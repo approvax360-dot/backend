@@ -1,6 +1,73 @@
 import prisma from '../database';
 import { isNextApprover } from '../utils/approvalUtils';
 
+const ORG_WAITING_ON_CAP = 500;
+
+/**
+ * Admin scope=all: every active task in the org that sits with someone other than its creator.
+ * Same item shape as buildWaitingOnItems; `toUser` is the person currently holding it
+ * (assignee, or the next pending approver while in approval).
+ */
+export async function buildOrgWaitingOnItems(organizationId: string | null | undefined) {
+  const tasks = await prisma.task.findMany({
+    where: {
+      ...(organizationId ? { organizationId } : {}),
+      status: { in: ['open', 'in_progress', 'overdue', 'rejected', 'changes_requested', 'pending_approval'] },
+    },
+    include: {
+      creator: { select: { id: true, name: true, email: true } },
+      assignee: { select: { id: true, name: true, email: true } },
+      department: { select: { id: true, name: true } },
+      project: { select: { id: true, name: true, color: true } },
+      folder: { select: { id: true, name: true, color: true } },
+      approvers: {
+        orderBy: { levelOrder: 'asc' },
+        select: {
+          levelOrder: true,
+          status: true,
+          approver: { select: { id: true, name: true, email: true } },
+        },
+      },
+    },
+    orderBy: { updatedAt: 'desc' },
+    take: ORG_WAITING_ON_CAP,
+  });
+
+  const items: any[] = [];
+  for (const task of tasks) {
+    let toUser: { id: string; name: string; email: string } | null = null;
+    if (task.status === 'pending_approval') {
+      const levels = task.approvers.map((a) => ({ levelOrder: a.levelOrder, status: a.status }));
+      const next = task.approvers.find(
+        (a) => a.status === 'pending' && isNextApprover({ levelOrder: a.levelOrder, status: a.status }, levels),
+      );
+      toUser = next?.approver ?? null;
+    } else if (task.assignee && task.assignee.id !== task.creatorId) {
+      toUser = task.assignee;
+    }
+    if (!toUser) continue;
+    items.push({
+      id: `org-${task.id}`,
+      task: {
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        creator: task.creator,
+        assignee: task.assignee,
+        department: task.department,
+        project: task.project,
+        folder: task.folder,
+        dueDate: task.dueDate,
+        createdAt: task.createdAt,
+      },
+      forwardedAt: task.updatedAt || task.createdAt,
+      toUser,
+      forwardedBy: task.creator,
+    });
+  }
+  return items;
+}
+
 export async function buildWaitingOnItems(userId: string) {
     // A rejected task is waiting on its assignee (to resubmit). When the viewer is that
     // assignee, it belongs in their Resubmission bucket, not in their own Waiting On.

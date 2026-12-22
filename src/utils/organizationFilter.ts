@@ -1,5 +1,6 @@
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
+import { buildCacheKey, moduleReadCache, SHORT_TTL_MS, TAB_NS } from '../information/cache/tabCache';
 
 /**
  * Get the user's organization ID from the request
@@ -36,12 +37,19 @@ export const getOrganizationUserIds = async (req: AuthRequest): Promise<string[]
     return [];
   }
   
-  const users = await prisma.user.findMany({
-    where: { organizationId: orgId },
-    select: { id: true },
-  });
-  
-  return users.map(u => u.id);
+  const ids = await moduleReadCache.getOrLoad(
+    buildCacheKey(TAB_NS.orgUserIds, orgId),
+    async () => {
+      const users = await prisma.user.findMany({
+        where: { organizationId: orgId },
+        select: { id: true },
+      });
+      return users.map((u) => u.id);
+    },
+    { route: 'org-user-ids', orgId },
+    SHORT_TTL_MS,
+  );
+  return [...ids];
 };
 
 /**

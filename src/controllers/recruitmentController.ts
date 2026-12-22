@@ -420,7 +420,7 @@ export const createRequisition = async (req: AuthRequest, res: Response): Promis
         salaryMin: req.body.salaryMin !== undefined && req.body.salaryMin !== '' ? Number(req.body.salaryMin) : null,
         salaryMax: req.body.salaryMax !== undefined && req.body.salaryMax !== '' ? Number(req.body.salaryMax) : null,
         workLocation: req.body.workLocation || null,
-        priority: req.body.priority || 'normal',
+        priority: ['p1', 'p2', 'p3'].includes(req.body.priority) ? req.body.priority : 'p3',
         targetJoiningDate: req.body.targetJoiningDate ? new Date(req.body.targetJoiningDate) : null,
         justification: req.body.justification || null,
         vacancyType: req.body.vacancyType || 'new',

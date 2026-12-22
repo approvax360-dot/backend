@@ -43,8 +43,9 @@ import { authorizeTask } from '../access/taskAccess';
 import { approvalAttentionProvider } from '../information/providers/approval/ApprovalAttentionProvider';
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
 import { waitingOnCacheKey } from '../information/providers/task/taskReadCache';
-import { moduleReadCache } from '../information/cache/tabCache';
-import { buildWaitingOnItems } from '../services/waitingOnService';
+import { buildCacheKey, moduleReadCache, SHORT_TTL_MS, TAB_NS } from '../information/cache/tabCache';
+import { buildOrgWaitingOnItems, buildWaitingOnItems } from '../services/waitingOnService';
+import { resolveViewScope } from '../utils/viewScope';
 import {
   initializeReminder,
 } from '../services/reminderService';
@@ -2639,13 +2640,19 @@ export const rejectTask = async (req: AuthRequest, res: Response): Promise<void>
 export const getResubmissionTasks = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
-    
-    // Get tasks that require resubmission and are assigned to current user
+    const scoped = resolveViewScope(req.query.scope, req.user);
+    if ('error' in scoped) {
+      res.status(scoped.status).json({ error: scoped.error });
+      return;
+    }
+    const orgId = req.user!.isSuperAdmin ? undefined : req.user!.organizationId;
+
+    // scope=me: tasks assigned to current user. scope=all (admin): every assignee in the org.
     // Only show tasks with status 'changes_requested' or 'rejected'
     const tasks = await prisma.task.findMany({
       where: {
         requiresResubmission: true,
-        assigneeId: userId,
+        ...(scoped.scope === 'me' ? { assigneeId: userId } : orgId ? { organizationId: orgId } : {}),
         // Only show tasks with status 'changes_requested' or 'rejected'
         status: { in: ['changes_requested', 'rejected'] },
       },
@@ -2683,11 +2690,23 @@ export const getWaitingOnTasks = async (req: AuthRequest, res: Response): Promis
   try {
     const orgId = req.user!.organizationId;
     const userId = req.user!.userId;
-    const items = await moduleReadCache.getOrLoad(
-      waitingOnCacheKey(orgId, userId),
-      () => buildWaitingOnItems(userId),
-      { route: 'waiting-on', orgId },
-    );
+    const scoped = resolveViewScope(req.query.scope, req.user);
+    if ('error' in scoped) {
+      res.status(scoped.status).json({ error: scoped.error });
+      return;
+    }
+    const items =
+      scoped.scope === 'all'
+        ? await moduleReadCache.getOrLoad(
+            waitingOnCacheKey(orgId, 'scope-all'),
+            () => buildOrgWaitingOnItems(req.user!.isSuperAdmin ? undefined : orgId),
+            { route: 'waiting-on', orgId },
+          )
+        : await moduleReadCache.getOrLoad(
+            waitingOnCacheKey(orgId, userId),
+            () => buildWaitingOnItems(userId),
+            { route: 'waiting-on', orgId },
+          );
     res.json(items);
   } catch (error: any) {
     console.error('Get waiting-on tasks error:', error);
@@ -3987,7 +4006,21 @@ export const updateTaskStatus = async (req: AuthRequest, res: Response): Promise
 export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.user!.userId;
+    const counts = await moduleReadCache.getOrLoad(
+      buildCacheKey(TAB_NS.taskCounts, req.user!.organizationId, userId),
+      () => loadTaskCounts(req, userId),
+      { route: 'task-counts', orgId: req.user!.organizationId },
+      SHORT_TTL_MS,
+    );
+    res.json(counts);
+  } catch (error: any) {
+    console.error('Get task counts error:', error);
+    res.status(500).json({ error: 'Failed to fetch task counts' });
+  }
+};
 
+async function loadTaskCounts(req: AuthRequest, userId: string) {
+  {
     const [approvalBucketCount, waitingOnItems, resubmissionCount, remindersCount] =
       await Promise.all([
         countPendingApprovalBucket(userId, req.user!.organizationId),
@@ -4002,17 +4035,14 @@ export const getTaskCounts = async (req: AuthRequest, res: Response): Promise<vo
         countPendingRemindersForUser(req, userId),
       ]);
 
-    res.json({
+    return {
       approvalBucket: approvalBucketCount,
       waitingOn: waitingOnItems.length,
       resubmission: resubmissionCount,
       reminders: remindersCount,
-    });
-  } catch (error: any) {
-    console.error('Get task counts error:', error);
-    res.status(500).json({ error: 'Failed to fetch task counts' });
+    };
   }
-};
+}
 
 export const getApprovalBucket = async (req: AuthRequest, res: Response): Promise<void> => {
   try {

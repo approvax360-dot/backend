@@ -23,11 +23,41 @@ type DigestTask = {
   requiresResubmission: boolean;
 };
 
+/** One item waiting on this user's decision — mirrors the Approval Bucket (task, MOM, due-date change). */
+type ApprovalDigestItem = {
+  id: string;
+  title: string;
+  href: string;
+  kind: 'task' | 'document' | 'due_date_change';
+  requester: string;
+  /** When it became this user's turn. */
+  since: Date;
+  dueDate: Date | null;
+  step: string | null;
+};
+
+const APPROVAL_KIND_LABEL: Record<ApprovalDigestItem['kind'], string> = {
+  task: 'Task',
+  document: 'MOM / document',
+  due_date_change: 'Due-date change',
+};
+/** Waiting this many days or more is flagged as delayed in the mail. */
+const APPROVAL_DELAY_DAYS = 3;
+
 export type DigestSection = {
   key: MailSectionKey;
   label: string;
   count: number;
-  items: { id: string; title: string; status: string; dueDate: string | null; href: string }[];
+  items: {
+    id: string;
+    title: string;
+    status: string;
+    dueDate: string | null;
+    href: string;
+    meta?: string;
+    late?: boolean;
+  }[];
+  stats?: { label: string; value: string; alert?: boolean }[];
 };
 
 export type UserDigest = {
@@ -44,8 +74,31 @@ type OrgSnapshot = {
   users: { id: string; name: string; email: string }[];
   tasks: DigestTask[];
   yesterdayForwardTo: Set<string>;
-  approvalsByUser: Map<string, DigestTask[]>;
+  approvalsByUser: Map<string, ApprovalDigestItem[]>;
 };
+
+/** Latest action by an earlier approval level, else the fallback (submission time). */
+function turnStartedAt(
+  levelOrder: number,
+  levels: { levelOrder: number; actionAt: Date | null }[],
+  fallback: Date,
+): Date {
+  let latest: Date | null = null;
+  for (const l of levels) {
+    if (l.levelOrder >= levelOrder || !l.actionAt) continue;
+    if (!latest || l.actionAt > latest) latest = l.actionAt;
+  }
+  return latest ?? fallback;
+}
+
+function daysBetween(from: Date, to: Date): number {
+  return Math.max(0, Math.floor((to.getTime() - from.getTime()) / 86_400_000));
+}
+
+function waitingLabel(days: number): string {
+  if (days === 0) return 'Since today';
+  return `Waiting ${days} day${days === 1 ? '' : 's'}`;
+}
 
 function dueYmd(due: Date | null, tz: string): string | null {
   if (!due) return null;
@@ -69,7 +122,7 @@ export async function loadOrgSnapshot(organizationId: string, timezone: string):
   const yesterday = addDaysYmd(today, -1);
   const yWin = dayWindow(yesterday, timezone);
 
-  const [users, tasks, forwards, pendingApprovals] = await Promise.all([
+  const [users, tasks, forwards, approvalsByUser] = await Promise.all([
     prisma.user.findMany({
       where: { organizationId, active: true },
       select: { id: true, name: true, email: true },
@@ -96,64 +149,196 @@ export async function loadOrgSnapshot(organizationId: string, timezone: string):
       },
       select: { taskId: true, toUserId: true },
     }),
-    prisma.taskApprover.findMany({
-      where: { organizationId, status: 'pending' },
-      select: { taskId: true },
-    }),
+    loadPendingApprovalsByUser(organizationId),
   ]);
 
   const yesterdayForwardTo = new Set(forwards.map((f) => `${f.toUserId}:${f.taskId}`));
 
-  const pendingTaskIds = [...new Set(pendingApprovals.map((row) => row.taskId))];
-  const submittedTasks = pendingTaskIds.length
-    ? await prisma.task.findMany({
-        where: { id: { in: pendingTaskIds }, organizationId, status: { in: SUBMITTED_FOR_APPROVAL } },
-        select: {
-          id: true,
-          title: true,
-          dueDate: true,
-          assigneeId: true,
-          createdAt: true,
-          requiresResubmission: true,
-        },
-      })
-    : [];
-  const approverRows = submittedTasks.length
-    ? await prisma.taskApprover.findMany({
-        where: { taskId: { in: submittedTasks.map((t) => t.id) } },
-        select: { taskId: true, approverUserId: true, levelOrder: true, status: true },
-      })
-    : [];
-  const approversByTask = new Map<string, typeof approverRows>();
-  for (const row of approverRows) {
-    const list = approversByTask.get(row.taskId) || [];
-    list.push(row);
-    approversByTask.set(row.taskId, list);
-  }
-
-  const approvalsByUser = new Map<string, DigestTask[]>();
-  for (const task of submittedTasks) {
-    const approvers = approversByTask.get(task.id) || [];
-    const notified = new Set<string>();
-    for (const approver of approvers) {
-      if (approver.status !== 'pending' || notified.has(approver.approverUserId)) continue;
-      if (!isNextApprover(approver, approvers)) continue;
-      notified.add(approver.approverUserId);
-      const list = approvalsByUser.get(approver.approverUserId) || [];
-      list.push({
-        id: task.id,
-        title: task.title,
-        status: 'pending_approval',
-        dueDate: task.dueDate,
-        assigneeId: task.assigneeId,
-        createdAt: task.createdAt,
-        requiresResubmission: task.requiresResubmission,
-      });
-      approvalsByUser.set(approver.approverUserId, list);
-    }
-  }
-
   return { users, tasks, yesterdayForwardTo, approvalsByUser };
+}
+
+/**
+ * Everything currently waiting on each user's decision, using the same rules as the
+ * Approval Bucket: task + MOM approvals where the user is the next level, and pending
+ * due-date change requests on tasks the user created.
+ */
+async function loadPendingApprovalsByUser(
+  organizationId: string,
+): Promise<Map<string, ApprovalDigestItem[]>> {
+  const base = appBaseUrl();
+  const levelsSelect = {
+    orderBy: { levelOrder: 'asc' as const },
+    select: { levelOrder: true, status: true, actionAt: true },
+  };
+
+  const [taskApprovals, documentApprovals, dueDateRequests] = await Promise.all([
+    prisma.taskApprover.findMany({
+      where: {
+        status: 'pending',
+        task: { is: { organizationId, status: { in: SUBMITTED_FOR_APPROVAL } } },
+      },
+      select: {
+        approverUserId: true,
+        levelOrder: true,
+        status: true,
+        task: {
+          select: {
+            id: true,
+            title: true,
+            dueDate: true,
+            createdAt: true,
+            updatedAt: true,
+            creator: { select: { name: true } },
+            approvers: levelsSelect,
+          },
+        },
+      },
+    }),
+    prisma.documentApprover.findMany({
+      where: {
+        status: 'pending',
+        document: {
+          status: { in: ['submitted', 'changes_requested'] },
+          project: { organizationId },
+        },
+      },
+      select: {
+        approverUserId: true,
+        levelOrder: true,
+        status: true,
+        document: {
+          select: {
+            id: true,
+            title: true,
+            createdAt: true,
+            updatedAt: true,
+            createdBy: { select: { name: true } },
+            approvers: levelsSelect,
+          },
+        },
+      },
+    }),
+    prisma.dueDateChangeRequest.findMany({
+      where: { status: 'pending', task: { is: { organizationId } } },
+      select: {
+        id: true,
+        requestedDate: true,
+        task: { select: { id: true, title: true, dueDate: true, creatorId: true } },
+        requestedBy: { select: { name: true } },
+      },
+    }),
+  ]);
+
+  const byUser = new Map<string, ApprovalDigestItem[]>();
+  const seen = new Set<string>();
+  const add = (userId: string, item: ApprovalDigestItem) => {
+    const key = `${userId}:${item.kind}:${item.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const list = byUser.get(userId) || [];
+    list.push(item);
+    byUser.set(userId, list);
+  };
+
+  for (const row of taskApprovals) {
+    const task = row.task;
+    if (!task || !isNextApprover(row, task.approvers)) continue;
+    add(row.approverUserId, {
+      id: task.id,
+      title: task.title,
+      href: `${base}/tasks/${task.id}`,
+      kind: 'task',
+      requester: task.creator?.name || 'Unknown',
+      since: turnStartedAt(row.levelOrder, task.approvers, task.updatedAt ?? task.createdAt),
+      dueDate: task.dueDate,
+      step: task.approvers.length > 1 ? `Level ${row.levelOrder} of ${task.approvers.length}` : null,
+    });
+  }
+  for (const row of documentApprovals) {
+    const doc = row.document;
+    if (!doc || !isNextApprover(row, doc.approvers)) continue;
+    add(row.approverUserId, {
+      id: doc.id,
+      title: doc.title,
+      href: `${base}/documents/${doc.id}`,
+      kind: 'document',
+      requester: doc.createdBy?.name || 'Unknown',
+      since: turnStartedAt(row.levelOrder, doc.approvers, doc.updatedAt ?? doc.createdAt),
+      dueDate: null,
+      step: doc.approvers.length > 1 ? `Level ${row.levelOrder} of ${doc.approvers.length}` : null,
+    });
+  }
+  for (const req of dueDateRequests) {
+    if (!req.task?.creatorId) continue;
+    add(req.task.creatorId, {
+      id: req.id,
+      title: req.task.title,
+      href: `${base}/tasks/${req.task.id}`,
+      kind: 'due_date_change',
+      requester: req.requestedBy?.name || 'Unknown',
+      since: req.requestedDate,
+      dueDate: req.task.dueDate,
+      step: null,
+    });
+  }
+
+  // Oldest decision first — the longest wait is the most urgent.
+  for (const list of byUser.values()) {
+    list.sort((a, b) => a.since.getTime() - b.since.getTime());
+  }
+  return byUser;
+}
+
+function takeApprovalSection(items: ApprovalDigestItem[], tz: string): DigestSection {
+  const now = new Date();
+  const today = ymdInZone(now, tz);
+  const ages = items.map((i) => daysBetween(i.since, now));
+  const delayed = ages.filter((d) => d >= APPROVAL_DELAY_DAYS).length;
+  const pastDue = items.filter((i) => {
+    const due = dueYmd(i.dueDate, tz);
+    return !!due && due < today;
+  }).length;
+  const oldest = ages.length ? Math.max(...ages) : 0;
+  const avg = ages.length ? Math.round(ages.reduce((s, d) => s + d, 0) / ages.length) : 0;
+
+  const byKind = (['task', 'document', 'due_date_change'] as const)
+    .map((kind) => ({ kind, n: items.filter((i) => i.kind === kind).length }))
+    .filter((k) => k.n > 0);
+
+  const stats: NonNullable<DigestSection['stats']> = [
+    { label: 'Waiting on you', value: String(items.length) },
+    { label: 'Oldest wait', value: `${oldest} d`, alert: oldest >= APPROVAL_DELAY_DAYS },
+    { label: 'Average wait', value: `${avg} d` },
+    { label: `Waiting ${APPROVAL_DELAY_DAYS}+ days`, value: String(delayed), alert: delayed > 0 },
+    { label: 'Task past due date', value: String(pastDue), alert: pastDue > 0 },
+    ...byKind.map((k) => ({ label: APPROVAL_KIND_LABEL[k.kind], value: String(k.n) })),
+  ];
+
+  return {
+    key: 'approvals',
+    label: MAIL_SECTION_LABELS.approvals,
+    count: items.length,
+    stats,
+    items: items.slice(0, SECTION_CAP).map((item, index) => {
+      const days = ages[index];
+      const due = dueYmd(item.dueDate, tz);
+      const parts = [
+        APPROVAL_KIND_LABEL[item.kind],
+        `from ${item.requester}`,
+        waitingLabel(days),
+        item.step,
+      ].filter(Boolean);
+      return {
+        id: item.id,
+        title: item.title,
+        status: item.kind === 'due_date_change' ? 'due_date_change' : 'pending_approval',
+        dueDate: due,
+        href: item.href,
+        meta: parts.join(' · '),
+        late: days >= APPROVAL_DELAY_DAYS || (!!due && due < today),
+      };
+    }),
+  };
 }
 
 function takeSection(
@@ -223,14 +408,18 @@ export function buildUserDigest(
   };
 
   const approvals = snapshot.approvalsByUser.get(user.id) || [];
-  buckets.approvals = approvals;
 
   const built: DigestSection[] = [];
   for (const key of sections) {
+    if (key === 'approvals') {
+      if (approvals.length) built.push(takeApprovalSection(approvals, timezone));
+      continue;
+    }
     const list = buckets[key] || [];
     if (!list.length) continue;
     built.push(takeSection(key, list, timezone));
   }
+  const approvalsShown = sections.includes('approvals') ? approvals.length : 0;
 
   const counts = {
     overdue: buckets.overdue.length,
@@ -239,8 +428,11 @@ export function buildUserDigest(
     pending: buckets.pending.length + buckets.in_progress.length + buckets.new_yesterday.length,
   };
 
+  const approvalPart = approvalsShown
+    ? `, ${approvalsShown} approval${approvalsShown === 1 ? '' : 's'} waiting on you`
+    : '';
   const subject = built.length
-    ? `Your work today — ${counts.overdue} overdue, ${counts.dueToday} due today, ${counts.approaching} due soon, ${counts.pending} pending`
+    ? `Your work today — ${counts.overdue} overdue, ${counts.dueToday} due today, ${counts.approaching} due soon, ${counts.pending} pending${approvalPart}`
     : 'Your work today';
 
   const dateLabel = new Date().toLocaleDateString('en-IN', {
@@ -283,6 +475,7 @@ function formatStatus(status: string): string {
     changes_requested: 'Changes requested',
     completed: 'Completed',
     approved: 'Approved',
+    due_date_change: 'Due-date request',
   };
   return labels[status] || status.replace(/_/g, ' ');
 }
@@ -315,8 +508,10 @@ export function digestToHtml(digest: UserDigest, opts?: { test?: boolean }): str
                 <a href="${item.href}" style="color:#0f172a;text-decoration:none;font-size:14px;font-weight:600;">${escapeHtml(item.title)}</a>
                 <div style="margin-top:6px;">
                   <span style="display:inline-block;background:${theme.tint};color:${theme.ink};font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;">${escapeHtml(formatStatus(item.status))}</span>
+                  ${item.late ? `<span style="display:inline-block;margin-left:6px;background:#fff1f2;color:#be123c;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;">Delayed</span>` : ''}
                   ${item.dueDate ? `<span style="margin-left:8px;color:#64748b;font-size:12px;">Due ${escapeHtml(item.dueDate)}</span>` : ''}
                 </div>
+                ${item.meta ? `<div style="margin-top:6px;color:${item.late ? '#be123c' : '#64748b'};font-size:12px;">${escapeHtml(item.meta)}</div>` : ''}
               </td>
             </tr>`,
         )
@@ -325,11 +520,20 @@ export function digestToHtml(digest: UserDigest, opts?: { test?: boolean }): str
         section.count > section.items.length
           ? `<tr><td style="padding:10px 0 0;color:#64748b;font-size:12px;">and ${section.count - section.items.length} more</td></tr>`
           : '';
+      const stats = section.stats?.length
+        ? `<div style="margin:10px 0 4px;">${section.stats
+            .map(
+              (s) =>
+                `<span style="display:inline-block;margin:0 6px 6px 0;padding:5px 9px;border-radius:8px;background:${s.alert ? '#fff1f2' : theme.tint};color:${s.alert ? '#be123c' : theme.ink};font-size:11px;"><b style="font-size:13px;">${escapeHtml(s.value)}</b> ${escapeHtml(s.label)}</span>`,
+            )
+            .join('')}</div>`
+        : '';
       return `<table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
         <tr>
           <td style="width:4px;background:${theme.bar};"></td>
           <td style="padding:14px 16px;">
             <div style="font-size:13px;font-weight:700;color:#0f172a;">${escapeHtml(section.label)} <span style="color:#64748b;font-weight:600;">· ${section.count}</span></div>
+            ${stats}
             <table width="100%" cellpadding="0" cellspacing="0">${items}${more}</table>
           </td>
         </tr>
