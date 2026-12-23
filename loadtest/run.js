@@ -35,6 +35,10 @@ const DELETE_BATCH = parseInt(opt('delete-batch', '5'), 10);
 const DELETE_PAUSE_MS = parseInt(opt('delete-pause', '1500'), 10);
 const TIMEOUT_MS = parseInt(opt('timeout', '30000'), 10);
 const TASK_PREFIX = '[load-test]';
+// Matches LOADTEST_BYPASS_KEY on the server so 100 virtual users on one IP aren't rate-limited as one client.
+const BYPASS_KEY = opt('bypass-key', process.env.LOADTEST_BYPASS_KEY || '');
+// --skip dashboard,snag  → leave out requests whose path contains any of these
+const SKIP = opt('skip', '').split(',').map((s) => s.trim()).filter(Boolean);
 
 const DIR = __dirname;
 const TOKEN_FILE = path.join(DIR, '.tokens.json');
@@ -43,6 +47,7 @@ const TOKEN_FILE = path.join(DIR, '.tokens.json');
 const stats = new Map(); // label -> { times: number[], errors, codes: {} }
 let totalReq = 0;
 let totalErr = 0;
+let rateLimited = 0;
 
 function record(label, ms, status) {
   let s = stats.get(label);
@@ -63,8 +68,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let stopping = false;
 
 async function call(vu, label, method, url, body, { auth = true, retryAuth = true } = {}) {
+  if (SKIP.length && SKIP.some((s) => url.includes(s))) return { status: 0, data: null };
   const headers = { 'Content-Type': 'application/json' };
   if (auth && vu.token) headers.Authorization = `Bearer ${vu.token}`;
+  if (BYPASS_KEY) headers['x-loadtest-key'] = BYPASS_KEY;
   const t0 = performance.now();
   let status = 0;
   let data = null;
@@ -86,6 +93,11 @@ async function call(vu, label, method, url, body, { auth = true, retryAuth = tru
     status = err && err.name === 'TimeoutError' ? 599 : 598;
   }
   record(label, performance.now() - t0, status);
+  if (status === 429) {
+    // back off like a real client instead of spinning on a blocked limiter
+    rateLimited++;
+    await sleep(3000 + Math.random() * 3000);
+  }
   if (status === 401 && auth && retryAuth) {
     await login(vu, true);
     return call(vu, label, method, url, body, { auth, retryAuth: false });
@@ -225,6 +237,29 @@ async function writeJourney(vu) {
   }
 }
 
+/** --cleanup: delete this account's own leftover "[load-test]" tasks (server re-checks ownership). */
+async function cleanupUser(vu) {
+  if (!(await login(vu))) return 0;
+  let deleted = 0;
+  for (let round = 0; round < 50; round++) {
+    const r = await call(vu, 'GET /tasks/summary [load-test]', 'GET', `/tasks/summary?page=1&pageSize=100&search=${encodeURIComponent(TASK_PREFIX)}`);
+    const items = ((r.data && (r.data.items || r.data.tasks)) || []).filter(
+      (t) => typeof t.title === 'string' && t.title.startsWith(TASK_PREFIX) && (!t.creatorId || t.creatorId === vu.userId),
+    );
+    if (!items.length) break;
+    let progressed = false;
+    for (const t of items) {
+      const d = await call(vu, 'DELETE /tasks/:id (cleanup)', 'DELETE', `/tasks/${t.id}`);
+      if (d.status >= 200 && d.status < 300) {
+        deleted++;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+  return deleted;
+}
+
 async function virtualUser(vu, endAt) {
   if (!(await login(vu))) {
     console.warn(`  login failed for ${vu.email}`);
@@ -271,7 +306,20 @@ function printTable() {
 async function main() {
   const accounts = readUsers().slice(0, USERS);
   if (!accounts.length) throw new Error('users.csv has no accounts');
-  console.log(`Target ${BASE}`);
+
+  if (flag('cleanup')) {
+    console.log(`Cleanup on ${BASE}: deleting leftover ${TASK_PREFIX} tasks owned by ${accounts.length} test accounts`);
+    let total = 0;
+    for (let i = 0; i < accounts.length; i += 10) {
+      const counts = await Promise.all(accounts.slice(i, i + 10).map((a) => cleanupUser({ ...a, token: null, userId: null })));
+      total += counts.reduce((s, n) => s + n, 0);
+      console.log(`  accounts ${Math.min(i + 10, accounts.length)}/${accounts.length}  deleted so far ${total}`);
+    }
+    if (tokenCacheDirty) fs.writeFileSync(TOKEN_FILE, JSON.stringify(tokenCache, null, 2));
+    console.log(`Cleanup done: ${total} test tasks deleted.`);
+    return;
+  }
+  console.log(`Target ${BASE}${BYPASS_KEY ? '  (rate-limit bypass key set)' : ''}`);
   console.log(`${accounts.length} users, ramp ${RAMP_S}s, duration ${DURATION_S}s, writes ${WRITES ? `on (${TASKS_PER_USER}/user)` : 'off'}`);
 
   const startedAt = Date.now();
@@ -279,7 +327,7 @@ async function main() {
   const progress = setInterval(() => {
     const secs = Math.round((Date.now() - startedAt) / 1000);
     const rps = (totalReq / Math.max(1, secs)).toFixed(1);
-    console.log(`  t=${secs}s  requests=${totalReq}  errors=${totalErr}  avg rps=${rps}`);
+    console.log(`  t=${secs}s  requests=${totalReq}  errors=${totalErr}  rate-limited=${rateLimited}  avg rps=${rps}`);
   }, 15_000);
 
   process.on('SIGINT', () => {

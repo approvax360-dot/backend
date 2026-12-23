@@ -9,7 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import compression from 'compression';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { failureRateLimiter } from './middleware/failureRateLimiter';
 import swaggerUi from 'swagger-ui-express';
 import yaml from 'js-yaml';
 import fsSync from 'fs';
@@ -345,45 +345,34 @@ app.use((req, res, next) => {
   next();
 });
 
-// Rate limiting - More generous limits for task management app
-// Skip rate limiting for OPTIONS requests
-// Note: With trust proxy set to 1, we trust Render's proxy but validate IPs properly
-const generalLimiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000'), // 1 minute
-  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '200'), // 200 requests per minute (increased)
-  standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
-  legacyHeaders: false,
-  skipSuccessfulRequests: true, // Don't count successful requests
+// Load-test runner bypass: only when LOADTEST_BYPASS_KEY is set on this server and the
+// request carries the same value in `x-loadtest-key` (all virtual users share one IP).
+const isLoadTestBypass = (req: express.Request): boolean => {
+  const key = process.env.LOADTEST_BYPASS_KEY;
+  return !!key && req.headers['x-loadtest-key'] === key;
+};
+
+// Rate limiting: only failed requests count (200 per minute per IP), so busy-but-healthy
+// traffic from a shared office IP is never blocked. Skips OPTIONS and the SSE stream.
+// Note: With trust proxy set to 1, we trust the reverse proxy's client IP.
+const generalLimiter = failureRateLimiter({
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000'),
+  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '200'),
+  code: 'RATE_LIMIT_EXCEEDED',
+  message: 'Server is busy. Please wait a moment and try again.',
+  retryAfterS: Math.ceil(parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000') / 1000),
   skip: (req) =>
-    req.method === 'OPTIONS' || req.originalUrl.startsWith('/api/events/stream'), // Skip OPTIONS & SSE stream
-  handler: (req, res) => {
-    const retryAfter = Math.ceil(parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000') / 1000);
-    res.set('Retry-After', String(retryAfter));
-    res.status(429).json({
-      error: 'Server is busy. Please wait a moment and try again.',
-      code: 'RATE_LIMIT_EXCEEDED',
-      retryAfter,
-    });
-  },
+    req.method === 'OPTIONS' || req.originalUrl.startsWith('/api/events/stream') || isLoadTestBypass(req),
 });
 
-// More lenient limiter for auth/user endpoints (user switching)
-const authLimiter = rateLimit({
-  windowMs: 30000, // 30 seconds
-  max: 50, // 50 requests per 30 seconds
-  standardHeaders: true,
-  legacyHeaders: false,
-  skipSuccessfulRequests: true,
-  skip: (req) => req.method === 'OPTIONS', // Skip OPTIONS requests
-  handler: (req, res) => {
-    const retryAfter = 5; // 5 seconds
-    res.set('Retry-After', String(retryAfter));
-    res.status(429).json({
-      error: 'Too many authentication requests. Please wait a moment.',
-      code: 'AUTH_RATE_LIMIT',
-      retryAfter,
-    });
-  },
+// Auth endpoints: 50 failed attempts per 30 seconds per IP (brute-force guard).
+const authLimiter = failureRateLimiter({
+  windowMs: 30000,
+  max: 50,
+  code: 'AUTH_RATE_LIMIT',
+  message: 'Too many authentication requests. Please wait a moment.',
+  retryAfterS: 5,
+  skip: (req) => req.method === 'OPTIONS' || isLoadTestBypass(req),
 });
 
 // Apply general limiter to all routes (OPTIONS already handled above)

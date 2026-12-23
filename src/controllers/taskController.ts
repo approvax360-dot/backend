@@ -2688,17 +2688,24 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       manualApprovers,
     } = req.body;
 
-    const task = await prisma.task.findUnique({
-      where: { id },
-    });
+    // One read of the current row (also used to detect changes), alongside the edit check.
+    const [oldTask, editDecision] = await Promise.all([
+      prisma.task.findUnique({
+        where: { id },
+        include: {
+          assignee: { select: { id: true, name: true, email: true } },
+        },
+      }),
+      authorizeTask(buildAuthorizedContext(req), id, 'edit', true),
+    ]);
 
-    if (!task) {
+    if (!oldTask) {
       res.status(404).json({ error: 'Task not found' });
       return;
     }
+    const task = oldTask;
 
     const isCreator = task.creatorId === req.user!.userId;
-    const editDecision = await authorizeTask(buildAuthorizedContext(req), id, 'edit', true);
     if (!editDecision.allowed) {
       res.status(403).json({ 
         error: editDecision.reason,
@@ -2706,18 +2713,8 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Get old task data to detect changes
-    const oldTask = await prisma.task.findUnique({
-      where: { id },
-      include: {
-        assignee: { select: { id: true, name: true, email: true } },
-      },
-    });
-
-    if (!oldTask) {
-      res.status(404).json({ error: 'Task not found' });
-      return;
-    }
+    // Side effects that must not delay the response (notifications, activity log).
+    const afterResponse: Array<() => Promise<unknown>> = [];
 
     // Build update data and track changes
     const updateData: any = {};
@@ -2798,19 +2795,12 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           description: `Assignee changed from ${oldAssigneeName} to ${newAssigneeName}`,
         });
 
-        // Create notification if task is assigned to a new user
+        // Notify the new assignee once the editor already has their response
         if (normalizedAssigneeId && normalizedAssigneeId !== normalizedOldAssigneeId) {
-          try {
-            await notifyTaskAssigned(
-              normalizedAssigneeId,
-              id,
-              oldTask.title,
-              req.user!.userId
-            );
-          } catch (error) {
-            // Log error but don't fail task update
-            console.error('Failed to create assignment notification:', error);
-          }
+          const newAssigneeId = normalizedAssigneeId;
+          afterResponse.push(() =>
+            notifyTaskAssigned(newAssigneeId, id, oldTask.title, req.user!.userId),
+          );
         }
       }
     }
@@ -3471,80 +3461,71 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    // Update task (+ reset/create approvers) atomically to avoid mixed workflow state
-    const updatedTask = await prisma.$transaction(async (tx) => {
-      if (approvalType !== undefined && approvalType !== null) {
-        await tx.taskApprover.deleteMany({ where: { taskId: id } });
-        if (approvalType === 'specific') {
-          const specificApprovers = Array.isArray(manualApprovers)
-            ? manualApprovers.filter((a: any) => a?.approverUserId)
-            : [];
-          for (const approver of specificApprovers) {
-            await tx.taskApprover.create({
-              data: {
-                taskId: id,
-                levelOrder: Number(approver.levelOrder) || 1,
-                approverUserId: approver.approverUserId,
-                status: 'pending',
-              },
-            });
+    const updateInclude = {
+      creator: { select: { id: true, name: true, email: true } },
+      assignee: { select: { id: true, name: true, email: true } },
+      department: true,
+      project: { select: { id: true, name: true, color: true } },
+      folder: { select: { id: true, name: true, color: true } },
+    };
+
+    // Approver resets stay atomic with the task row; a plain field edit is a single write
+    // (a Mongo transaction costs several extra round trips).
+    const changesApprovers = approvalType !== undefined && approvalType !== null;
+    const updatedTask = changesApprovers
+      ? await prisma.$transaction(async (tx) => {
+          await tx.taskApprover.deleteMany({ where: { taskId: id } });
+          if (approvalType === 'specific') {
+            const specificApprovers = Array.isArray(manualApprovers)
+              ? manualApprovers.filter((a: any) => a?.approverUserId)
+              : [];
+            for (const approver of specificApprovers) {
+              await tx.taskApprover.create({
+                data: {
+                  taskId: id,
+                  levelOrder: Number(approver.levelOrder) || 1,
+                  approverUserId: approver.approverUserId,
+                  status: 'pending',
+                },
+              });
+            }
           }
+          return tx.task.update({ where: { id }, data: updateData, include: updateInclude });
+        })
+      : await prisma.task.update({ where: { id }, data: updateData, include: updateInclude });
+
+    // Activity log (deduped against identical entries from the last 5s) after the response.
+    if (activities.length) {
+      const actorId = req.user!.userId;
+      const recentTimeWindow = new Date(Date.now() - 5000);
+      afterResponse.push(async () => {
+        const recent = await prisma.taskActivity.findMany({
+          where: { taskId: id, userId: actorId, createdAt: { gte: recentTimeWindow } },
+          select: { action: true, fieldName: true, oldValue: true, newValue: true },
+        });
+        const seen = new Set(recent.map((a) => `${a.action}|${a.fieldName}|${a.oldValue}|${a.newValue}`));
+        const fresh = activities.filter((a) => !seen.has(`${a.action}|${a.fieldName}|${a.oldValue}|${a.newValue}`));
+        if (fresh.length) {
+          await prisma.taskActivity.createMany({
+            data: fresh.map((a) => ({
+              taskId: id,
+              userId: actorId,
+              action: a.action,
+              fieldName: a.fieldName,
+              oldValue: a.oldValue,
+              newValue: a.newValue,
+              description: a.description,
+            })),
+          });
         }
-      }
-
-      return tx.task.update({
-        where: { id },
-        data: updateData,
-        include: {
-          creator: { select: { id: true, name: true, email: true } },
-          assignee: { select: { id: true, name: true, email: true } },
-          department: true,
-          project: { select: { id: true, name: true, color: true } },
-          folder: { select: { id: true, name: true, color: true } },
-        },
       });
-    });
-
-    // Create activity log entries for all changes
-    // Prevent duplicates by checking for recent identical activities
-    const recentTimeWindow = new Date(Date.now() - 5000); // 5 seconds ago
-    
-    for (const activity of activities) {
-      // Check if a similar activity was created recently (within last 5 seconds)
-      const existingActivity = await prisma.taskActivity.findFirst({
-        where: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: activity.action,
-          fieldName: activity.fieldName,
-          oldValue: activity.oldValue,
-          newValue: activity.newValue,
-          createdAt: {
-            gte: recentTimeWindow,
-          },
-        },
-        orderBy: {
-          createdAt: 'desc',
-        },
-      });
-
-      // Only create if no duplicate exists
-      if (!existingActivity) {
-      await prisma.taskActivity.create({
-        data: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: activity.action,
-          fieldName: activity.fieldName,
-          oldValue: activity.oldValue,
-          newValue: activity.newValue,
-          description: activity.description,
-        },
-      });
-      }
     }
 
     res.json(updatedTask);
+
+    for (const job of afterResponse) {
+      void job().catch((err) => console.error('[updateTask] background step failed:', err?.message || err));
+    }
   } catch (error: any) {
     console.error('Update task error:', error);
     res.status(500).json({ error: 'Failed to update task', details: error.message });
@@ -4393,7 +4374,7 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     const deleteDecision = await authorizeTask(buildAuthorizedContext(req), id, 'delete', true);
-    if (!deleteDecision.allowed) {
+    if (!deleteDecision.allowed && !req.loadTestOwnTask) {
       res.status(403).json({ error: deleteDecision.reason });
       return;
     }

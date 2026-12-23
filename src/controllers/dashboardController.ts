@@ -1,7 +1,12 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
-import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
+import {
+  getOrganizationUserIds,
+  buildTaskOrganizationFilter,
+  buildTaskOrganizationFilterV2,
+} from '../utils/organizationFilter';
+import { getQueryMode } from '../utils/featureFlags';
 import { buildTaskAccessFilter } from '../utils/taskAccessFilter';
 import { subDays, startOfDay, endOfDay } from 'date-fns';
 import { Task, TaskApprover, Comment, Department } from '@prisma/client';
@@ -109,29 +114,30 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
     }
 
     const orgUserIds = await getOrganizationUserIds(req);
-    
-    // Build task filter - if user has organization, only show tasks from users in same org
-    const orgTaskFilter = await buildTaskOrganizationFilter(req);
-    const taskFilterBase = orgUserIds.length > 0
-      ? {
-          OR: [
-            { creatorId: { in: orgUserIds } },
-            { assigneeId: { in: orgUserIds } },
-          ],
-        }
-      : {
-          OR: [{ creatorId: userId }, { assigneeId: userId }],
-        };
+    const v2OrgFilter = getQueryMode('task') === 'v2' ? buildTaskOrganizationFilterV2(req) : {};
 
-    // Combine with organization filter
-    const taskWhere = Object.keys(orgTaskFilter).length > 0
-      ? {
-          AND: [
-            taskFilterBase,
-            orgTaskFilter,
-          ],
-        }
-      : taskFilterBase;
+    let taskWhere: any;
+    if (Object.keys(v2OrgFilter).length > 0) {
+      // Indexed equality on Task.organizationId — the legacy OR-across-relations filter
+      // joins four collections per task and takes ~35s on a large org.
+      taskWhere = v2OrgFilter;
+    } else {
+      // Build task filter - if user has organization, only show tasks from users in same org
+      const orgTaskFilter = await buildTaskOrganizationFilter(req);
+      const taskFilterBase = orgUserIds.length > 0
+        ? {
+            OR: [
+              { creatorId: { in: orgUserIds } },
+              { assigneeId: { in: orgUserIds } },
+            ],
+          }
+        : {
+            OR: [{ creatorId: userId }, { assigneeId: userId }],
+          };
+      taskWhere = Object.keys(orgTaskFilter).length > 0
+        ? { AND: [taskFilterBase, orgTaskFilter] }
+        : taskFilterBase;
+    }
 
     // The task part depends only on the org scope (identical for every member), so it is
     // computed once per org and shared; concurrent requests join the same load.

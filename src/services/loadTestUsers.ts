@@ -83,14 +83,28 @@ export async function ensureLoadTestUsers(): Promise<void> {
 const TASK_ID_PATH = /^\/api\/tasks\/([0-9a-fA-F-]{24,36})(?:\/|$)/;
 
 /**
- * Returns a reason when a load-test account's write falls outside its sandbox, else null.
+ * Checks a load-test account's write against its sandbox. `reason` is set when it must be
+ * refused; `ownTestTask` is true when the target is verified as the caller's own
+ * "[load-test]" task (lets DELETE through, which normally needs an admin/membership grant).
  * Called from `authenticate` only for load-test users and non-GET requests.
  */
-export async function loadTestWriteViolation(
+export async function checkLoadTestWrite(
   method: string,
   originalUrl: string,
   userId: string,
   body: any,
+): Promise<{ reason: string | null; ownTestTask: boolean }> {
+  const ownTestTask = { value: false };
+  const reason = await loadTestWriteViolation(method, originalUrl, userId, body, ownTestTask);
+  return { reason, ownTestTask: !reason && ownTestTask.value };
+}
+
+async function loadTestWriteViolation(
+  method: string,
+  originalUrl: string,
+  userId: string,
+  body: any,
+  ownTestTask: { value: boolean },
 ): Promise<string | null> {
   const path = originalUrl.split('?')[0];
   if (path === '/api/events/ticket') return null;
@@ -118,6 +132,7 @@ export async function loadTestWriteViolation(
     if (task.creatorId !== userId || !task.title.startsWith(LOADTEST_TASK_PREFIX)) {
       return 'Load-test accounts can only change their own load-test tasks';
     }
+    ownTestTask.value = true;
     return keepsSandbox();
   }
 

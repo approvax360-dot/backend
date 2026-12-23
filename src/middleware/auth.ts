@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../database';
 import { verifyAuthToken } from '../utils/jwt';
 import { parseOrgSessionPolicies } from '../utils/orgSessionSettings';
-import { isLoadTestEmail, loadTestWriteViolation } from '../services/loadTestUsers';
+import { checkLoadTestWrite, isLoadTestEmail } from '../services/loadTestUsers';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -15,6 +15,8 @@ export interface AuthRequest extends Request {
     isSuperAdmin?: boolean;
   };
   organizationId?: string; // For request scoping
+  /** Set for load-test accounts when the target is verified as their own "[load-test]" task. */
+  loadTestOwnTask?: boolean;
 }
 
 const ACTIVITY_BUMP_MS = 90_000;
@@ -114,11 +116,12 @@ export const authenticate = async (
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && isLoadTestEmail(user.email)) {
-      const violation = await loadTestWriteViolation(req.method, req.originalUrl, user.id, req.body);
-      if (violation) {
-        res.status(403).json({ error: violation, code: 'LOADTEST_SANDBOX' });
+      const check = await checkLoadTestWrite(req.method, req.originalUrl, user.id, req.body);
+      if (check.reason) {
+        res.status(403).json({ error: check.reason, code: 'LOADTEST_SANDBOX' });
         return;
       }
+      req.loadTestOwnTask = check.ownTestTask;
     }
 
     next();
