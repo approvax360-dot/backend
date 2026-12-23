@@ -42,3 +42,7 @@ coverage/
 .cache/
 
 
+
+# load-test runner output (tokens are credentials)
+loadtest/.tokens.json
+loadtest/results-*.json

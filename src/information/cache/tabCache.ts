@@ -8,6 +8,7 @@ import {
   fingerprintQuery,
   moduleReadCache,
 } from '../../utils/moduleReadCache';
+import { clearAllTaskRows } from './taskRowLoader';
 
 export const TAB_NS = {
   taskSummary: 'task-summary',
@@ -58,76 +59,68 @@ export function invalidateUserNamespace(
   );
 }
 
-/** Tasks tab: summary + focus + waiting-on. */
+/** Per-user task views; key layout `ns:org:user:...`. */
+export const USER_TASK_NAMESPACES = [
+  TAB_NS.taskSummary,
+  TAB_NS.workspaceFocus,
+  TAB_NS.waitingOn,
+  TAB_NS.taskAccess,
+  TAB_NS.taskCounts,
+] as const;
+
+/**
+ * Tasks tab for everyone in the org: soft — entries keep serving and reload through the
+ * bounded background queue. The writer and the people a task is about are hard-refreshed
+ * separately by writeFanout, so their next read is exact.
+ */
 export function invalidateTaskListCachesForOrg(
   organizationId: string | null | undefined,
+  opts: { refresh?: boolean } = {},
 ): void {
-  invalidateOrgNamespace(TAB_NS.taskSummary, organizationId);
-  invalidateOrgNamespace(TAB_NS.workspaceFocus, organizationId);
-  invalidateOrgNamespace(TAB_NS.waitingOn, organizationId);
+  // Controllers only mark; writeFanout's debounced org pass does one paced reload per burst.
+  for (const ns of USER_TASK_NAMESPACES) {
+    moduleReadCache.markStaleByPrefix(`${buildCacheKey(ns, organizationId)}:`, { refresh: opts.refresh });
+  }
+}
+
+/** Hard: next read for this user waits for the DB (the writer / assignee / approver path). */
+export function invalidateTaskCachesForUser(
+  organizationId: string | null | undefined,
+  userId: string,
+): void {
+  for (const ns of USER_TASK_NAMESPACES) {
+    moduleReadCache.deleteByPrefix(buildCacheKey(ns, organizationId, userId));
+  }
+  invalidateApprovalBucketForUser(userId, organizationId);
+}
+
+/** Visibility rules changed (access rights, departments, users): nobody may keep a stale filter. */
+export function invalidateTaskAccessForOrg(organizationId: string | null | undefined): void {
   invalidateOrgNamespace(TAB_NS.taskAccess, organizationId);
-  invalidateOrgNamespace(TAB_NS.taskCounts, organizationId);
 }
 
 /** After background jobs (recurring, overdue, reminders) that change tasks across every org. */
 export function invalidateAllTaskCaches(): void {
-  for (const ns of [TAB_NS.taskSummary, TAB_NS.workspaceFocus, TAB_NS.waitingOn, TAB_NS.taskAccess, TAB_NS.taskCounts]) {
-    moduleReadCache.deleteByPrefix(`${ns}:`);
+  clearAllTaskRows();
+  for (const ns of USER_TASK_NAMESPACES) {
+    moduleReadCache.markStaleByPrefix(`${ns}:`, { refresh: true });
   }
   invalidateApprovalBucketsAll();
 }
 
-/** Approval counts/lists for every user (the approver is usually not the actor). */
+/** Approval counts/lists for every user — soft; approvers of a changed task are hard-refreshed by writeFanout. */
 export function invalidateApprovalBucketsAll(): void {
-  moduleReadCache.deleteByPrefix(`${TAB_NS.approvalsCount}:`);
-  moduleReadCache.deleteByPrefix(`${TAB_NS.approvalsList}:`);
-  moduleReadCache.deleteByPrefix(`${TAB_NS.approvalsPending}:`);
+  moduleReadCache.markStaleByPrefix(`${TAB_NS.approvalsCount}:`, { refresh: true });
+  moduleReadCache.markStaleByPrefix(`${TAB_NS.approvalsList}:`, { refresh: true });
+  moduleReadCache.markStaleByPrefix(`${TAB_NS.approvalsPending}:`, { refresh: true });
 }
 
 export function invalidateDocInvitationsForOrg(organizationId: string | null | undefined): void {
   invalidateOrgNamespace(TAB_NS.docInvitations, organizationId);
 }
 
-const TASK_WRITE_PREFIXES = [
-  '/api/tasks',
-  '/api/subtasks',
-  '/api/approvals',
-  '/api/snag',
-  '/api/pcs',
-  '/api/access-rights',
-  '/api/departments',
-  '/api/users',
-  '/api/reminders',
-  '/api/projects',
-  '/api/task-folders',
-];
-
-/**
- * Called after every successful write (2xx POST/PUT/PATCH/DELETE), before SSE tells
- * clients to refetch — so the refetch is a fresh miss and the result is cached again.
- */
-export function invalidateServerCachesForWrite(
-  path: string,
-  organizationId: string | null | undefined,
-  actorId: string,
-): void {
-  if (TASK_WRITE_PREFIXES.some((p) => path.startsWith(p))) {
-    invalidateTaskListCachesForOrg(organizationId);
-    invalidateApprovalBucketsAll();
-    moduleReadCache.deleteByPrefix(SNAG_PROJECT_PREFIX);
-  }
-  if (path.startsWith('/api/documents') || path.startsWith('/api/meetings')) {
-    invalidateDocInvitationsForOrg(organizationId);
-    invalidateApprovalBucketsAll();
-    invalidateOrgNamespace(TAB_NS.taskCounts, organizationId);
-  }
-  if (path.startsWith('/api/notifications')) {
-    invalidateNotifUnreadForUser(actorId);
-  }
-}
-
 /** Snagger board/counts per project; snag writes also arrive via task routes, so both clear it. */
-const SNAG_PROJECT_PREFIX = 'snag-project:';
+export const SNAG_PROJECT_PREFIX = 'snag-project:';
 export const snagProjectCacheKey = (projectId: string) => `${SNAG_PROJECT_PREFIX}${projectId}`;
 
 /** Notifications are created from many services without an org at hand, so key by user only. */

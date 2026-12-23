@@ -377,6 +377,27 @@ class SseService {
     }
   }
 
+  /** Org broadcast that skips users already sent a targeted event for the same write. */
+  emitToOrgExcept(
+    orgId: string,
+    excludeUserIds: Set<string>,
+    params: {
+      type: SseEventType;
+      entity: string;
+      entityId?: string;
+      actorId?: string;
+      meta?: Record<string, unknown>;
+    },
+  ): void {
+    const targetClients = this.clientsByOrg.get(orgId);
+    if (!targetClients || targetClients.size === 0) return;
+    const frame = this.formatEvent(this.createEnvelope({ ...params, orgId }));
+    for (const client of targetClients) {
+      if (excludeUserIds.has(client.userId)) continue;
+      this.writeRaw(client.res, frame);
+    }
+  }
+
   getStats(): { connections: number; users: number; orgs: number } {
     return {
       connections: this.allClients.size,

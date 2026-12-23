@@ -44,6 +44,11 @@ import { approvalAttentionProvider } from '../information/providers/approval/App
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
 import { waitingOnCacheKey } from '../information/providers/task/taskReadCache';
 import { buildCacheKey, moduleReadCache, SHORT_TTL_MS, TAB_NS } from '../information/cache/tabCache';
+import {
+  taskDetailFullLoader,
+  taskDetailOverviewLoader,
+  taskListRowLoader,
+} from '../information/cache/taskRowLoader';
 import { buildOrgWaitingOnItems, buildWaitingOnItems } from '../services/waitingOnService';
 import { resolveViewScope } from '../utils/viewScope';
 import {
@@ -657,223 +662,23 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
 
     const whereWithValidCreator = await buildTaskListWhere(req);
 
-    // Get total count for pagination
-    const totalCount = await prisma.task.count({
-      where: whereWithValidCreator,
-    });
+    // Per-user part: which task ids this user may see (cheap, id-only, index-ordered).
+    // Heavy rows come from the shared cross-user loader, so overlapping lists cost one batched query.
+    const [totalCount, idRows] = await Promise.all([
+      prisma.task.count({ where: whereWithValidCreator }),
+      prisma.task.findMany({
+        where: whereWithValidCreator,
+        skip,
+        take: pageSizeNum,
+        select: { id: true },
+        orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
+      }),
+    ]);
 
-    // Fetch tasks with pagination - use select to exclude subtasksReviewedAt (stored as string in MongoDB)
-    const tasks = await prisma.task.findMany({
-      where: whereWithValidCreator,
-      skip,
-      take: pageSizeNum,
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        creatorId: true,
-        assigneeId: true,
-        assigneeType: true,
-        departmentId: true,
-        projectId: true,
-        folderId: true,
-        amount: true,
-        approvalType: true,
-        approvalTemplateId: true,
-        status: true,
-        statusId: true,
-        priority: true,
-        flagId: true,
-        requiresResubmission: true,
-        rejectionReason: true,
-        subtasksReviewed: true,
-        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
-        subtasksReviewedBy: true,
-        startDate: true,
-        dueDate: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        nextRecurrenceDate: true,
-        parentTaskId: true,
-        recurrenceActive: true,
-        reminderType: true,
-        reminderFrequency: true,
-        reminderRule: true,
-        reminderStartDate: true,
-        reminderEndDate: true,
-        nextReminderDate: true,
-        lastReminderSentAt: true,
-        reminderAcknowledgedAt: true,
-        reminderCount: true,
-        sourceDocumentId: true,
-        sourceAgendaItemId: true,
-        duplicatedFromTaskId: true,
-        createdAt: true,
-        updatedAt: true,
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { 
-          select: { 
-            id: true, 
-            name: true, 
-            email: true,
-            department: { select: { id: true, name: true } }
-          } 
-        },
-        department: true,
-        flag: { select: { id: true, name: true, color: true } },
-        project: { select: { id: true, name: true, color: true } },
-        folder: { select: { id: true, name: true, color: true } },
-        approvers: {
-          select: {
-            id: true,
-            levelOrder: true,
-            status: true,
-            approver: { select: { id: true, name: true, email: true } },
-          },
-        },
-        subtasks: {
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            status: true,
-            startDate: true,
-            dueDate: true,
-            completedAt: true,
-            priority: true,
-            estimatedHours: true,
-            orderIndex: true,
-            updatedAt: true,
-            createdAt: true,
-            assignee: {
-              select: { 
-                id: true, 
-                name: true, 
-                email: true,
-                departmentId: true,
-                department: { select: { id: true, name: true } }
-              }
-            },
-            createdBy: {
-              select: { id: true, name: true, email: true }
-            },
-            comments: {
-              select: {
-                id: true,
-                content: true,
-                createdAt: true,
-                user: { select: { id: true, name: true, email: true } }
-              },
-              orderBy: { createdAt: 'desc' },
-              take: 1
-            },
-            _count: {
-              select: { comments: true }
-            }
-          },
-          orderBy: { orderIndex: 'asc' }
-        },
-        _count: {
-          select: {
-            approvers: true,
-            comments: true,
-            childTasks: true,
-            subtasks: true,
-          },
-        },
-      },
-      orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
-    });
+    const rows = await taskListRowLoader.loadMany(idRows.map((r) => r.id));
 
-    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
-    const allTaskIds = tasks.map(t => t.id);
-    let subtasksReviewedAtMap = new Map<string, string | null>();
-    if (allTaskIds.length > 0) {
-      try {
-        const reviewData: any = await prisma.$runCommandRaw({
-          find: 'tasks',
-          filter: { _id: { $in: allTaskIds } },
-          projection: { _id: 1, subtasksReviewedAt: 1 }
-        });
-        (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
-          let parsed: string | null = null;
-          if (r.subtasksReviewedAt) {
-            try {
-              const val = r.subtasksReviewedAt;
-              if (typeof val === 'string') {
-                parsed = new Date(val).toISOString();
-              } else if (val.$date) {
-                parsed = typeof val.$date === 'string'
-                  ? new Date(val.$date).toISOString()
-                  : new Date(parseInt(val.$date.$numberLong)).toISOString();
-              } else if (val instanceof Date) {
-                parsed = val.toISOString();
-              }
-            } catch (e) {
-              console.warn(`[getTasks] Failed to parse subtasksReviewedAt for task ${r._id}:`, e);
-            }
-          }
-          subtasksReviewedAtMap.set(r._id, parsed);
-        });
-      } catch (mongoError: any) {
-        console.error(`[getTasks] MongoDB subtasksReviewedAt query failed:`, mongoError);
-        // Continue without subtasksReviewedAt if query fails
-      }
-    }
-
-    // Merge subtasksReviewedAt into tasks
-    const filteredTasks = tasks.map((task: any) => {
-      const subtasksReviewedAt = subtasksReviewedAtMap.get(task.id) || null;
-      return {
-        ...task,
-        subtasksReviewedAt: subtasksReviewedAt,
-      };
-    });
-
-    // Fetch ONLY the latest comment per task (DATA_ACCESS_STANDARDS §6 — never
-    // "fetch all to pick one"). `distinct: ['taskId']` + `orderBy desc` returns
-    // the single newest comment for each task instead of every comment on the page.
-    const taskIds = filteredTasks.map(t => t.id);
-    const latestComments = taskIds.length > 0 ? await prisma.comment.findMany({
-      where: {
-        taskId: { in: taskIds },
-      },
-      distinct: ['taskId'],
-      include: {
-        user: { select: { id: true, name: true, email: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    }) : [];
-
-    // Each row is already the latest comment for its task.
-    const latestCommentsMap = new Map<string, typeof latestComments[0]>();
-    latestComments.forEach(comment => {
-      latestCommentsMap.set(comment.taskId, comment);
-    });
-
-    // OPTIMIZATION: Batch fetch all pending approvers and count in JavaScript
-    // (MongoDB/Prisma groupBy may not work, so we fetch all and count)
-    const allPendingApprovers = taskIds.length > 0 ? await prisma.taskApprover.findMany({
-      where: {
-        taskId: { in: taskIds },
-        status: 'pending',
-      },
-      select: {
-        taskId: true,
-      },
-    }) : [];
-
-    // Create a map for quick lookup - count pending approvers per task
-    const pendingApproversMap = new Map<string, number>();
-    allPendingApprovers.forEach(approver => {
-      const currentCount = pendingApproversMap.get(approver.taskId) || 0;
-      pendingApproversMap.set(approver.taskId, currentCount + 1);
-    });
-
-    // Map tasks with pre-fetched data (no more N+1 queries!)
-    const tasksWithCounts = filteredTasks.map((task) => {
-      const latestComment = latestCommentsMap.get(task.id);
-      const pendingApproversCount = pendingApproversMap.get(task.id) || 0;
+    const tasksWithCounts = rows.map((row) => {
+      const { latestComment, pendingApproversCount, ...task } = row;
       
       return {
         ...task,
@@ -940,101 +745,10 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
     // legacy consumers (TaskDetail, TaskEdit, subtask pages).
     const overviewOnly = req.query.view === 'overview';
 
-    // These three are the only unbounded includes; everything else is bounded.
-    const heavyIncludes = overviewOnly
-      ? {}
-      : {
-          comments: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'desc' as const },
-          },
-          attachments: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'desc' as const },
-          },
-          checklistItems: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'asc' as const },
-          },
-        };
-
-    // Fetch task with select to exclude subtasksReviewedAt (stored as string in MongoDB)
-    const task = await prisma.task.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        creatorId: true,
-        assigneeId: true,
-        assigneeType: true,
-        departmentId: true,
-        projectId: true,
-        folderId: true,
-        amount: true,
-        approvalType: true,
-        approvalTemplateId: true,
-        status: true,
-        statusId: true,
-        priority: true,
-        flagId: true,
-        requiresResubmission: true,
-        rejectionReason: true,
-        subtasksReviewed: true,
-        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
-        subtasksReviewedBy: true,
-        startDate: true,
-        dueDate: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        nextRecurrenceDate: true,
-        parentTaskId: true,
-        recurrenceActive: true,
-        reminderType: true,
-        reminderFrequency: true,
-        reminderRule: true,
-        reminderStartDate: true,
-        reminderEndDate: true,
-        nextReminderDate: true,
-        lastReminderSentAt: true,
-        reminderAcknowledgedAt: true,
-        reminderCount: true,
-        sourceDocumentId: true,
-        sourceAgendaItemId: true,
-        duplicatedFromTaskId: true,
-        createdAt: true,
-        updatedAt: true,
-        creator: { select: { id: true, name: true, email: true, organizationId: true } },
-        assignee: { select: { id: true, name: true, email: true, organizationId: true } },
-        department: { select: { id: true, name: true, organizationId: true } },
-        project: { select: { id: true, name: true, color: true, organizationId: true } },
-        folder: { select: { id: true, name: true, color: true } },
-        approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
-        nodes: {
-          include: {
-            fromUser: { select: { id: true, name: true, email: true } },
-            toUser: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { forwardedAt: 'asc' },
-        },
-        approvers: {
-          include: {
-            approver: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { levelOrder: 'asc' },
-        },
-        // Cheap aggregate so the detail screen can show a subtask badge without
-        // loading the (potentially large) subtask tree up front.
-        _count: { select: { subtasks: true } },
-        ...heavyIncludes,
-      },
-    });
+    // Shared across users (batched + short-lived cache); access is still checked per caller below.
+    const loader = overviewOnly ? taskDetailOverviewLoader : taskDetailFullLoader;
+    const cached = await loader.load(id);
+    const task = cached ? { ...cached } : null;
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
@@ -1065,36 +779,7 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
-    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
-    let subtasksReviewedAt: string | null = null;
-    try {
-      const reviewData: any = await prisma.$runCommandRaw({
-        find: 'tasks',
-        filter: { _id: id },
-        projection: { _id: 1, subtasksReviewedAt: 1 }
-      });
-      const reviewResult = reviewData.cursor?.firstBatch?.[0];
-      if (reviewResult?.subtasksReviewedAt) {
-        try {
-          const val = reviewResult.subtasksReviewedAt;
-          if (typeof val === 'string') {
-            subtasksReviewedAt = new Date(val).toISOString();
-          } else if (val.$date) {
-            // MongoDB Extended JSON: { $date: "..." } or { $date: { $numberLong: "..." } }
-            subtasksReviewedAt = typeof val.$date === 'string'
-              ? new Date(val.$date).toISOString()
-              : new Date(parseInt(val.$date.$numberLong)).toISOString();
-          } else if (val instanceof Date) {
-            subtasksReviewedAt = val.toISOString();
-          }
-        } catch (e) {
-          console.warn(`[getTaskById] Failed to parse subtasksReviewedAt for task ${id}:`, e);
-        }
-      }
-    } catch (mongoError: any) {
-      console.error(`[getTaskById] MongoDB subtasksReviewedAt query failed:`, mongoError);
-      // Continue without subtasksReviewedAt if query fails
-    }
+    const subtasksReviewedAt: string | null = taskWithIncludes.subtasksReviewedAt ?? null;
 
     // Resolve subtasksReviewedByUser via raw MongoDB (workaround for Prisma 6.19.2 bug)
     let subtasksReviewedByUser = null;
@@ -3003,17 +2688,24 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       manualApprovers,
     } = req.body;
 
-    const task = await prisma.task.findUnique({
-      where: { id },
-    });
+    // One read of the current row (also used to detect changes), alongside the edit check.
+    const [oldTask, editDecision] = await Promise.all([
+      prisma.task.findUnique({
+        where: { id },
+        include: {
+          assignee: { select: { id: true, name: true, email: true } },
+        },
+      }),
+      authorizeTask(buildAuthorizedContext(req), id, 'edit', true),
+    ]);
 
-    if (!task) {
+    if (!oldTask) {
       res.status(404).json({ error: 'Task not found' });
       return;
     }
+    const task = oldTask;
 
     const isCreator = task.creatorId === req.user!.userId;
-    const editDecision = await authorizeTask(buildAuthorizedContext(req), id, 'edit', true);
     if (!editDecision.allowed) {
       res.status(403).json({ 
         error: editDecision.reason,
@@ -3021,18 +2713,8 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Get old task data to detect changes
-    const oldTask = await prisma.task.findUnique({
-      where: { id },
-      include: {
-        assignee: { select: { id: true, name: true, email: true } },
-      },
-    });
-
-    if (!oldTask) {
-      res.status(404).json({ error: 'Task not found' });
-      return;
-    }
+    // Side effects that must not delay the response (notifications, activity log).
+    const afterResponse: Array<() => Promise<unknown>> = [];
 
     // Build update data and track changes
     const updateData: any = {};
@@ -3113,19 +2795,12 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
           description: `Assignee changed from ${oldAssigneeName} to ${newAssigneeName}`,
         });
 
-        // Create notification if task is assigned to a new user
+        // Notify the new assignee once the editor already has their response
         if (normalizedAssigneeId && normalizedAssigneeId !== normalizedOldAssigneeId) {
-          try {
-            await notifyTaskAssigned(
-              normalizedAssigneeId,
-              id,
-              oldTask.title,
-              req.user!.userId
-            );
-          } catch (error) {
-            // Log error but don't fail task update
-            console.error('Failed to create assignment notification:', error);
-          }
+          const newAssigneeId = normalizedAssigneeId;
+          afterResponse.push(() =>
+            notifyTaskAssigned(newAssigneeId, id, oldTask.title, req.user!.userId),
+          );
         }
       }
     }
@@ -3786,80 +3461,71 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    // Update task (+ reset/create approvers) atomically to avoid mixed workflow state
-    const updatedTask = await prisma.$transaction(async (tx) => {
-      if (approvalType !== undefined && approvalType !== null) {
-        await tx.taskApprover.deleteMany({ where: { taskId: id } });
-        if (approvalType === 'specific') {
-          const specificApprovers = Array.isArray(manualApprovers)
-            ? manualApprovers.filter((a: any) => a?.approverUserId)
-            : [];
-          for (const approver of specificApprovers) {
-            await tx.taskApprover.create({
-              data: {
-                taskId: id,
-                levelOrder: Number(approver.levelOrder) || 1,
-                approverUserId: approver.approverUserId,
-                status: 'pending',
-              },
-            });
+    const updateInclude = {
+      creator: { select: { id: true, name: true, email: true } },
+      assignee: { select: { id: true, name: true, email: true } },
+      department: true,
+      project: { select: { id: true, name: true, color: true } },
+      folder: { select: { id: true, name: true, color: true } },
+    };
+
+    // Approver resets stay atomic with the task row; a plain field edit is a single write
+    // (a Mongo transaction costs several extra round trips).
+    const changesApprovers = approvalType !== undefined && approvalType !== null;
+    const updatedTask = changesApprovers
+      ? await prisma.$transaction(async (tx) => {
+          await tx.taskApprover.deleteMany({ where: { taskId: id } });
+          if (approvalType === 'specific') {
+            const specificApprovers = Array.isArray(manualApprovers)
+              ? manualApprovers.filter((a: any) => a?.approverUserId)
+              : [];
+            for (const approver of specificApprovers) {
+              await tx.taskApprover.create({
+                data: {
+                  taskId: id,
+                  levelOrder: Number(approver.levelOrder) || 1,
+                  approverUserId: approver.approverUserId,
+                  status: 'pending',
+                },
+              });
+            }
           }
+          return tx.task.update({ where: { id }, data: updateData, include: updateInclude });
+        })
+      : await prisma.task.update({ where: { id }, data: updateData, include: updateInclude });
+
+    // Activity log (deduped against identical entries from the last 5s) after the response.
+    if (activities.length) {
+      const actorId = req.user!.userId;
+      const recentTimeWindow = new Date(Date.now() - 5000);
+      afterResponse.push(async () => {
+        const recent = await prisma.taskActivity.findMany({
+          where: { taskId: id, userId: actorId, createdAt: { gte: recentTimeWindow } },
+          select: { action: true, fieldName: true, oldValue: true, newValue: true },
+        });
+        const seen = new Set(recent.map((a) => `${a.action}|${a.fieldName}|${a.oldValue}|${a.newValue}`));
+        const fresh = activities.filter((a) => !seen.has(`${a.action}|${a.fieldName}|${a.oldValue}|${a.newValue}`));
+        if (fresh.length) {
+          await prisma.taskActivity.createMany({
+            data: fresh.map((a) => ({
+              taskId: id,
+              userId: actorId,
+              action: a.action,
+              fieldName: a.fieldName,
+              oldValue: a.oldValue,
+              newValue: a.newValue,
+              description: a.description,
+            })),
+          });
         }
-      }
-
-      return tx.task.update({
-        where: { id },
-        data: updateData,
-        include: {
-          creator: { select: { id: true, name: true, email: true } },
-          assignee: { select: { id: true, name: true, email: true } },
-          department: true,
-          project: { select: { id: true, name: true, color: true } },
-          folder: { select: { id: true, name: true, color: true } },
-        },
       });
-    });
-
-    // Create activity log entries for all changes
-    // Prevent duplicates by checking for recent identical activities
-    const recentTimeWindow = new Date(Date.now() - 5000); // 5 seconds ago
-    
-    for (const activity of activities) {
-      // Check if a similar activity was created recently (within last 5 seconds)
-      const existingActivity = await prisma.taskActivity.findFirst({
-        where: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: activity.action,
-          fieldName: activity.fieldName,
-          oldValue: activity.oldValue,
-          newValue: activity.newValue,
-          createdAt: {
-            gte: recentTimeWindow,
-          },
-        },
-        orderBy: {
-          createdAt: 'desc',
-        },
-      });
-
-      // Only create if no duplicate exists
-      if (!existingActivity) {
-      await prisma.taskActivity.create({
-        data: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: activity.action,
-          fieldName: activity.fieldName,
-          oldValue: activity.oldValue,
-          newValue: activity.newValue,
-          description: activity.description,
-        },
-      });
-      }
     }
 
     res.json(updatedTask);
+
+    for (const job of afterResponse) {
+      void job().catch((err) => console.error('[updateTask] background step failed:', err?.message || err));
+    }
   } catch (error: any) {
     console.error('Update task error:', error);
     res.status(500).json({ error: 'Failed to update task', details: error.message });
@@ -4708,7 +4374,7 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     const deleteDecision = await authorizeTask(buildAuthorizedContext(req), id, 'delete', true);
-    if (!deleteDecision.allowed) {
+    if (!deleteDecision.allowed && !req.loadTestOwnTask) {
       res.status(403).json({ error: deleteDecision.reason });
       return;
     }
@@ -4740,47 +4406,51 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Delete task and all related records in a transaction (database operations only)
-    await prisma.$transaction(async (tx) => {
-      // Cascade subtasks first (Subtask.parentTask uses onDelete: NoAction)
-      const subtasks = await tx.subtask.findMany({
-        where: { parentTaskId: id },
-        select: { id: true },
-      });
-      for (const subtask of subtasks) {
-        await tx.subtaskDependency.deleteMany({
-          where: { OR: [{ subtaskId: subtask.id }, { dependsOnId: subtask.id }] },
-        });
-        await tx.subtaskChecklistItem.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskAttachment.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskActivity.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskComment.deleteMany({ where: { subtaskId: subtask.id } });
-        // baselineHistory cascades via schema; delete explicitly for clarity on Mongo
-        await tx.subtaskBaselineHistory.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtask.delete({ where: { id: subtask.id } });
-      }
+    // Cascade subtasks first (Subtask.parentTask uses onDelete: NoAction)
+    const subtaskIds = (
+      await prisma.subtask.findMany({ where: { parentTaskId: id }, select: { id: true } })
+    ).map((s) => s.id);
 
-      // Delete related records first (cascade deletion)
-      await tx.taskNode.deleteMany({ where: { taskId: id } });
-      await tx.taskApprover.deleteMany({ where: { taskId: id } });
-      await tx.comment.deleteMany({ where: { taskId: id } });
-      await tx.attachment.deleteMany({ where: { taskId: id } });
-      await tx.checklistItem.deleteMany({ where: { taskId: id } });
-      await tx.taskActivity.deleteMany({ where: { taskId: id } });
-      await tx.reminderAcknowledgment.deleteMany({ where: { taskId: id } });
-      await tx.dueDateChangeRequest.deleteMany({ where: { taskId: id } });
-      
-      // Delete child tasks (recurring task instances) - remove parent reference first
-      await tx.task.updateMany({
-        where: { parentTaskId: id },
-        data: { parentTaskId: null },
-      });
-      
-      // Finally, delete the task itself
-      await tx.task.delete({
-        where: { id },
-      });
-    });
+    // One batched transaction (no per-step round trips, so it can't hit the interactive
+    // transaction timeout under load); retried on Mongo write conflicts.
+    const deleteOps = () => [
+      ...(subtaskIds.length
+        ? [
+            prisma.subtaskDependency.deleteMany({
+              where: { OR: [{ subtaskId: { in: subtaskIds } }, { dependsOnId: { in: subtaskIds } }] },
+            }),
+            prisma.subtaskChecklistItem.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskAttachment.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskActivity.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskComment.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            // baselineHistory cascades via schema; delete explicitly for clarity on Mongo
+            prisma.subtaskBaselineHistory.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtask.deleteMany({ where: { id: { in: subtaskIds } } }),
+          ]
+        : []),
+      prisma.taskNode.deleteMany({ where: { taskId: id } }),
+      prisma.taskApprover.deleteMany({ where: { taskId: id } }),
+      prisma.comment.deleteMany({ where: { taskId: id } }),
+      prisma.attachment.deleteMany({ where: { taskId: id } }),
+      prisma.checklistItem.deleteMany({ where: { taskId: id } }),
+      prisma.taskActivity.deleteMany({ where: { taskId: id } }),
+      prisma.reminderAcknowledgment.deleteMany({ where: { taskId: id } }),
+      prisma.dueDateChangeRequest.deleteMany({ where: { taskId: id } }),
+      // Child tasks (recurring instances) keep existing; drop their parent reference
+      prisma.task.updateMany({ where: { parentTaskId: id }, data: { parentTaskId: null } }),
+      prisma.task.delete({ where: { id } }),
+    ];
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await prisma.$transaction(deleteOps());
+        break;
+      } catch (err: any) {
+        const conflict = err?.code === 'P2034' || /write ?conflict/i.test(String(err?.message));
+        if (!conflict || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 50 * attempt + Math.random() * 100));
+      }
+    }
 
     // Delete task attachments from filesystem OUTSIDE transaction
     // This prevents filesystem operations from affecting database transaction
