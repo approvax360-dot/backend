@@ -4406,47 +4406,51 @@ export const deleteTask = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    // Delete task and all related records in a transaction (database operations only)
-    await prisma.$transaction(async (tx) => {
-      // Cascade subtasks first (Subtask.parentTask uses onDelete: NoAction)
-      const subtasks = await tx.subtask.findMany({
-        where: { parentTaskId: id },
-        select: { id: true },
-      });
-      for (const subtask of subtasks) {
-        await tx.subtaskDependency.deleteMany({
-          where: { OR: [{ subtaskId: subtask.id }, { dependsOnId: subtask.id }] },
-        });
-        await tx.subtaskChecklistItem.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskAttachment.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskActivity.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtaskComment.deleteMany({ where: { subtaskId: subtask.id } });
-        // baselineHistory cascades via schema; delete explicitly for clarity on Mongo
-        await tx.subtaskBaselineHistory.deleteMany({ where: { subtaskId: subtask.id } });
-        await tx.subtask.delete({ where: { id: subtask.id } });
-      }
+    // Cascade subtasks first (Subtask.parentTask uses onDelete: NoAction)
+    const subtaskIds = (
+      await prisma.subtask.findMany({ where: { parentTaskId: id }, select: { id: true } })
+    ).map((s) => s.id);
 
-      // Delete related records first (cascade deletion)
-      await tx.taskNode.deleteMany({ where: { taskId: id } });
-      await tx.taskApprover.deleteMany({ where: { taskId: id } });
-      await tx.comment.deleteMany({ where: { taskId: id } });
-      await tx.attachment.deleteMany({ where: { taskId: id } });
-      await tx.checklistItem.deleteMany({ where: { taskId: id } });
-      await tx.taskActivity.deleteMany({ where: { taskId: id } });
-      await tx.reminderAcknowledgment.deleteMany({ where: { taskId: id } });
-      await tx.dueDateChangeRequest.deleteMany({ where: { taskId: id } });
-      
-      // Delete child tasks (recurring task instances) - remove parent reference first
-      await tx.task.updateMany({
-        where: { parentTaskId: id },
-        data: { parentTaskId: null },
-      });
-      
-      // Finally, delete the task itself
-      await tx.task.delete({
-        where: { id },
-      });
-    });
+    // One batched transaction (no per-step round trips, so it can't hit the interactive
+    // transaction timeout under load); retried on Mongo write conflicts.
+    const deleteOps = () => [
+      ...(subtaskIds.length
+        ? [
+            prisma.subtaskDependency.deleteMany({
+              where: { OR: [{ subtaskId: { in: subtaskIds } }, { dependsOnId: { in: subtaskIds } }] },
+            }),
+            prisma.subtaskChecklistItem.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskAttachment.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskActivity.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtaskComment.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            // baselineHistory cascades via schema; delete explicitly for clarity on Mongo
+            prisma.subtaskBaselineHistory.deleteMany({ where: { subtaskId: { in: subtaskIds } } }),
+            prisma.subtask.deleteMany({ where: { id: { in: subtaskIds } } }),
+          ]
+        : []),
+      prisma.taskNode.deleteMany({ where: { taskId: id } }),
+      prisma.taskApprover.deleteMany({ where: { taskId: id } }),
+      prisma.comment.deleteMany({ where: { taskId: id } }),
+      prisma.attachment.deleteMany({ where: { taskId: id } }),
+      prisma.checklistItem.deleteMany({ where: { taskId: id } }),
+      prisma.taskActivity.deleteMany({ where: { taskId: id } }),
+      prisma.reminderAcknowledgment.deleteMany({ where: { taskId: id } }),
+      prisma.dueDateChangeRequest.deleteMany({ where: { taskId: id } }),
+      // Child tasks (recurring instances) keep existing; drop their parent reference
+      prisma.task.updateMany({ where: { parentTaskId: id }, data: { parentTaskId: null } }),
+      prisma.task.delete({ where: { id } }),
+    ];
+
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await prisma.$transaction(deleteOps());
+        break;
+      } catch (err: any) {
+        const conflict = err?.code === 'P2034' || /write ?conflict/i.test(String(err?.message));
+        if (!conflict || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 50 * attempt + Math.random() * 100));
+      }
+    }
 
     // Delete task attachments from filesystem OUTSIDE transaction
     // This prevents filesystem operations from affecting database transaction
