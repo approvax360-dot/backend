@@ -5,7 +5,7 @@
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
-    { "key": "baseUrl", "value": "http://localhost:3001/api" },
+    { "key": "baseUrl", "value": "https://api-testing.approvax360.cloud/api" },
     { "key": "tasksPerUser", "value": "15" },
     { "key": "deleteBatchSize", "value": "5" },
     { "key": "deleteBatchPauseMs", "value": "1500" }
@@ -15,6 +15,28 @@
     "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
   },
   "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Auto-login: any request works on its own. Uses email/password from users.csv or the environment.",
+          "if (pm.info.requestName !== 'Login' && !pm.variables.get('token')) {",
+          "  pm.sendRequest({",
+          "    url: pm.variables.get('baseUrl') + '/auth/login',",
+          "    method: 'POST',",
+          "    header: { 'Content-Type': 'application/json' },",
+          "    body: { mode: 'raw', raw: JSON.stringify({ email: pm.variables.get('email'), password: pm.variables.get('password') }) }",
+          "  }, (err, res) => {",
+          "    if (err || res.code !== 200) { console.warn('auto-login failed', err || res.code); return; }",
+          "    const body = res.json();",
+          "    pm.collectionVariables.set('token', body.token);",
+          "    pm.collectionVariables.set('userId', body.user && body.user.id);",
+          "  });",
+          "}"
+        ]
+      }
+    },
     {
       "listen": "test",
       "script": {

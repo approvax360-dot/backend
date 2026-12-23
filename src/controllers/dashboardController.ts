@@ -7,11 +7,95 @@ import { subDays, startOfDay, endOfDay } from 'date-fns';
 import { Task, TaskApprover, Comment, Department } from '@prisma/client';
 import { cache, buildCacheKey } from '../utils/cacheProvider';
 import { countPendingApprovalBucket } from '../services/approvalBucketCount';
+import { moduleReadCache } from '../utils/moduleReadCache';
 
 // Dashboards recompute many aggregations live; cache the assembled response for
 // a short window (DATA_ACCESS_STANDARDS §8/§9 — dashboards 30-60s). Keyed by
 // org + user (+ role) so tenant isolation and per-user scoping are preserved.
 const DASHBOARD_CACHE_TTL = 30 * 1000;
+const OVERDUE_LIST_LIMIT = 20;
+
+/** Task-side dashboard data: 4 queries in parallel (status counts are one groupBy). */
+async function loadDashboardTaskPart(taskWhere: any) {
+  const sevenDaysAgo = new Date();
+  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+  const overdueWhere = {
+    ...taskWhere,
+    status: { in: ['open', 'in_progress', 'pending_approval'] },
+    createdAt: { lt: sevenDaysAgo },
+  };
+
+  const [myTasks, overdueTasks, overdueCount, statusGroups] = await Promise.all([
+    // select (not include) to skip subtasksReviewedAt (stored as string in MongoDB)
+    prisma.task.findMany({
+      where: taskWhere,
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        status: true,
+        priority: true,
+        startDate: true,
+        dueDate: true,
+        createdAt: true,
+        updatedAt: true,
+        creatorId: true,
+        assigneeId: true,
+        departmentId: true,
+        projectId: true,
+        folderId: true,
+        amount: true,
+        approvalType: true,
+        flagId: true,
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: true,
+        _count: {
+          select: {
+            approvers: { where: { status: 'pending' } },
+            comments: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    }),
+    prisma.task.findMany({
+      where: overdueWhere,
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        priority: true,
+        dueDate: true,
+        createdAt: true,
+        creatorId: true,
+        assigneeId: true,
+        creator: { select: { id: true, name: true, email: true } },
+        assignee: { select: { id: true, name: true, email: true } },
+        department: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: OVERDUE_LIST_LIMIT,
+    }),
+    prisma.task.count({ where: overdueWhere }),
+    prisma.task.groupBy({ by: ['status'], where: taskWhere, _count: { _all: true } }),
+  ]);
+
+  const byStatus = new Map<string, number>(statusGroups.map((g: any) => [g.status, g._count._all]));
+  return {
+    myTasks,
+    overdueTasks,
+    overdueCount,
+    taskCounts: {
+      open: byStatus.get('open') ?? 0,
+      in_progress: byStatus.get('in_progress') ?? 0,
+      pending_approval: byStatus.get('pending_approval') ?? 0,
+      approved: byStatus.get('approved') ?? 0,
+      completed: byStatus.get('completed') ?? 0,
+    },
+  };
+}
 
 export const getDashboardStats = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -49,105 +133,29 @@ export const getDashboardStats = async (req: AuthRequest, res: Response): Promis
         }
       : taskFilterBase;
 
-    // My Tasks - use select to exclude subtasksReviewedAt (stored as string in MongoDB)
-    const myTasks = await prisma.task.findMany({
-      where: taskWhere,
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        status: true,
-        priority: true,
-        startDate: true,
-        dueDate: true,
-        createdAt: true,
-        updatedAt: true,
-        creatorId: true,
-        assigneeId: true,
-        departmentId: true,
-        projectId: true,
-        folderId: true,
-        amount: true,
-        approvalType: true,
-        flagId: true,
-        // Exclude subtasksReviewedAt - not needed for dashboard
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
-        department: true,
-        _count: {
-          select: {
-            approvers: { where: { status: 'pending' } },
-            comments: true,
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 10,
-    });
+    // The task part depends only on the org scope (identical for every member), so it is
+    // computed once per org and shared; concurrent requests join the same load.
+    const orgPartKey = orgUserIds.length > 0
+      ? buildCacheKey('dashboard-org', req.user!.organizationId)
+      : buildCacheKey('dashboard-org', req.user!.organizationId, userId);
 
-    // Approval Bucket Count — single owner: ApprovalCountProvider
-    const approvalBucketCount = await countPendingApprovalBucket(
-      userId,
-      req.user!.organizationId,
-    );
-
-    // Overdue Tasks (tasks created more than 7 days ago and still open/in_progress)
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-    const overdueTasks = await prisma.task.findMany({
-      where: {
-        ...taskWhere,
-        status: { in: ['open', 'in_progress', 'pending_approval'] },
-        createdAt: { lt: sevenDaysAgo },
-      },
-      include: {
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { select: { id: true, name: true, email: true } },
-        department: true,
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    // Task counts by status
-    const taskCounts = {
-      open: await prisma.task.count({
-        where: {
-          ...taskWhere,
-          status: 'open',
-        },
-      }),
-      in_progress: await prisma.task.count({
-        where: {
-          ...taskWhere,
-          status: 'in_progress',
-        },
-      }),
-      pending_approval: await prisma.task.count({
-        where: {
-          ...taskWhere,
-          status: 'pending_approval',
-        },
-      }),
-      approved: await prisma.task.count({
-        where: {
-          ...taskWhere,
-          status: 'approved',
-        },
-      }),
-      completed: await prisma.task.count({
-        where: {
-          ...taskWhere,
-          status: 'completed',
-        },
-      }),
-    };
+    const [orgPart, approvalBucketCount] = await Promise.all([
+      moduleReadCache.getOrLoad(
+        orgPartKey,
+        () => loadDashboardTaskPart(taskWhere),
+        { route: '/api/dashboard', orgId: req.user!.organizationId },
+        DASHBOARD_CACHE_TTL,
+      ),
+      // Approval Bucket Count — single owner: ApprovalCountProvider
+      countPendingApprovalBucket(userId, req.user!.organizationId),
+    ]);
 
     const result = {
-      myTasks,
+      myTasks: orgPart.myTasks,
       approvalBucketCount,
-      overdueTasks,
-      taskCounts,
+      overdueTasks: orgPart.overdueTasks,
+      overdueCount: orgPart.overdueCount,
+      taskCounts: orgPart.taskCounts,
     };
 
     cache.set(cacheKey, result, DASHBOARD_CACHE_TTL);
