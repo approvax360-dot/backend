@@ -86,6 +86,7 @@ import { ensureLoadTestUsers } from './services/loadTestUsers';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
+import { ensureSnagDailyCounts, refreshSnagDailyCounts } from './services/snagDailyCounts';
 import { reconcilePendingAwardClaims } from './services/momentumAwardService';
 
 const app = express();
@@ -720,6 +721,19 @@ cron.schedule('15 0 * * *', async () => {
 });
 
 registerCalendarSyncCrons();
+
+// Snag points per user for the morning mail — refreshed nightly at 21:00 UTC (02:30 IST).
+cron.schedule('0 21 * * *', async () => {
+  try {
+    const res = await refreshSnagDailyCounts();
+    console.log(`[Cron] Snag counts refreshed — ${res.users} user(s) with snag points`);
+  } catch (error) {
+    console.error('[Cron] Snag counts refresh error:', error);
+  }
+}, {
+  timezone: 'UTC'
+});
+void ensureSnagDailyCounts().catch((err) => console.error('[SnagCounts] Initial fill failed', err));
 
 // Mail packages: seed default Morning package, then check every minute whether a package is due.
 void seedMorningMailPackages()
