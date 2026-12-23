@@ -44,6 +44,11 @@ import { approvalAttentionProvider } from '../information/providers/approval/App
 import { invalidateTaskListCachesForOrg } from '../information/providers/task/taskListCache';
 import { waitingOnCacheKey } from '../information/providers/task/taskReadCache';
 import { buildCacheKey, moduleReadCache, SHORT_TTL_MS, TAB_NS } from '../information/cache/tabCache';
+import {
+  taskDetailFullLoader,
+  taskDetailOverviewLoader,
+  taskListRowLoader,
+} from '../information/cache/taskRowLoader';
 import { buildOrgWaitingOnItems, buildWaitingOnItems } from '../services/waitingOnService';
 import { resolveViewScope } from '../utils/viewScope';
 import {
@@ -657,223 +662,23 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
 
     const whereWithValidCreator = await buildTaskListWhere(req);
 
-    // Get total count for pagination
-    const totalCount = await prisma.task.count({
-      where: whereWithValidCreator,
-    });
+    // Per-user part: which task ids this user may see (cheap, id-only, index-ordered).
+    // Heavy rows come from the shared cross-user loader, so overlapping lists cost one batched query.
+    const [totalCount, idRows] = await Promise.all([
+      prisma.task.count({ where: whereWithValidCreator }),
+      prisma.task.findMany({
+        where: whereWithValidCreator,
+        skip,
+        take: pageSizeNum,
+        select: { id: true },
+        orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
+      }),
+    ]);
 
-    // Fetch tasks with pagination - use select to exclude subtasksReviewedAt (stored as string in MongoDB)
-    const tasks = await prisma.task.findMany({
-      where: whereWithValidCreator,
-      skip,
-      take: pageSizeNum,
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        creatorId: true,
-        assigneeId: true,
-        assigneeType: true,
-        departmentId: true,
-        projectId: true,
-        folderId: true,
-        amount: true,
-        approvalType: true,
-        approvalTemplateId: true,
-        status: true,
-        statusId: true,
-        priority: true,
-        flagId: true,
-        requiresResubmission: true,
-        rejectionReason: true,
-        subtasksReviewed: true,
-        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
-        subtasksReviewedBy: true,
-        startDate: true,
-        dueDate: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        nextRecurrenceDate: true,
-        parentTaskId: true,
-        recurrenceActive: true,
-        reminderType: true,
-        reminderFrequency: true,
-        reminderRule: true,
-        reminderStartDate: true,
-        reminderEndDate: true,
-        nextReminderDate: true,
-        lastReminderSentAt: true,
-        reminderAcknowledgedAt: true,
-        reminderCount: true,
-        sourceDocumentId: true,
-        sourceAgendaItemId: true,
-        duplicatedFromTaskId: true,
-        createdAt: true,
-        updatedAt: true,
-        creator: { select: { id: true, name: true, email: true } },
-        assignee: { 
-          select: { 
-            id: true, 
-            name: true, 
-            email: true,
-            department: { select: { id: true, name: true } }
-          } 
-        },
-        department: true,
-        flag: { select: { id: true, name: true, color: true } },
-        project: { select: { id: true, name: true, color: true } },
-        folder: { select: { id: true, name: true, color: true } },
-        approvers: {
-          select: {
-            id: true,
-            levelOrder: true,
-            status: true,
-            approver: { select: { id: true, name: true, email: true } },
-          },
-        },
-        subtasks: {
-          select: {
-            id: true,
-            title: true,
-            description: true,
-            status: true,
-            startDate: true,
-            dueDate: true,
-            completedAt: true,
-            priority: true,
-            estimatedHours: true,
-            orderIndex: true,
-            updatedAt: true,
-            createdAt: true,
-            assignee: {
-              select: { 
-                id: true, 
-                name: true, 
-                email: true,
-                departmentId: true,
-                department: { select: { id: true, name: true } }
-              }
-            },
-            createdBy: {
-              select: { id: true, name: true, email: true }
-            },
-            comments: {
-              select: {
-                id: true,
-                content: true,
-                createdAt: true,
-                user: { select: { id: true, name: true, email: true } }
-              },
-              orderBy: { createdAt: 'desc' },
-              take: 1
-            },
-            _count: {
-              select: { comments: true }
-            }
-          },
-          orderBy: { orderIndex: 'asc' }
-        },
-        _count: {
-          select: {
-            approvers: true,
-            comments: true,
-            childTasks: true,
-            subtasks: true,
-          },
-        },
-      },
-      orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
-    });
+    const rows = await taskListRowLoader.loadMany(idRows.map((r) => r.id));
 
-    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
-    const allTaskIds = tasks.map(t => t.id);
-    let subtasksReviewedAtMap = new Map<string, string | null>();
-    if (allTaskIds.length > 0) {
-      try {
-        const reviewData: any = await prisma.$runCommandRaw({
-          find: 'tasks',
-          filter: { _id: { $in: allTaskIds } },
-          projection: { _id: 1, subtasksReviewedAt: 1 }
-        });
-        (reviewData.cursor?.firstBatch || []).forEach((r: any) => {
-          let parsed: string | null = null;
-          if (r.subtasksReviewedAt) {
-            try {
-              const val = r.subtasksReviewedAt;
-              if (typeof val === 'string') {
-                parsed = new Date(val).toISOString();
-              } else if (val.$date) {
-                parsed = typeof val.$date === 'string'
-                  ? new Date(val.$date).toISOString()
-                  : new Date(parseInt(val.$date.$numberLong)).toISOString();
-              } else if (val instanceof Date) {
-                parsed = val.toISOString();
-              }
-            } catch (e) {
-              console.warn(`[getTasks] Failed to parse subtasksReviewedAt for task ${r._id}:`, e);
-            }
-          }
-          subtasksReviewedAtMap.set(r._id, parsed);
-        });
-      } catch (mongoError: any) {
-        console.error(`[getTasks] MongoDB subtasksReviewedAt query failed:`, mongoError);
-        // Continue without subtasksReviewedAt if query fails
-      }
-    }
-
-    // Merge subtasksReviewedAt into tasks
-    const filteredTasks = tasks.map((task: any) => {
-      const subtasksReviewedAt = subtasksReviewedAtMap.get(task.id) || null;
-      return {
-        ...task,
-        subtasksReviewedAt: subtasksReviewedAt,
-      };
-    });
-
-    // Fetch ONLY the latest comment per task (DATA_ACCESS_STANDARDS §6 — never
-    // "fetch all to pick one"). `distinct: ['taskId']` + `orderBy desc` returns
-    // the single newest comment for each task instead of every comment on the page.
-    const taskIds = filteredTasks.map(t => t.id);
-    const latestComments = taskIds.length > 0 ? await prisma.comment.findMany({
-      where: {
-        taskId: { in: taskIds },
-      },
-      distinct: ['taskId'],
-      include: {
-        user: { select: { id: true, name: true, email: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    }) : [];
-
-    // Each row is already the latest comment for its task.
-    const latestCommentsMap = new Map<string, typeof latestComments[0]>();
-    latestComments.forEach(comment => {
-      latestCommentsMap.set(comment.taskId, comment);
-    });
-
-    // OPTIMIZATION: Batch fetch all pending approvers and count in JavaScript
-    // (MongoDB/Prisma groupBy may not work, so we fetch all and count)
-    const allPendingApprovers = taskIds.length > 0 ? await prisma.taskApprover.findMany({
-      where: {
-        taskId: { in: taskIds },
-        status: 'pending',
-      },
-      select: {
-        taskId: true,
-      },
-    }) : [];
-
-    // Create a map for quick lookup - count pending approvers per task
-    const pendingApproversMap = new Map<string, number>();
-    allPendingApprovers.forEach(approver => {
-      const currentCount = pendingApproversMap.get(approver.taskId) || 0;
-      pendingApproversMap.set(approver.taskId, currentCount + 1);
-    });
-
-    // Map tasks with pre-fetched data (no more N+1 queries!)
-    const tasksWithCounts = filteredTasks.map((task) => {
-      const latestComment = latestCommentsMap.get(task.id);
-      const pendingApproversCount = pendingApproversMap.get(task.id) || 0;
+    const tasksWithCounts = rows.map((row) => {
+      const { latestComment, pendingApproversCount, ...task } = row;
       
       return {
         ...task,
@@ -940,101 +745,10 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
     // legacy consumers (TaskDetail, TaskEdit, subtask pages).
     const overviewOnly = req.query.view === 'overview';
 
-    // These three are the only unbounded includes; everything else is bounded.
-    const heavyIncludes = overviewOnly
-      ? {}
-      : {
-          comments: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'desc' as const },
-          },
-          attachments: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'desc' as const },
-          },
-          checklistItems: {
-            include: {
-              user: { select: { id: true, name: true, email: true } },
-            },
-            orderBy: { createdAt: 'asc' as const },
-          },
-        };
-
-    // Fetch task with select to exclude subtasksReviewedAt (stored as string in MongoDB)
-    const task = await prisma.task.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        creatorId: true,
-        assigneeId: true,
-        assigneeType: true,
-        departmentId: true,
-        projectId: true,
-        folderId: true,
-        amount: true,
-        approvalType: true,
-        approvalTemplateId: true,
-        status: true,
-        statusId: true,
-        priority: true,
-        flagId: true,
-        requiresResubmission: true,
-        rejectionReason: true,
-        subtasksReviewed: true,
-        // subtasksReviewedAt: excluded - will fetch via raw MongoDB
-        subtasksReviewedBy: true,
-        startDate: true,
-        dueDate: true,
-        recurrenceType: true,
-        recurrenceRule: true,
-        nextRecurrenceDate: true,
-        parentTaskId: true,
-        recurrenceActive: true,
-        reminderType: true,
-        reminderFrequency: true,
-        reminderRule: true,
-        reminderStartDate: true,
-        reminderEndDate: true,
-        nextReminderDate: true,
-        lastReminderSentAt: true,
-        reminderAcknowledgedAt: true,
-        reminderCount: true,
-        sourceDocumentId: true,
-        sourceAgendaItemId: true,
-        duplicatedFromTaskId: true,
-        createdAt: true,
-        updatedAt: true,
-        creator: { select: { id: true, name: true, email: true, organizationId: true } },
-        assignee: { select: { id: true, name: true, email: true, organizationId: true } },
-        department: { select: { id: true, name: true, organizationId: true } },
-        project: { select: { id: true, name: true, color: true, organizationId: true } },
-        folder: { select: { id: true, name: true, color: true } },
-        approvalTemplate: { include: { stages: { orderBy: { levelOrder: 'asc' } } } },
-        nodes: {
-          include: {
-            fromUser: { select: { id: true, name: true, email: true } },
-            toUser: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { forwardedAt: 'asc' },
-        },
-        approvers: {
-          include: {
-            approver: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { levelOrder: 'asc' },
-        },
-        // Cheap aggregate so the detail screen can show a subtask badge without
-        // loading the (potentially large) subtask tree up front.
-        _count: { select: { subtasks: true } },
-        ...heavyIncludes,
-      },
-    });
+    // Shared across users (batched + short-lived cache); access is still checked per caller below.
+    const loader = overviewOnly ? taskDetailOverviewLoader : taskDetailFullLoader;
+    const cached = await loader.load(id);
+    const task = cached ? { ...cached } : null;
 
     if (!task) {
       res.status(404).json({ error: 'Task not found' });
@@ -1065,36 +779,7 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
       return;
     }
 
-    // Fetch subtasksReviewedAt via raw MongoDB (may be ISODate, string, or Extended JSON)
-    let subtasksReviewedAt: string | null = null;
-    try {
-      const reviewData: any = await prisma.$runCommandRaw({
-        find: 'tasks',
-        filter: { _id: id },
-        projection: { _id: 1, subtasksReviewedAt: 1 }
-      });
-      const reviewResult = reviewData.cursor?.firstBatch?.[0];
-      if (reviewResult?.subtasksReviewedAt) {
-        try {
-          const val = reviewResult.subtasksReviewedAt;
-          if (typeof val === 'string') {
-            subtasksReviewedAt = new Date(val).toISOString();
-          } else if (val.$date) {
-            // MongoDB Extended JSON: { $date: "..." } or { $date: { $numberLong: "..." } }
-            subtasksReviewedAt = typeof val.$date === 'string'
-              ? new Date(val.$date).toISOString()
-              : new Date(parseInt(val.$date.$numberLong)).toISOString();
-          } else if (val instanceof Date) {
-            subtasksReviewedAt = val.toISOString();
-          }
-        } catch (e) {
-          console.warn(`[getTaskById] Failed to parse subtasksReviewedAt for task ${id}:`, e);
-        }
-      }
-    } catch (mongoError: any) {
-      console.error(`[getTaskById] MongoDB subtasksReviewedAt query failed:`, mongoError);
-      // Continue without subtasksReviewedAt if query fails
-    }
+    const subtasksReviewedAt: string | null = taskWithIncludes.subtasksReviewedAt ?? null;
 
     // Resolve subtasksReviewedByUser via raw MongoDB (workaround for Prisma 6.19.2 bug)
     let subtasksReviewedByUser = null;

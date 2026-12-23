@@ -1,7 +1,22 @@
 import type { NextFunction, Response } from 'express';
 import type { AuthRequest } from './auth';
 import { sseService, SseEventType } from '../services/sseService';
-import { invalidateServerCachesForWrite } from '../information/cache/tabCache';
+import {
+  handleWrite,
+  isFanoutPath,
+  resolveAudience,
+  type Audience,
+} from '../information/cache/writeFanout';
+
+const ID_SEGMENT = /\/([0-9a-fA-F-]{24,36})(?=\/|$)/;
+
+/** Id of the record a write created, from common response shapes. */
+function createdIdFrom(body: unknown): string | undefined {
+  if (!body || typeof body !== 'object') return undefined;
+  const b = body as Record<string, any>;
+  const id = b.id ?? b.task?.id ?? b.item?.id ?? b.data?.id ?? b.snag?.id;
+  return typeof id === 'string' ? id : undefined;
+}
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -58,17 +73,54 @@ export function sseEventMiddleware(
     return;
   }
 
+  const method = req.method.toUpperCase();
+  const urlId = ID_SEGMENT.exec(rawPath)?.[1];
+  const fanout = isFanoutPath(rawPath);
+
+  // A delete removes the rows that say who the record concerned — look them up first.
+  let preResolved: Promise<Audience> | undefined;
+  if (fanout && method === 'DELETE' && urlId) {
+    preResolved = resolveAudience(rawPath, urlId);
+  }
+
+  let responseBody: unknown;
+  if (fanout && method === 'POST') {
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      responseBody = body;
+      return originalJson(body);
+    }) as typeof res.json;
+  }
+
   res.on('finish', () => {
     if (res.statusCode < 200 || res.statusCode >= 300) return;
     const actorId = req.user?.userId || req.user?.id;
     const orgId = req.user?.organizationId || req.organizationId;
     if (!actorId) return;
 
-    invalidateServerCachesForWrite(rawPath, orgId, actorId);
-
-    const method = req.method.toUpperCase();
     const clientSource =
       req.headers['x-client-source'] === 'mobile-app' ? 'mobile' : 'web';
+
+    handleWrite({
+      path: rawPath,
+      method,
+      orgId,
+      actorId,
+      entityId: urlId,
+      createdId: createdIdFrom(responseBody),
+      preResolved,
+      meta: { source: clientSource },
+    });
+    // Task / subtask / approval writes are announced by writeFanout
+    // (targeted first, the rest of the org later in one batch).
+    if (
+      rawPath.startsWith('/api/tasks') ||
+      rawPath.startsWith('/api/subtasks') ||
+      rawPath.startsWith('/api/approvals')
+    ) {
+      return;
+    }
+
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const rawTitle =
       typeof rawBody.title === 'string'
@@ -183,56 +235,6 @@ export function sseEventMiddleware(
         emitOrg('badge.updated', 'badge');
       }
       return;
-    }
-
-    // 9. Approvals
-    if (rawPath.startsWith('/api/approvals')) {
-      const entityId = extractEntityId(rawPath, '/api/approvals');
-      emitOrg('approval.updated', 'approval', entityId);
-      emitOrg('badge.updated', 'badge');
-      emitOrg('dashboard.refresh', 'dashboard');
-      return;
-    }
-
-    // 10. Tasks, Subtasks, Checklists
-    if (
-      rawPath.startsWith('/api/tasks') ||
-      rawPath.startsWith('/api/subtasks')
-    ) {
-      const prefix = rawPath.startsWith('/api/tasks')
-        ? '/api/tasks'
-        : '/api/subtasks';
-      const entityId = extractEntityId(rawPath, prefix);
-
-      if (rawPath.includes('/comments')) {
-        emitOrg('task.commented', 'task', entityId);
-        return;
-      }
-
-      if (
-        rawPath.includes('/approve') ||
-        rawPath.includes('/reject') ||
-        rawPath.includes('/resubmit') ||
-        rawPath.includes('/complete') ||
-        rawPath.includes('/forward') ||
-        rawPath.includes('/due-date')
-      ) {
-        emitOrg('approval.updated', 'approval', entityId);
-        emitOrg('task.updated', 'task', entityId);
-        emitOrg('badge.updated', 'badge');
-        emitOrg('dashboard.refresh', 'dashboard');
-        return;
-      }
-
-      if (method === 'POST' && !entityId) {
-        emitOrg('task.created', 'task');
-      } else if (method === 'DELETE') {
-        emitOrg('task.deleted', 'task', entityId);
-      } else {
-        emitOrg('task.updated', 'task', entityId);
-      }
-      emitOrg('badge.updated', 'badge');
-      emitOrg('dashboard.refresh', 'dashboard');
     }
   });
 
