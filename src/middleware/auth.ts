@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../database';
 import { verifyAuthToken } from '../utils/jwt';
 import { parseOrgSessionPolicies } from '../utils/orgSessionSettings';
+import { isLoadTestEmail, loadTestWriteViolation } from '../services/loadTestUsers';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -110,6 +111,14 @@ export const authenticate = async (
 
     if (user.organizationId) {
       req.organizationId = user.organizationId;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && isLoadTestEmail(user.email)) {
+      const violation = await loadTestWriteViolation(req.method, req.originalUrl, user.id, req.body);
+      if (violation) {
+        res.status(403).json({ error: violation, code: 'LOADTEST_SANDBOX' });
+        return;
+      }
     }
 
     next();

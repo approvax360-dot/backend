@@ -82,6 +82,7 @@ import { processReminders } from './services/reminderService';
 import { prewarmCache as prewarmElevenLabsCache } from './services/elevenLabsService';
 import { moduleReadCache } from './information/cache/tabCache';
 import { startLookupWarmAndIdleKeepAlive } from './services/lookupWarmService';
+import { ensureLoadTestUsers } from './services/loadTestUsers';
 import { computeDailySnapshots } from './jobs/snapshotJob';
 import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
@@ -834,6 +835,10 @@ const startServer = async () => {
       // Phase 2: boot-warm slim users/projects/depts + idle Mongo ping/re-warm.
       void startLookupWarmAndIdleKeepAlive().catch((err: any) => {
         console.warn('[lookup-warm] start failed:', err?.message || err);
+      });
+
+      void ensureLoadTestUsers().catch((err: any) => {
+        console.warn('[load-test-users] seed failed:', err?.message || err);
       });
 
       // Warm frequently used ERNE TTS responses in background.

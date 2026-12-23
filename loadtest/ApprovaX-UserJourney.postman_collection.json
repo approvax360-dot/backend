@@ -1,0 +1,316 @@
+{
+  "info": {
+    "name": "ApprovaX - User Journey Load Test",
+    "description": "Replays a real user's session: login -> tasks -> task detail -> approval bucket -> resubmission / waiting on -> notifications -> snagger.\n\nFolders 1-7 are READ-ONLY on existing data (safe on testing and prod).\nFolder 8 writes ONLY to tasks it creates in the same run (titled \"[load-test] ...\", assigned to the virtual user): create N -> read -> edit each -> read -> delete in batches. The backend also enforces this for load-test accounts (403 LOADTEST_SANDBOX on anything else).\n\nVariables: baseUrl (with /api), tasksPerUser (default 15 -> 100 users = 1500 test tasks), deleteBatchSize, deleteBatchPauseMs.\nData file: loadtest/users.csv (email,password).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3001/api" },
+    { "key": "tasksPerUser", "value": "15" },
+    { "key": "deleteBatchSize", "value": "5" },
+    { "key": "deleteBatchPauseMs", "value": "1500" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "pm.test(pm.info.requestName + ' -> 2xx', () => pm.expect(pm.response.code).to.be.within(200, 299));",
+          "pm.test(pm.info.requestName + ' < 2000ms', () => pm.expect(pm.response.responseTime).to.be.below(2000));"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Login & app shell",
+      "item": [
+        {
+          "name": "Login",
+          "auth": { "type": "noauth" },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "pm.variables.set('token', body.token);",
+                  "pm.variables.set('userId', body.user && body.user.id);",
+                  "// fresh per-iteration state for the test-task lifecycle",
+                  "pm.variables.set('ltCreated', '[]');",
+                  "pm.variables.set('ltEditIdx', 0);",
+                  "pm.variables.set('ltDelIdx', 0);",
+                  "pm.variables.set('ltTaskId', '');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\"\n}" },
+            "url": "{{baseUrl}}/auth/login"
+          }
+        },
+        { "name": "Verify session", "request": { "method": "GET", "url": "{{baseUrl}}/auth/verify" } },
+        { "name": "Organization (current)", "request": { "method": "GET", "url": "{{baseUrl}}/organizations/current" } },
+        { "name": "Organization features", "request": { "method": "GET", "url": "{{baseUrl}}/organizations/features" } },
+        { "name": "Live events ticket", "request": { "method": "POST", "url": "{{baseUrl}}/events/ticket" } },
+        { "name": "Active broadcasts", "request": { "method": "GET", "url": "{{baseUrl}}/broadcasts/active" } },
+        { "name": "Unread notifications count", "request": { "method": "GET", "url": "{{baseUrl}}/notifications/unread" } },
+        { "name": "Approvals badge count", "request": { "method": "GET", "url": "{{baseUrl}}/approvals/count" } },
+        { "name": "Task badge counts", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/counts" } }
+      ]
+    },
+    {
+      "name": "2. Tasks workspace (read-only)",
+      "item": [
+        { "name": "Focus tiles", "request": { "method": "GET", "url": "{{baseUrl}}/workspace/focus" } },
+        {
+          "name": "Task list page 1",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const items = body.items || body.tasks || [];",
+                  "pm.variables.set('taskId', items.length ? items[0].id : '');"
+                ]
+              }
+            }
+          ],
+          "request": { "method": "GET", "url": "{{baseUrl}}/tasks/summary?page=1&pageSize=50" }
+        },
+        { "name": "Task list page 2", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/summary?page=2&pageSize=50" } },
+        { "name": "Task list (full rows)", "request": { "method": "GET", "url": "{{baseUrl}}/tasks?page=1&pageSize=50" } },
+        { "name": "Projects (sidebar)", "request": { "method": "GET", "url": "{{baseUrl}}/projects" } },
+        { "name": "Flags (toolbar)", "request": { "method": "GET", "url": "{{baseUrl}}/settings/flags" } }
+      ]
+    },
+    {
+      "name": "3. Open a visible task (read-only)",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (!pm.variables.get('taskId')) pm.execution.skipRequest();"
+            ]
+          }
+        }
+      ],
+      "item": [
+        { "name": "Task overview", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}?view=overview" } },
+        { "name": "Task workspace", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/workspace" } },
+        { "name": "Task timeline", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/timeline" } },
+        { "name": "Task approvers", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/approvers" } },
+        { "name": "Task attachments", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/attachments" } },
+        { "name": "Task checklist", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/checklist" } },
+        { "name": "Task subtasks", "request": { "method": "GET", "url": "{{baseUrl}}/subtasks/tasks/{{taskId}}/subtasks" } },
+        { "name": "Due-date change requests", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{taskId}}/due-date-change-requests" } }
+      ]
+    },
+    {
+      "name": "4. Approval bucket (read-only)",
+      "item": [
+        { "name": "Pending approvals", "request": { "method": "GET", "url": "{{baseUrl}}/approvals/pending?limit=20" } },
+        { "name": "Approval history", "request": { "method": "GET", "url": "{{baseUrl}}/approvals/history?limit=20" } },
+        { "name": "Users (pickers)", "request": { "method": "GET", "url": "{{baseUrl}}/users" } }
+      ]
+    },
+    {
+      "name": "5. Resubmission, Waiting on, Subtasks (read-only)",
+      "item": [
+        { "name": "Resubmission bucket", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/resubmission" } },
+        { "name": "Waiting on", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/waiting-on" } },
+        { "name": "Subtasks pending my review", "request": { "method": "GET", "url": "{{baseUrl}}/subtasks/pending-review" } },
+        { "name": "My subtasks", "request": { "method": "GET", "url": "{{baseUrl}}/subtasks/my-subtasks" } }
+      ]
+    },
+    {
+      "name": "6. Notifications & dashboard (read-only)",
+      "item": [
+        { "name": "Notifications list", "request": { "method": "GET", "url": "{{baseUrl}}/notifications" } },
+        { "name": "Dashboard", "request": { "method": "GET", "url": "{{baseUrl}}/dashboard" } }
+      ]
+    },
+    {
+      "name": "7. Snagger (read-only)",
+      "item": [
+        {
+          "name": "Snag projects",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const list = Array.isArray(body) ? body : (body.projects || body.items || []);",
+                  "const first = list[0];",
+                  "pm.variables.set('snagProjectId', first ? (first.id || (first.project && first.project.id) || '') : '');"
+                ]
+              }
+            }
+          ],
+          "request": { "method": "GET", "url": "{{baseUrl}}/snag/projects" }
+        },
+        { "name": "Snag eligible projects", "request": { "method": "GET", "url": "{{baseUrl}}/snag/eligible-projects" } },
+        {
+          "name": "Snag project (lite, counts first)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": { "type": "text/javascript", "exec": ["if (!pm.variables.get('snagProjectId')) pm.execution.skipRequest();"] }
+            }
+          ],
+          "request": { "method": "GET", "url": "{{baseUrl}}/snag/projects/{{snagProjectId}}?lite=1" }
+        }
+      ]
+    },
+    {
+      "name": "8. Test-task lifecycle (writes ONLY on own [load-test] tasks)",
+      "item": [
+        {
+          "name": "Create test task",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "pm.variables.set('ltSeq', ids.length + 1);",
+                  "pm.variables.set('ltDue', new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "if (pm.response.code === 201) {",
+                  "  ids.push(pm.response.json().id);",
+                  "  pm.variables.set('ltCreated', JSON.stringify(ids));",
+                  "}",
+                  "const target = Number(pm.variables.get('tasksPerUser') || 15);",
+                  "if (pm.response.code === 201 && ids.length < target) pm.execution.setNextRequest('Create test task');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"[load-test] {{userId}} #{{ltSeq}} {{$timestamp}}\",\n  \"description\": \"Created by load test\",\n  \"approvalType\": \"none\",\n  \"assigneeId\": \"{{userId}}\",\n  \"assigneeType\": \"user\",\n  \"dueDate\": \"{{ltDue}}\"\n}"
+            },
+            "url": "{{baseUrl}}/tasks"
+          }
+        },
+        { "name": "Read my test tasks", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/summary?page=1&pageSize=50&search=%5Bload-test%5D" } },
+        {
+          "name": "Edit test task",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// only ids this virtual user created in this run",
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "const i = Number(pm.variables.get('ltEditIdx') || 0);",
+                  "if (i >= ids.length) {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.variables.set('ltTaskId', ids[i]);",
+                  "  pm.variables.set('ltEditIdx', i + 1);",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "if (Number(pm.variables.get('ltEditIdx') || 0) < ids.length) pm.execution.setNextRequest('Edit test task');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"[load-test] edited {{ltTaskId}}\",\n  \"description\": \"Edited by load test at {{$isoTimestamp}}\"\n}"
+            },
+            "url": "{{baseUrl}}/tasks/{{ltTaskId}}"
+          }
+        },
+        {
+          "name": "Read edited test task",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": { "type": "text/javascript", "exec": ["if (!pm.variables.get('ltTaskId')) pm.execution.skipRequest();"] }
+            }
+          ],
+          "request": { "method": "GET", "url": "{{baseUrl}}/tasks/{{ltTaskId}}?view=overview" }
+        },
+        { "name": "Read my test tasks again", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/summary?page=1&pageSize=50&search=%5Bload-test%5D" } },
+        {
+          "name": "Delete test tasks (batched)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// only ids this virtual user created in this run; pause between batches like a person working through a list",
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "const i = Number(pm.variables.get('ltDelIdx') || 0);",
+                  "if (i >= ids.length) {",
+                  "  pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.variables.set('ltTaskId', ids[i]);",
+                  "  pm.variables.set('ltDelIdx', i + 1);",
+                  "  const batch = Number(pm.variables.get('deleteBatchSize') || 5);",
+                  "  const pause = Number(pm.variables.get('deleteBatchPauseMs') || 1500);",
+                  "  if (i > 0 && i % batch === 0) setTimeout(() => {}, pause);",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const ids = JSON.parse(pm.variables.get('ltCreated') || '[]');",
+                  "if (Number(pm.variables.get('ltDelIdx') || 0) < ids.length) pm.execution.setNextRequest('Delete test tasks (batched)');"
+                ]
+              }
+            }
+          ],
+          "request": { "method": "DELETE", "url": "{{baseUrl}}/tasks/{{ltTaskId}}" }
+        },
+        { "name": "Task list after cleanup", "request": { "method": "GET", "url": "{{baseUrl}}/tasks/summary?page=1&pageSize=50" } }
+      ]
+    }
+  ]
+}
