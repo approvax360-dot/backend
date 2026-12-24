@@ -23,30 +23,67 @@ const APPROVER_LEVELS_SELECT = {
   select: { levelOrder: true, status: true, actionAt: true },
 };
 
+const byCreatedAtDesc = (
+  a: { createdAt?: Date | null } | null | undefined,
+  b: { createdAt?: Date | null } | null | undefined,
+) => (b?.createdAt?.getTime() ?? 0) - (a?.createdAt?.getTime() ?? 0);
+
 export class TaskApproverRepository {
-  private baseWhere(ctx: AuthorizedContext, scope: ApprovalScope): Record<string, unknown> {
+  /**
+   * Prisma runs a `task: { is }` filter (and a task-relation orderBy) as a $lookup over every
+   * approver row, so the task side is resolved to ids up front and matched with `taskId in`.
+   */
+  private async scopedWhere(
+    ctx: AuthorizedContext,
+    scope: ApprovalScope,
+    status: unknown,
+  ): Promise<Record<string, unknown>> {
     const orgScope = tenantScopeFor('approval', ctx);
     const taskFilter: Record<string, unknown> = {
       status: { in: ['pending_approval', 'completed'] },
     };
     const orgId = scope === 'all' ? allScopeOrgId(ctx) ?? orgScope.organizationId : orgScope.organizationId;
     if (orgId) taskFilter.organizationId = orgId;
-    return {
+
+    const approverWhere: Record<string, unknown> = {
       ...(scope === 'me' ? { approverUserId: ctx.userId, ...orgScope } : {}),
-      task: { is: taskFilter },
+      ...(status !== undefined ? { status } : {}),
     };
+
+    let taskIds: string[];
+    if (scope === 'me' || status === 'pending') {
+      const rows = await prisma.taskApprover.findMany({
+        where: approverWhere as any,
+        select: { taskId: true },
+      });
+      const candidates = [...new Set(rows.map((r) => r.taskId))];
+      taskIds = candidates.length
+        ? (
+            await prisma.task.findMany({
+              where: { ...taskFilter, id: { in: candidates } } as any,
+              select: { id: true },
+            })
+          ).map((t) => t.id)
+        : [];
+    } else {
+      taskIds = (
+        await prisma.task.findMany({ where: taskFilter as any, select: { id: true } })
+      ).map((t) => t.id);
+    }
+    return { ...approverWhere, taskId: { in: taskIds } };
   }
 
   async findForUser(
     ctx: AuthorizedContext,
     options: { pendingOnly: boolean; scope?: ApprovalScope },
   ) {
-    const where = this.baseWhere(ctx, options.scope ?? 'me');
-    if (options.pendingOnly) {
-      where.status = 'pending';
-    }
+    const where = await this.scopedWhere(
+      ctx,
+      options.scope ?? 'me',
+      options.pendingOnly ? 'pending' : undefined,
+    );
 
-    return prisma.taskApprover.findMany({
+    const rows = await prisma.taskApprover.findMany({
       where: where as any,
       include: {
         task: {
@@ -57,8 +94,8 @@ export class TaskApproverRepository {
         },
         approver: { select: { id: true, name: true, email: true } },
       },
-      orderBy: { task: { createdAt: 'desc' } },
     });
+    return rows.sort((a, b) => byCreatedAtDesc(a.task, b.task));
   }
 
   async findHistoryForUser(
@@ -66,12 +103,11 @@ export class TaskApproverRepository {
     statusFilter: string | undefined,
     scope: ApprovalScope = 'me',
   ) {
-    const where = this.baseWhere(ctx, scope);
-    if (statusFilter && statusFilter !== 'all') {
-      where.status = statusFilter;
-    } else {
-      where.status = { not: 'pending' };
-    }
+    const where = await this.scopedWhere(
+      ctx,
+      scope,
+      statusFilter && statusFilter !== 'all' ? statusFilter : { not: 'pending' },
+    );
 
     return prisma.taskApprover.findMany({
       where: where as any,
@@ -90,36 +126,65 @@ export class TaskApproverRepository {
 }
 
 export class DocumentApproverRepository {
-  private baseWhere(
+  /** Same id-first resolution as task approvals; `document.project` is resolved to project ids. */
+  private async scopedWhere(
     ctx: AuthorizedContext,
     scope: ApprovalScope,
     statuses: string[],
-  ): Record<string, unknown> {
-    const docOrg = documentApprovalOrgFilter(ctx);
-    const documentFilter: Record<string, unknown> = {
-      status: { in: statuses },
-    };
-    if (docOrg.document && typeof docOrg.document === 'object') {
-      Object.assign(documentFilter, docOrg.document);
+    status: unknown,
+  ): Promise<Record<string, unknown>> {
+    const docOrg = documentApprovalOrgFilter(ctx) as { document?: { project?: { organizationId?: string } } };
+    const orgId = (scope === 'all' ? allScopeOrgId(ctx) : undefined) ?? docOrg.document?.project?.organizationId;
+
+    const documentFilter: Record<string, unknown> = { status: { in: statuses } };
+    if (orgId) {
+      const projects = await prisma.project.findMany({
+        where: { organizationId: orgId },
+        select: { id: true },
+      });
+      documentFilter.projectId = { in: projects.map((p) => p.id) };
     }
-    const orgId = scope === 'all' ? allScopeOrgId(ctx) : undefined;
-    if (orgId) documentFilter.project = { organizationId: orgId };
-    return {
+
+    const approverWhere: Record<string, unknown> = {
       ...(scope === 'me' ? { approverUserId: ctx.userId } : {}),
-      document: documentFilter,
+      ...(status !== undefined ? { status } : {}),
     };
+
+    let documentIds: string[];
+    if (scope === 'me' || status === 'pending') {
+      const rows = await prisma.documentApprover.findMany({
+        where: approverWhere as any,
+        select: { documentId: true },
+      });
+      const candidates = [...new Set(rows.map((r) => r.documentId))];
+      documentIds = candidates.length
+        ? (
+            await prisma.document.findMany({
+              where: { ...documentFilter, id: { in: candidates } } as any,
+              select: { id: true },
+            })
+          ).map((d) => d.id)
+        : [];
+    } else {
+      documentIds = (
+        await prisma.document.findMany({ where: documentFilter as any, select: { id: true } })
+      ).map((d) => d.id);
+    }
+    return { ...approverWhere, documentId: { in: documentIds } };
   }
 
   async findForUser(
     ctx: AuthorizedContext,
     options: { pendingOnly: boolean; scope?: ApprovalScope },
   ) {
-    const where = this.baseWhere(ctx, options.scope ?? 'me', ['submitted', 'changes_requested']);
-    if (options.pendingOnly) {
-      where.status = 'pending';
-    }
+    const where = await this.scopedWhere(
+      ctx,
+      options.scope ?? 'me',
+      ['submitted', 'changes_requested'],
+      options.pendingOnly ? 'pending' : undefined,
+    );
 
-    return prisma.documentApprover.findMany({
+    const rows = await prisma.documentApprover.findMany({
       where: where as any,
       include: {
         document: {
@@ -130,8 +195,8 @@ export class DocumentApproverRepository {
         },
         approver: { select: { id: true, name: true, email: true } },
       },
-      orderBy: { document: { createdAt: 'desc' } },
     });
+    return rows.sort((a, b) => byCreatedAtDesc(a.document, b.document));
   }
 
   async findHistoryForUser(
@@ -139,12 +204,12 @@ export class DocumentApproverRepository {
     statusFilter: string | undefined,
     scope: ApprovalScope = 'me',
   ) {
-    const where = this.baseWhere(ctx, scope, ['submitted', 'changes_requested', 'approved', 'rejected']);
-    if (statusFilter && statusFilter !== 'all') {
-      where.status = statusFilter;
-    } else {
-      where.status = { not: 'pending' };
-    }
+    const where = await this.scopedWhere(
+      ctx,
+      scope,
+      ['submitted', 'changes_requested', 'approved', 'rejected'],
+      statusFilter && statusFilter !== 'all' ? statusFilter : { not: 'pending' },
+    );
 
     return prisma.documentApprover.findMany({
       where: where as any,

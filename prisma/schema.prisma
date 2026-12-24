@@ -670,6 +670,7 @@ model TaskApprover {
   @@index([organizationId, approverUserId, status])
   @@index([taskId])
   @@index([approverUserId, status])
+  @@index([status, taskId])
   @@map("task_approvers")
 }
 
@@ -1452,6 +1453,7 @@ model DocumentApprover {
 
   @@index([documentId])
   @@index([approverUserId, status])
+  @@index([status, documentId])
   @@map("document_approvers")
 }
 
