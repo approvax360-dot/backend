@@ -1,7 +1,8 @@
 import { Response } from 'express';
 import prisma from '../database';
 import { AuthRequest } from '../middleware/auth';
-import { buildTaskOrganizationFilter } from '../utils/organizationFilter';
+import { buildTaskOrganizationFilter, buildTaskOrganizationFilterV2 } from '../utils/organizationFilter';
+import { isV2 } from '../utils/featureFlags';
 import {
   buildCacheKey,
   fingerprintQuery,
@@ -73,10 +74,11 @@ export const listReminderInstances = async (req: AuthRequest, res: Response): Pr
     const payload = await moduleReadCache.getOrLoad(
       listKey,
       async () => {
-        const taskOrgFilter = await buildTaskOrganizationFilter(req);
+        const taskOrgFilter = isV2('task')
+          ? buildTaskOrganizationFilterV2(req)
+          : await buildTaskOrganizationFilter(req);
 
-        const where: any = {
-          ...(status !== 'all' ? { status } : {}),
+        const scalarWhere: any = {
           ...(assigneeScope === 'me' ? { sentToUserId: userId } : {}),
           ...(taskId ? { taskId } : {}),
           ...(from || to
@@ -87,7 +89,29 @@ export const listReminderInstances = async (req: AuthRequest, res: Response): Pr
                 },
               }
             : {}),
-          task: taskOrgFilter,
+        };
+
+        // Org scope resolved to task ids up front: a `task: {...}` filter makes Prisma
+        // $lookup every reminder row against the tasks collection.
+        const candidateRows = await (prisma as any).reminderInstance.findMany({
+          where: scalarWhere,
+          select: { taskId: true },
+          distinct: ['taskId'],
+        });
+        const candidateIds: string[] = candidateRows.map((r: any) => r.taskId);
+        const allowedTaskIds: string[] = candidateIds.length
+          ? (
+              await prisma.task.findMany({
+                where: { AND: [taskOrgFilter as any, { id: { in: candidateIds } }] },
+                select: { id: true },
+              })
+            ).map((t) => t.id)
+          : [];
+
+        const where: any = {
+          ...scalarWhere,
+          ...(status !== 'all' ? { status } : {}),
+          taskId: { in: allowedTaskIds },
         };
 
         const orderBy: any =
