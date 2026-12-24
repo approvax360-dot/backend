@@ -449,8 +449,24 @@ app.get('/', (req, res) => {
 });
 
 // Health check endpoint
+// Identifies the running build so a deploy can be verified (stale dist / skipped prisma generate).
+const BUILD_COMMIT = (() => {
+  try {
+    return execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+  } catch {
+    return 'unknown';
+  }
+})();
+const STARTED_AT = new Date().toISOString();
+
 app.get('/health', (req, res) => {
-  res.json({ status: 'OK', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'OK',
+    timestamp: new Date().toISOString(),
+    commit: BUILD_COMMIT,
+    startedAt: STARTED_AT,
+    prismaClientCurrent: typeof (prisma as any).reminderInstance?.count === 'function',
+  });
 });
 
 // API root endpoint
