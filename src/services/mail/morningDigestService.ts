@@ -68,10 +68,20 @@ export type UserDigest = {
   subject: string;
   dateLabel: string;
   sections: DigestSection[];
+  /** Snag points from the nightly snapshot; shown as a number only, never listed. */
+  snag?: { toFix: number; toVerify: number };
+};
+
+type DigestUser = {
+  id: string;
+  name: string;
+  email: string;
+  snagToFix?: number | null;
+  snagToVerify?: number | null;
 };
 
 type OrgSnapshot = {
-  users: { id: string; name: string; email: string }[];
+  users: DigestUser[];
   tasks: DigestTask[];
   yesterdayForwardTo: Set<string>;
   approvalsByUser: Map<string, ApprovalDigestItem[]>;
@@ -125,7 +135,7 @@ export async function loadOrgSnapshot(organizationId: string, timezone: string):
   const [users, tasks, forwards, approvalsByUser] = await Promise.all([
     prisma.user.findMany({
       where: { organizationId, active: true },
-      select: { id: true, name: true, email: true },
+      select: { id: true, name: true, email: true, snagToFix: true, snagToVerify: true },
     }),
     prisma.task.findMany({
       where: {
@@ -363,7 +373,7 @@ function takeSection(
 
 export function buildUserDigest(
   snapshot: OrgSnapshot,
-  user: { id: string; name: string; email: string },
+  user: DigestUser,
   sections: MailSectionKey[],
   timezone: string,
 ): UserDigest {
@@ -443,15 +453,36 @@ export function buildUserDigest(
     timeZone: timezone,
   });
 
+  const snagToFix = user.snagToFix ?? 0;
+  const snagToVerify = user.snagToVerify ?? 0;
+  const snag = snagToFix + snagToVerify > 0 ? { toFix: snagToFix, toVerify: snagToVerify } : undefined;
+
   return {
     userId: user.id,
     email: user.email,
     name: user.name,
-    empty: built.length === 0,
+    empty: built.length === 0 && !snag,
     subject,
     dateLabel,
     sections: built,
+    snag,
   };
+}
+
+function snagNoteHtml(snag: UserDigest['snag'], home: string): string {
+  if (!snag) return '';
+  const parts = [
+    snag.toFix ? `<b>${snag.toFix}</b> to fix` : '',
+    snag.toVerify ? `<b>${snag.toVerify}</b> to verify` : '',
+  ].filter(Boolean);
+  return `<tr>
+        <td style="padding:0 24px 8px;">
+          <div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:12px 14px;color:#9a3412;font-size:13px;line-height:1.5;">
+            <b>Snag points</b> — ${parts.join(' · ')}.
+            <a href="${home}/pcs" style="color:#c2410c;font-weight:700;margin-left:6px;">Open Snagger</a>
+          </div>
+        </td>
+      </tr>`;
 }
 
 const SECTION_THEME: Record<MailSectionKey, { bar: string; tint: string; ink: string }> = {
@@ -551,15 +582,17 @@ export function digestToHtml(digest: UserDigest, opts?: { test?: boolean }): str
       </tr>`
     : '';
 
-  const body = digest.empty
-    ? `<tr>
+  const snagNote = snagNoteHtml(digest.snag, home);
+
+  const body = digest.sections.length === 0
+    ? `${snagNote}<tr>
         <td style="padding:8px 24px 8px;">
           <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;padding:18px;color:#475569;font-size:14px;">
-            Nothing is waiting on you today. You are all caught up.
+            ${digest.snag ? 'No tasks are waiting on you today.' : 'Nothing is waiting on you today. You are all caught up.'}
           </div>
         </td>
       </tr>`
-    : `<tr>
+    : `${snagNote}<tr>
         <td style="padding:0 24px 8px;">
           <p style="margin:0 0 12px;color:#475569;font-size:14px;line-height:1.5;">Here is what needs your attention. ${totalItems} item${totalItems === 1 ? '' : 's'} across ${digest.sections.length} list${digest.sections.length === 1 ? '' : 's'}.</p>
           <table width="100%" cellpadding="0" cellspacing="0"><tr>${summary}</tr></table>

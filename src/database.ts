@@ -120,9 +120,30 @@ const queryExtension = Object.fromEntries(
   ]),
 );
 
+/**
+ * Snagger generates one task per snag (tens of thousands per project). Those
+ * rows must not weigh down task lists, buckets, counts or dashboards, so every
+ * list/count query on Task excludes `source: 'snag'` unless the caller targets
+ * specific ids or filters on `source` itself. Lookups by id still work, so a
+ * snag task opened from a notification or from Snagger loads normally.
+ */
+function excludeSnagTasks(args: any): any {
+  const where = args?.where;
+  if (where && typeof where === 'object' && ('id' in where || 'source' in where)) return args;
+  const notSnag = { OR: [{ source: { isSet: false } }, { source: null }, { source: { not: 'snag' } }] };
+  return { ...(args ?? {}), where: where ? { AND: [where, notSnag] } : notSnag };
+}
+
+const taskListOps = Object.fromEntries(
+  ['findMany', 'findFirst', 'count', 'groupBy', 'aggregate'].map((op) => [
+    op,
+    async ({ args, query }: any) => query(excludeSnagTasks(args)),
+  ]),
+);
+
 const prisma = basePrisma.$extends({
   name: 'autoOrganizationId',
-  query: queryExtension as any,
+  query: { ...queryExtension, task: taskListOps } as any,
 }) as unknown as PrismaClient;
 
 export default prisma;
