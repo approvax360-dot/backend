@@ -103,6 +103,8 @@ model User {
 
   // Reminder Relations
   reminderAcknowledgments ReminderAcknowledgment[]
+  reminderInstancesSentTo       ReminderInstance[] @relation("ReminderInstanceSentTo")
+  reminderInstancesAcknowledged ReminderInstance[] @relation("ReminderInstanceAcknowledgedBy")
 
   // Due Date Change Request Relations
   dueDateChangeRequestsRequested DueDateChangeRequest[] @relation("DueDateChangeRequestRequester")
@@ -338,6 +340,7 @@ model Task {
   checklistItems          ChecklistItem[]
   activities              TaskActivity[]
   reminderAcknowledgments ReminderAcknowledgment[]
+  reminderInstances       ReminderInstance[]
   dueDateChangeRequests   DueDateChangeRequest[]
   subtasks                Subtask[]
   noteItems               NoteItem[]
@@ -752,6 +755,29 @@ model ReminderAcknowledgment {
   @@index([userId])
   @@index([organizationId])
   @@map("reminder_acknowledgments")
+}
+
+model ReminderInstance {
+  id                    String    @id @default(uuid()) @map("_id")
+  taskId                String
+  task                  Task      @relation(fields: [taskId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reminderNumber        Int
+  sentAt                DateTime  @default(now())
+  sentToUserId          String
+  sentToUser            User      @relation("ReminderInstanceSentTo", fields: [sentToUserId], references: [id])
+  status                String    @default("pending") // 'pending' | 'acknowledged'
+  acknowledgedAt        DateTime?
+  acknowledgedById      String?
+  acknowledgedBy        User?     @relation("ReminderInstanceAcknowledgedBy", fields: [acknowledgedById], references: [id])
+  acknowledgmentComment String?
+  commentId             String?
+  organizationId        String?
+  createdAt             DateTime  @default(now())
+
+  @@index([taskId, status])
+  @@index([sentToUserId, status])
+  @@index([organizationId])
+  @@map("reminder_instances")
 }
 
 model Attachment {
