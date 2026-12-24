@@ -1,9 +1,16 @@
 import { Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { getOrganizationUserIds, buildTaskOrganizationFilter } from '../utils/organizationFilter';
 import { subDays, startOfDay, endOfDay, differenceInDays, differenceInHours } from 'date-fns';
 import { buildControlTowerSnapshot } from '../services/controlTowerSnapshotService';
+import {
+  buildExecutiveTaskFilter,
+  pendingApprovalDocumentIds,
+  pendingApprovalTaskIds,
+} from '../services/executiveQueryService';
+import { isV2 } from '../utils/featureFlags';
 import { buildCacheKey, getOrSet } from '../utils/cacheProvider';
 
 // Legacy per-controller cache for endpoints not yet on CacheProvider.
@@ -72,6 +79,9 @@ const getSlaConfig = async (organizationId: string | null | undefined) => {
 
 // Build organization task filter
 const buildOrgTaskFilter = async (req: AuthRequest) => {
+  if (isV2('task') && req.user?.organizationId) {
+    return buildExecutiveTaskFilter(req);
+  }
   const orgUserIds = await getOrganizationUserIds(req);
   let orgTaskFilter: any = {};
   
@@ -395,17 +405,13 @@ export const getPendingApprovals = async (req: AuthRequest, res: Response): Prom
     const oneDayAgo = subDays(now, 1);
     const threeDaysAgo = subDays(now, 3);
 
+    const pendingTaskIds = await pendingApprovalTaskIds({
+      // Only count tasks that are actually submitted for approval
+      status: { in: ['pending_approval', 'completed'] },
+      ...(orgUserIds.length > 0 && { creatorId: { in: orgUserIds } }),
+    });
     const allPending = await prisma.taskApprover.findMany({
-      where: {
-        status: 'pending',
-          task: {
-          // Only count tasks that are actually submitted for approval
-          status: { in: ['pending_approval', 'completed'] },
-          ...(orgUserIds.length > 0 && {
-            creatorId: { in: orgUserIds },
-        }),
-        },
-      },
+      where: { status: 'pending', taskId: { in: pendingTaskIds } },
       include: {
         task: {
           include: {
@@ -416,8 +422,8 @@ export const getPendingApprovals = async (req: AuthRequest, res: Response): Prom
         },
         approver: { select: { id: true, name: true, email: true, role: true } },
       },
-      orderBy: { task: { createdAt: 'asc' } },
     });
+    allPending.sort((a, b) => a.task.createdAt.getTime() - b.task.createdAt.getTime());
 
     const grouped = {
       lessThan1Day: [] as any[],
@@ -510,15 +516,11 @@ export const getPendingDocs = async (req: AuthRequest, res: Response): Promise<v
     const orgUserIds = await getOrganizationUserIds(req);
     const orgTaskFilter = await buildTaskOrganizationFilter(req);
 
+    const pendingDocIds = await pendingApprovalDocumentIds(
+      orgUserIds.length > 0 ? { createdById: { in: orgUserIds } } : {}
+    );
     const pendingApprovers = await prisma.documentApprover.findMany({
-      where: {
-        status: 'pending',
-        ...(orgUserIds.length > 0 && {
-          document: {
-            createdById: { in: orgUserIds },
-          },
-        }),
-      },
+      where: { status: 'pending', documentId: { in: pendingDocIds } },
       include: {
         document: {
           include: {
@@ -528,8 +530,8 @@ export const getPendingDocs = async (req: AuthRequest, res: Response): Promise<v
         },
         approver: { select: { id: true, name: true, email: true, role: true } },
       },
-      orderBy: { document: { createdAt: 'asc' } },
     });
+    pendingApprovers.sort((a, b) => a.document.createdAt.getTime() - b.document.createdAt.getTime());
 
     // Filter out approvers with null/deleted users
     const validApprovers = pendingApprovers.filter((approver) => approver.approver !== null);
@@ -914,16 +916,14 @@ export const getDepartmentPendingApprovals = async (req: AuthRequest, res: Respo
     const { departmentId } = req.params;
     const taskFilter = await buildOrgTaskFilter(req);
 
+    const pendingTaskIds = await pendingApprovalTaskIds({
+      ...(taskFilter as Prisma.TaskWhereInput),
+      departmentId,
+      // Only count tasks that are actually submitted for approval
+      status: { in: ['pending_approval', 'completed'] },
+    });
     const pendingApprovals = await prisma.taskApprover.findMany({
-      where: {
-        status: 'pending',
-        task: {
-          departmentId: departmentId,
-          // Only count tasks that are actually submitted for approval
-          status: { in: ['pending_approval', 'completed'] },
-          ...taskFilter,
-        },
-      },
+      where: { status: 'pending', taskId: { in: pendingTaskIds } },
       include: {
         task: {
           include: {
@@ -934,8 +934,8 @@ export const getDepartmentPendingApprovals = async (req: AuthRequest, res: Respo
         },
         approver: { select: { id: true, name: true, email: true, role: true } },
       },
-      orderBy: { task: { createdAt: 'asc' } },
     });
+    pendingApprovals.sort((a, b) => a.task.createdAt.getTime() - b.task.createdAt.getTime());
 
     const result = pendingApprovals.map((approver) => ({
       id: approver.id,

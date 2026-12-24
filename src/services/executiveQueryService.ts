@@ -99,23 +99,30 @@ export async function getExecutiveSlaConfig(
   return DEFAULT_SLA;
 }
 
+/**
+ * Parent task ids for a subtask condition. Prisma runs `subtasks: { some }` as a $lookup over
+ * every org task; resolving ids from the indexed subtask fields first keeps the task count indexed.
+ */
+async function parentTaskIdsWhere(where: Prisma.SubtaskWhereInput): Promise<string[]> {
+  const rows = await prisma.subtask.findMany({
+    where,
+    select: { parentTaskId: true },
+    distinct: ['parentTaskId'],
+  });
+  return rows.map((r) => r.parentTaskId);
+}
+
 const openBeyondSlaWhere = (
   taskFilter: Prisma.TaskWhereInput,
-  slaThreshold: Date
+  slaThreshold: Date,
+  subtaskParentIds: string[]
 ): Prisma.TaskWhereInput => ({
   AND: [
     taskFilter,
     {
       OR: [
         { status: 'open', createdAt: { lt: slaThreshold } },
-        {
-          subtasks: {
-            some: {
-              status: SubtaskStatus.pending,
-              createdAt: { lt: slaThreshold },
-            },
-          },
-        },
+        ...(subtaskParentIds.length ? [{ id: { in: subtaskParentIds } }] : []),
       ],
     },
   ],
@@ -123,7 +130,8 @@ const openBeyondSlaWhere = (
 
 const overdueWhere = (
   taskFilter: Prisma.TaskWhereInput,
-  slaThreshold: Date
+  slaThreshold: Date,
+  subtaskParentIds: string[]
 ): Prisma.TaskWhereInput => ({
   AND: [
     taskFilter,
@@ -143,17 +151,7 @@ const overdueWhere = (
             { dueDate: null, createdAt: { lt: slaThreshold } },
           ],
         },
-        {
-          subtasks: {
-            some: {
-              AND: [
-                { dueDate: { not: null } },
-                { dueDate: { lt: slaThreshold } },
-                { status: { not: SubtaskStatus.completed } },
-              ],
-            },
-          },
-        },
+        ...(subtaskParentIds.length ? [{ id: { in: subtaskParentIds } }] : []),
       ],
     },
   ],
@@ -165,8 +163,12 @@ export async function countOpenBeyondSla(
   slaConfig: ExecutiveSlaConfig
 ): Promise<number> {
   const slaThreshold = startOfDay(subDays(new Date(), slaConfig.openSlaDays));
+  const parentIds = await parentTaskIdsWhere({
+    status: SubtaskStatus.pending,
+    createdAt: { lt: slaThreshold },
+  });
   return prisma.task.count({
-    where: openBeyondSlaWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold),
+    where: openBeyondSlaWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold, parentIds),
   });
 }
 
@@ -180,7 +182,11 @@ export async function countOverdueBeyondSla(
 ): Promise<{ count: number; topSeverity?: 'critical' | 'high' | 'medium' }> {
   const now = new Date();
   const slaThreshold = startOfDay(subDays(now, slaConfig.overdueSlaDays));
-  const where = overdueWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold);
+  const parentIds = await parentTaskIdsWhere({
+    dueDate: { not: null, lt: slaThreshold },
+    status: { not: SubtaskStatus.completed },
+  });
+  const where = overdueWhere(taskFilter as Prisma.TaskWhereInput, slaThreshold, parentIds);
 
   const [count, sample] = await Promise.all([
     prisma.task.count({ where }),
@@ -212,38 +218,39 @@ export async function countPendingApprovalsSummary(
   breakdown: { lessThan1Day: number; oneToThreeDays: number; moreThan3Days: number };
 }> {
   const taskNested = buildExecutiveTaskNestedFilter(req);
-  const baseWhere = {
-    status: 'pending' as const,
-    task: {
-      status: { in: ['pending_approval', 'completed'] as string[] },
-      ...taskNested,
-    },
-  };
 
-  const oneDayAgo = subDays(now, 1);
-  const threeDaysAgo = subDays(now, 3);
+  // Approver-first: a `task: {...}` filter on taskApprover becomes a $lookup over every row.
+  const pending = await prisma.taskApprover.findMany({
+    where: { status: 'pending' },
+    select: { taskId: true },
+  });
+  const candidateIds = [...new Set(pending.map((p) => p.taskId))];
+  const tasks = candidateIds.length
+    ? await prisma.task.findMany({
+        where: {
+          id: { in: candidateIds },
+          status: { in: ['pending_approval', 'completed'] },
+          ...taskNested,
+        },
+        select: { id: true, createdAt: true },
+      })
+    : [];
+  const createdAtById = new Map(tasks.map((t) => [t.id, t.createdAt.getTime()]));
 
-  const [total, lessThan1Day, oneToThreeDays, moreThan3Days] = await Promise.all([
-    prisma.taskApprover.count({ where: baseWhere }),
-    prisma.taskApprover.count({
-      where: {
-        ...baseWhere,
-        task: { ...baseWhere.task, createdAt: { gte: oneDayAgo } },
-      },
-    }),
-    prisma.taskApprover.count({
-      where: {
-        ...baseWhere,
-        task: { ...baseWhere.task, createdAt: { gte: threeDaysAgo, lt: oneDayAgo } },
-      },
-    }),
-    prisma.taskApprover.count({
-      where: {
-        ...baseWhere,
-        task: { ...baseWhere.task, createdAt: { lt: threeDaysAgo } },
-      },
-    }),
-  ]);
+  const oneDayAgo = subDays(now, 1).getTime();
+  const threeDaysAgo = subDays(now, 3).getTime();
+  let total = 0;
+  let lessThan1Day = 0;
+  let oneToThreeDays = 0;
+  let moreThan3Days = 0;
+  for (const p of pending) {
+    const createdAt = createdAtById.get(p.taskId);
+    if (createdAt === undefined) continue;
+    total++;
+    if (createdAt >= oneDayAgo) lessThan1Day++;
+    else if (createdAt >= threeDaysAgo) oneToThreeDays++;
+    else moreThan3Days++;
+  }
 
   return {
     total,
@@ -251,18 +258,59 @@ export async function countPendingApprovalsSummary(
   };
 }
 
+/** Task ids with a pending approver matching `taskWhere`, resolved approver-first (no $lookup). */
+export async function pendingApprovalTaskIds(taskWhere: Prisma.TaskWhereInput): Promise<string[]> {
+  const rows = await prisma.taskApprover.findMany({
+    where: { status: 'pending' },
+    select: { taskId: true },
+    distinct: ['taskId'],
+  });
+  if (rows.length === 0) return [];
+  const tasks = await prisma.task.findMany({
+    where: { AND: [taskWhere, { id: { in: rows.map((r) => r.taskId) } }] },
+    select: { id: true },
+  });
+  return tasks.map((t) => t.id);
+}
+
+/** Document ids with a pending approver matching `documentWhere`, resolved approver-first. */
+export async function pendingApprovalDocumentIds(
+  documentWhere: Prisma.DocumentWhereInput
+): Promise<string[]> {
+  const rows = await prisma.documentApprover.findMany({
+    where: { status: 'pending' },
+    select: { documentId: true },
+    distinct: ['documentId'],
+  });
+  if (rows.length === 0) return [];
+  const docs = await prisma.document.findMany({
+    where: { AND: [documentWhere, { id: { in: rows.map((r) => r.documentId) } }] },
+    select: { id: true },
+  });
+  return docs.map((d) => d.id);
+}
+
 export async function countPendingDocuments(req: AuthRequest): Promise<number> {
   const orgId = getUserOrganizationId(req);
-  return prisma.documentApprover.count({
+  if (!orgId) {
+    return prisma.documentApprover.count({ where: { status: 'pending' } });
+  }
+
+  const [projects, pending] = await Promise.all([
+    prisma.project.findMany({ where: { organizationId: orgId }, select: { id: true } }),
+    prisma.documentApprover.findMany({ where: { status: 'pending' }, select: { documentId: true } }),
+  ]);
+  if (projects.length === 0 || pending.length === 0) return 0;
+
+  const docs = await prisma.document.findMany({
     where: {
-      status: 'pending',
-      ...(orgId && {
-        document: {
-          project: { organizationId: orgId },
-        },
-      }),
+      id: { in: [...new Set(pending.map((p) => p.documentId))] },
+      projectId: { in: projects.map((p) => p.id) },
     },
+    select: { id: true },
   });
+  const orgDocIds = new Set(docs.map((d) => d.id));
+  return pending.filter((p) => orgDocIds.has(p.documentId)).length;
 }
 
 export { openBeyondSlaWhere, overdueWhere };

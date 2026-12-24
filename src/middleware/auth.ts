@@ -20,6 +20,7 @@ export interface AuthRequest extends Request {
 }
 
 const ACTIVITY_BUMP_MS = 90_000;
+let lastBumpErrorLogAt = 0;
 
 export const authenticate = async (
   req: AuthRequest,
@@ -98,7 +99,14 @@ export const authenticate = async (
           where: { id: user.id },
           data: { lastActivityAt: new Date() },
         })
-        .catch(() => undefined);
+        .catch((err: any) => {
+          // A silently failing bump makes idle-timeout sign everyone out (e.g. Mongo without a replica set).
+          const now = Date.now();
+          if (now - lastBumpErrorLogAt > 60_000) {
+            lastBumpErrorLogAt = now;
+            console.error('[auth] lastActivityAt update failed — sessions will hit idle timeout:', err?.message || err);
+          }
+        });
     }
 
     req.user = {

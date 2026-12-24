@@ -238,8 +238,11 @@ export async function buildWaitingOnItems(userId: string) {
           },
         },
       },
-      orderBy: { task: { createdAt: 'desc' } }, // Order by task creation date instead of TaskApprover.createdAt
     });
+    // Sorted in memory: a task-relation orderBy makes Prisma $lookup every approver row.
+    pendingApproverRecords.sort(
+      (a, b) => (b.task?.createdAt?.getTime() ?? 0) - (a.task?.createdAt?.getTime() ?? 0)
+    );
 
     // Build a set of task IDs that belong to the approval bucket for this user (pending_approval AND user is next approver)
     const approvalBucketTaskIds = new Set<string>();

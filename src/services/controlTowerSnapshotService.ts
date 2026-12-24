@@ -83,16 +83,40 @@ export async function buildDepartmentHealthSummary(req: AuthRequest) {
     },
   };
 
-  const departments = await prisma.department.findMany({
-    where: orgId ? { organizationId: orgId } : {},
-    select: { id: true, name: true },
-  });
+  const [departments, pendingApproverRows] = await Promise.all([
+    prisma.department.findMany({
+      where: orgId ? { organizationId: orgId } : {},
+      select: { id: true, name: true },
+    }),
+    prisma.taskApprover.findMany({ where: { status: 'pending' }, select: { taskId: true } }),
+  ]);
+
+  // Approver-first instead of a per-department `task: {...}` relation filter ($lookup per row).
+  const candidateIds = [...new Set(pendingApproverRows.map((r) => r.taskId))];
+  const pendingTasks = candidateIds.length
+    ? await prisma.task.findMany({
+        where: {
+          id: { in: candidateIds },
+          status: { in: ['pending_approval', 'completed'] },
+          departmentId: { not: null },
+          ...taskNested,
+        },
+        select: { id: true, departmentId: true },
+      })
+    : [];
+  const deptByTaskId = new Map(pendingTasks.map((t) => [t.id, t.departmentId as string]));
+  const pendingByDept = new Map<string, number>();
+  for (const row of pendingApproverRows) {
+    const deptId = deptByTaskId.get(row.taskId);
+    if (deptId) pendingByDept.set(deptId, (pendingByDept.get(deptId) ?? 0) + 1);
+  }
 
   const healthData: DepartmentHealthRow[] = await Promise.all(
     departments.map(async (dept) => {
       const deptTaskFilter = { ...taskFilter, departmentId: dept.id };
 
-      const [totalTasks, openBeyondSla, overdueBeyondSla, pendingApprovals] = await Promise.all([
+      const pendingApprovals = pendingByDept.get(dept.id) ?? 0;
+      const [totalTasks, openBeyondSla, overdueBeyondSla] = await Promise.all([
         prisma.task.count({ where: deptTaskFilter }),
         prisma.task.count({
           where: {
@@ -120,16 +144,6 @@ export async function buildDepartmentHealthSummary(req: AuthRequest) {
                 ],
               },
             ],
-          },
-        }),
-        prisma.taskApprover.count({
-          where: {
-            status: 'pending',
-            task: {
-              departmentId: dept.id,
-              status: { in: ['pending_approval', 'completed'] },
-              ...taskNested,
-            },
           },
         }),
       ]);
