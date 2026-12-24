@@ -141,9 +141,63 @@ const taskListOps = Object.fromEntries(
   ]),
 );
 
+/**
+ * Legacy rows (Nov 2025) store Task `_id` / TaskApprover `taskId` as BSON ObjectId while
+ * the schema uses String ids. Mongo-side relation filters still match them, but Prisma then
+ * resolves the `task` relation by string, gets null, and throws "Field task is required to
+ * return data, got null" — failing the whole query (morning mail, org-wide approvals).
+ *
+ * For TaskApprover reads that pull in `task`, the relation is loaded separately by id and
+ * rows whose task cannot be loaded are skipped. Such tasks are unreachable through Prisma
+ * anywhere in the app, so nobody can act on those approvals.
+ */
+async function findApproversSkippingUnloadableTasks({ args, query }: any) {
+  const include = args?.include;
+  const select = args?.select;
+  const taskArg = include?.task ?? select?.task;
+  if (!taskArg) return query(args);
+
+  const nextArgs = { ...args };
+  let dropTaskId = false;
+  if (include?.task) {
+    const { task: _t, ...rest } = include;
+    nextArgs.include = Object.keys(rest).length ? rest : undefined;
+  } else {
+    const { task: _t, ...rest } = select;
+    dropTaskId = !rest.taskId;
+    nextArgs.select = { ...rest, taskId: true };
+  }
+
+  const rows: any[] = await query(nextArgs);
+  if (!rows.length) return rows;
+
+  const taskIds = [...new Set(rows.map((r) => r.taskId).filter((id) => typeof id === 'string'))];
+  const shape = taskArg === true ? {} : { ...taskArg };
+  if (shape.select) shape.select = { ...shape.select, id: true };
+  const tasks: any[] = await basePrisma.task.findMany({ ...shape, where: { id: { in: taskIds } } } as any);
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+
+  const out: any[] = [];
+  for (const row of rows) {
+    const task = byId.get(row.taskId);
+    if (!task) continue;
+    row.task = task;
+    if (dropTaskId) delete row.taskId;
+    out.push(row);
+  }
+  return out;
+}
+
 const prisma = basePrisma.$extends({
   name: 'autoOrganizationId',
-  query: { ...queryExtension, task: taskListOps } as any,
+  query: {
+    ...queryExtension,
+    task: taskListOps,
+    taskApprover: {
+      ...(queryExtension as any).taskApprover,
+      findMany: findApproversSkippingUnloadableTasks,
+    },
+  } as any,
 }) as unknown as PrismaClient;
 
 export default prisma;
