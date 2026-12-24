@@ -321,12 +321,33 @@ export const listSnagProjects = async (req: AuthRequest, res: Response): Promise
             color: true,
             isArchived: true,
             organizationId: true,
-            _count: { select: { snagItems: true, snagLocations: true, snagMembers: true } },
           },
         },
       },
       orderBy: { updatedAt: 'desc' },
     });
+
+    // Relation `_count` runs a $lookup over whole collections on Mongo; groupBy uses the projectId indexes.
+    const projectIds = configs.map((c) => c.projectId);
+    const [itemCounts, locationCounts, memberCounts] = projectIds.length
+      ? await Promise.all([
+          prisma.snagItem.groupBy({ by: ['projectId'], where: { projectId: { in: projectIds } }, _count: { _all: true } }),
+          prisma.snagLocation.groupBy({ by: ['projectId'], where: { projectId: { in: projectIds } }, _count: { _all: true } }),
+          prisma.snagProjectMember.groupBy({ by: ['projectId'], where: { projectId: { in: projectIds } }, _count: { _all: true } }),
+        ])
+      : [[], [], []];
+    const countMap = (rows: { projectId: string; _count: { _all: number } }[]) =>
+      new Map(rows.map((r) => [r.projectId, r._count._all]));
+    const items = countMap(itemCounts);
+    const locs = countMap(locationCounts);
+    const mems = countMap(memberCounts);
+    for (const c of configs as any[]) {
+      c.project._count = {
+        snagItems: items.get(c.projectId) ?? 0,
+        snagLocations: locs.get(c.projectId) ?? 0,
+        snagMembers: mems.get(c.projectId) ?? 0,
+      };
+    }
 
     if (isAdmin(req)) {
       res.json(configs.map((c) => ({ ...c.project, snagEnabled: true, configId: c.id })));
@@ -464,8 +485,28 @@ const SNAG_LIST_INCLUDE = {
   createdBy: { select: userBrief },
   denager: { select: userBrief },
   approver: { select: userBrief },
-  _count: { select: { iterations: true, attachments: true, decisions: true } },
 } as const;
+
+/** `_count` per snag via indexed groupBy on snagId (a relation `_count` is a $lookup per row on Mongo). */
+async function withSnagCounts<T extends { id: string }>(rows: T[]) {
+  const ids = rows.map((r) => r.id);
+  const [iterations, attachments, decisions] = ids.length
+    ? await Promise.all([
+        prisma.snagIteration.groupBy({ by: ['snagId'], where: { snagId: { in: ids } }, _count: { _all: true } }),
+        prisma.snagAttachment.groupBy({ by: ['snagId'], where: { snagId: { in: ids } }, _count: { _all: true } }),
+        prisma.snagDecision.groupBy({ by: ['snagId'], where: { snagId: { in: ids } }, _count: { _all: true } }),
+      ])
+    : [[], [], []];
+  const toMap = (list: { snagId: string; _count: { _all: number } }[]) =>
+    new Map(list.map((g) => [g.snagId, g._count._all]));
+  const it = toMap(iterations);
+  const at = toMap(attachments);
+  const de = toMap(decisions);
+  return rows.map((r) => ({
+    ...r,
+    _count: { iterations: it.get(r.id) ?? 0, attachments: at.get(r.id) ?? 0, decisions: de.get(r.id) ?? 0 },
+  }));
+}
 
 function withSnagMeta<T extends { id: string }>(rows: T[], itemMeta: ReturnType<typeof readSnagItemMeta>) {
   return rows.map((item) => {
@@ -503,7 +544,7 @@ export const listSnagItemsForLocations = async (req: AuthRequest, res: Response)
       include: SNAG_LIST_INCLUDE,
       orderBy: { updatedAt: 'desc' },
     });
-    res.json({ items: withSnagMeta(rows, readSnagItemMeta()) });
+    res.json({ items: withSnagMeta(await withSnagCounts(rows), readSnagItemMeta()) });
   } catch (error: any) {
     console.error('listSnagItemsForLocations', error);
     res.status(500).json({ error: 'Failed to load snags' });
@@ -570,11 +611,13 @@ async function buildSnagProjectData(projectId: string, lite: boolean) {
             where: { projectId: projectId },
             select: { id: true, locationId: true, status: true, category: true },
           })
-        : prisma.snagItem.findMany({
-            where: { projectId: projectId },
-            include: SNAG_LIST_INCLUDE,
-            orderBy: { updatedAt: 'desc' },
-          }),
+        : prisma.snagItem
+            .findMany({
+              where: { projectId: projectId },
+              include: SNAG_LIST_INCLUDE,
+              orderBy: { updatedAt: 'desc' },
+            })
+            .then(withSnagCounts),
       prisma.snagUnitProgress.findMany({
         where: { projectId: projectId },
       }),
