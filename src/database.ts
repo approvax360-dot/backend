@@ -127,11 +127,14 @@ const queryExtension = Object.fromEntries(
  * specific ids or filters on `source` itself. Lookups by id still work, so a
  * snag task opened from a notification or from Snagger loads normally.
  */
+export const NOT_SNAG_TASK = {
+  OR: [{ source: { isSet: false } }, { source: null }, { source: { not: 'snag' } }],
+};
+
 function excludeSnagTasks(args: any): any {
   const where = args?.where;
   if (where && typeof where === 'object' && ('id' in where || 'source' in where)) return args;
-  const notSnag = { OR: [{ source: { isSet: false } }, { source: null }, { source: { not: 'snag' } }] };
-  return { ...(args ?? {}), where: where ? { AND: [where, notSnag] } : notSnag };
+  return { ...(args ?? {}), where: where ? { AND: [where, NOT_SNAG_TASK] } : NOT_SNAG_TASK };
 }
 
 const taskListOps = Object.fromEntries(

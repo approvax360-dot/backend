@@ -275,7 +275,8 @@ export async function importSnagListRows(opts: {
   defaultTower?: string;
   dryRun: boolean;
   /** Task row for the denager; written in bulk with the snags. */
-  buildDenageTask: (args: { taskId: string; snagId: string; title: string; vendorName: string | null; denagerId: string }) => Prisma.TaskCreateManyInput;
+  /** Null when snag tasks are disabled — the snag is still assigned and the denager notified. */
+  buildDenageTask: (args: { taskId: string; snagId: string; title: string; vendorName: string | null; denagerId: string }) => Prisma.TaskCreateManyInput | null;
   /** One notification per assignee after the import (denagerId → number of snags). */
   notifyAssignees: (counts: Map<string, number>) => Promise<void>;
   completeTasks: (item: { denageTaskId: string | null; verifyTaskId: string | null }) => Promise<void>;
@@ -574,9 +575,14 @@ export async function importSnagListRows(opts: {
     });
     if (opts.dryRun) continue;
 
-    const taskId = needsDenageTask && denagerId ? randomUUID() : null;
-    if (taskId && denagerId) {
-      taskBuffer.push(opts.buildDenageTask({ taskId, snagId: id, title: row.title, vendorName: row.vendor || null, denagerId }));
+    let taskId: string | null = null;
+    if (needsDenageTask && denagerId) {
+      const candidateId = randomUUID();
+      const taskRow = opts.buildDenageTask({ taskId: candidateId, snagId: id, title: row.title, vendorName: row.vendor || null, denagerId });
+      if (taskRow) {
+        taskBuffer.push(taskRow);
+        taskId = candidateId;
+      }
       assignedCounts.set(denagerId, (assignedCounts.get(denagerId) || 0) + 1);
     }
     snagBuffer.push({

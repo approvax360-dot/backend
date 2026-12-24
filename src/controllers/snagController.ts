@@ -38,6 +38,12 @@ import { uploadBufferToCloudinary } from '../utils/cloudinary';
 const userBrief = { id: true, name: true, email: true } as const;
 
 /**
+ * Snag workflow (assign / denage / verify / status) runs on SnagItem alone. Mirroring each step
+ * into a Task is off unless SNAG_TASKS_ENABLED=true; assignees get a notification linking to the snag.
+ */
+const SNAG_TASKS_ENABLED = process.env.SNAG_TASKS_ENABLED === 'true';
+
+/**
  * Simple trackable task: creator owns it, assignee must act.
  * Used for denage assign + verify/approval handoff.
  */
@@ -49,7 +55,23 @@ async function createSnagAssignedTask(args: {
   projectId: string;
   organizationId?: string | null;
   snagId: string;
-}): Promise<{ id: string; assigneeId: string; creatorId: string }> {
+}): Promise<{ id: string | null; assigneeId: string; creatorId: string }> {
+  if (!SNAG_TASKS_ENABLED) {
+    try {
+      await createNotification({
+        userId: args.assigneeId,
+        type: NotificationTypes.TASK_ASSIGNED,
+        title: args.title,
+        message: 'A snag needs your action',
+        link: `/pcs/snag/items/${args.snagId}`,
+        metadata: { snagId: args.snagId, projectId: args.projectId, assignedBy: args.creatorId },
+      });
+    } catch (e) {
+      console.warn('snag notify failed', args.snagId, e);
+    }
+    return { id: null, assigneeId: args.assigneeId, creatorId: args.creatorId };
+  }
+
   const task = await prisma.task.create({
     data: {
       title: args.title,
@@ -1295,7 +1317,7 @@ export const assignSnagDenager = async (req: AuthRequest, res: Response): Promis
     }
 
     let denageTaskId = item.denageTaskId;
-    const needsNewTask = !item.denageTaskId || denagerId !== item.denagerId;
+    const needsNewTask = denagerId !== item.denagerId || (SNAG_TASKS_ENABLED && !item.denageTaskId);
     if (needsNewTask) {
       const denageTask = await createDenageTask({
         snagId: item.id,
@@ -2214,7 +2236,7 @@ async function runSnagImport(input: SnagImportInput, update: ImportProgress) {
         createMissingLocations: input.createLocations,
         defaultTower,
         dryRun,
-        buildDenageTask: ({ taskId, snagId, title, vendorName, denagerId }) => ({
+        buildDenageTask: ({ taskId, snagId, title, vendorName, denagerId }) => !SNAG_TASKS_ENABLED ? null : ({
           id: taskId,
           title: `Denage: L${unitLevel}: ${title}`,
           description: `Snag imported from the snag list sheet.${vendorName ? `\nVendor: ${vendorName}` : ''}\n\nOpen Snagger: /pcs/snag/items/${snagId}\nSnag ID: ${snagId}`,
