@@ -356,6 +356,7 @@ model Task {
   @@index([creatorId])
   @@index([departmentId])
   @@index([organizationId, dueDate])
+  @@index([approvalTemplateId])
   @@map("tasks")
 }
 
@@ -736,6 +737,7 @@ model TaskActivity {
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
+  @@index([taskId, createdAt])
   @@map("task_activities")
 }
 
@@ -794,6 +796,7 @@ model Attachment {
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
+  @@index([taskId])
   @@map("attachments")
 }
 
@@ -816,6 +819,8 @@ model ChecklistItem {
   updatedAt       DateTime  @updatedAt
 
   @@index([organizationId])
+  @@index([taskId])
+  @@index([assigneeId])
   @@map("checklist_items")
 }
 

@@ -1,16 +1,38 @@
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
+import { moduleReadCache, SHORT_TTL_MS } from '../information/cache/tabCache';
+
+const TEMPLATES_CACHE_KEY = 'approval-templates:all';
+
+const invalidateTemplates = () => moduleReadCache.delete(TEMPLATES_CACHE_KEY);
+
+/** Relation `_count` scans the tasks collection per template; an indexed groupBy does not. */
+async function loadTemplates() {
+  const templates = await prisma.approvalTemplate.findMany({
+    include: { stages: { orderBy: { levelOrder: 'asc' } } },
+    orderBy: { createdAt: 'desc' },
+  });
+  const ids = templates.map((t) => t.id);
+  const counts = ids.length
+    ? await prisma.task.groupBy({
+        by: ['approvalTemplateId'],
+        where: { approvalTemplateId: { in: ids } },
+        _count: { _all: true },
+      })
+    : [];
+  const byTemplate = new Map(counts.map((c) => [c.approvalTemplateId, c._count._all]));
+  return templates.map((t) => ({ ...t, _count: { tasks: byTemplate.get(t.id) ?? 0 } }));
+}
 
 export const getTemplates = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const templates = await prisma.approvalTemplate.findMany({
-      include: {
-        stages: { orderBy: { levelOrder: 'asc' } },
-        _count: { select: { tasks: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const templates = await moduleReadCache.getOrLoad(
+      TEMPLATES_CACHE_KEY,
+      loadTemplates,
+      { route: 'GET /admin/templates' },
+      SHORT_TTL_MS,
+    );
 
     res.json(templates);
   } catch (error: any) {
@@ -89,6 +111,7 @@ export const createTemplate = async (req: AuthRequest, res: Response): Promise<v
       },
     });
 
+    invalidateTemplates();
     res.status(201).json(template);
   } catch (error: any) {
     console.error('Create template error:', error);
@@ -215,6 +238,7 @@ export const updateTemplate = async (req: AuthRequest, res: Response): Promise<v
       },
     });
 
+    invalidateTemplates();
     res.json(template);
   } catch (error: any) {
     console.error('Update template error:', error);
@@ -280,6 +304,7 @@ export const deleteTemplate = async (req: AuthRequest, res: Response): Promise<v
       });
     });
 
+    invalidateTemplates();
     res.json({ message: 'Template deleted successfully' });
   } catch (error: any) {
     console.error('Delete template error:', error);

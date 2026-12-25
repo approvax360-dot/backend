@@ -1,3 +1,5 @@
+// Capture console output for /api/ops/logs before anything else logs.
+import './utils/logBuffer';
 // Load environment variables FIRST, before any other imports
 import dotenv from 'dotenv';
 import { resolve as resolvePath } from 'path';
@@ -30,6 +32,7 @@ import subtaskRoutes from './routes/subtasks';
 import approvalTemplateRoutes from './routes/approvalTemplates';
 import dashboardRoutes from './routes/dashboard';
 import executiveRoutes from './routes/executive';
+import opsLogsRoutes from './routes/opsLogs';
 import userDashboardRoutes from './routes/userDashboard';
 import documentRoutes from './routes/documents';
 import meetingRoutes from './routes/meetings';
@@ -74,7 +77,9 @@ import gmailRoutes from './routes/gmail';
 import interviewResponseRoutes from './routes/interviewResponse';
 import { seedMorningMailPackages } from './services/mail/seedMailPackages';
 import { tickMailPackages } from './services/mail/mailPackageRunner';
-import prisma from './database';
+import prisma, { runOnHeavyPool, runOnWritePool } from './database';
+import { warmActiveUserCaches } from './jobs/userCacheWarm';
+import { ensureDefaultFlags } from './services/flagService';
 import cron from 'node-cron';
 import { processRecurringTasks } from './services/recurringTaskService';
 import { updateOverdueTasks } from './services/overdueTaskService';
@@ -88,6 +93,11 @@ import { computePersonalSnapshots } from './jobs/personalSnapshotJob';
 import { registerCalendarSyncCrons } from './jobs/calendarSyncJob';
 import { ensureSnagDailyCounts, refreshSnagDailyCounts } from './services/snagDailyCounts';
 import { reconcilePendingAwardClaims } from './services/momentumAwardService';
+
+// Every cron job (here and in jobs/*) is background work: its queries use the heavy pool.
+const scheduleOnCron = cron.schedule.bind(cron);
+(cron as any).schedule = (expression: string, fn: (...args: any[]) => any, options?: any) =>
+  scheduleOnCron(expression, (...args: any[]) => runOnHeavyPool(() => fn(...args)), options);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -466,6 +476,7 @@ app.get('/health', (req, res) => {
     commit: BUILD_COMMIT,
     startedAt: STARTED_AT,
     prismaClientCurrent: typeof (prisma as any).reminderInstance?.count === 'function',
+    cache: moduleReadCache.getStats(),
   });
 });
 
@@ -535,6 +546,13 @@ app.get('/api/routes', (req, res) => {
 });
 
 // API routes
+// Key-protected diagnostics; failed key attempts count toward the brute-force limiter.
+app.use('/api/ops', authLimiter, opsLogsRoutes);
+// Writes get their own connection pool so they never queue behind reads.
+app.use('/api', (req, _res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  return runOnWritePool(() => next());
+});
 // Mobile sync safety checkpoints (idempotency, conflict guard, user-wise audit log)
 app.use('/api', mobileSyncGuard);
 // Real-time SSE post-mutation event bridge
@@ -554,7 +572,8 @@ app.use('/api/workspace', workspaceRoutes);
 app.use('/api/subtasks', subtaskRoutes);
 app.use('/api/admin/templates', approvalTemplateRoutes);
 app.use('/api/dashboard', dashboardRoutes);
-app.use('/api/executive', executiveRoutes);
+// Org-wide executive aggregates run on the heavy pool, away from per-user requests.
+app.use('/api/executive', (_req, _res, next) => runOnHeavyPool(() => next()), executiveRoutes);
 app.use('/api/user-dashboard', userDashboardRoutes);
 app.use('/api/documents', documentRoutes);
 app.use('/api/meetings', meetingRoutes);
@@ -610,6 +629,20 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     res.setHeader('Access-Control-Allow-Origin', '*');
   }
   
+  if (err?.name === 'MulterError') {
+    console.warn(`[Upload] rejected ${req.method} ${req.originalUrl}: ${err.code}`);
+    if (!res.headersSent) {
+      res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
+        error:
+          err.code === 'LIMIT_FILE_SIZE'
+            ? 'Each attachment must be 2 MB or less.'
+            : `Upload rejected: ${err.message}`,
+        code: err.code,
+      });
+    }
+    return;
+  }
+
   console.error('Error:', err.stack || err.message);
   
   // Only send response if headers haven't been sent
@@ -707,6 +740,15 @@ cron.schedule('0 3 * * *', async () => {
 
 // Set up reminder processing cron job
 // Runs once daily at 2:00 AM UTC (every 24 hours)
+// 02:15 UTC = 07:45 IST — per-user caches are warm before the 8 AM logins.
+cron.schedule(
+  '15 2 * * *',
+  () => warmActiveUserCaches('morning').catch((err: any) => {
+    console.warn('[user-warm] morning warm failed:', err?.message || err);
+  }),
+  { timezone: 'UTC' },
+);
+
 cron.schedule('0 2 * * *', async () => {
   console.log('[Cron] Starting reminder processing...');
   try {
@@ -852,8 +894,20 @@ const startServer = async () => {
       );
 
       // Phase 2: boot-warm slim users/projects/depts + idle Mongo ping/re-warm.
-      void startLookupWarmAndIdleKeepAlive().catch((err: any) => {
+      void runOnHeavyPool(() => startLookupWarmAndIdleKeepAlive()).catch((err: any) => {
         console.warn('[lookup-warm] start failed:', err?.message || err);
+      });
+
+      // Refill per-user counts after a restart so the first logins are not cold.
+      const bootWarm = setTimeout(() => {
+        void runOnHeavyPool(() => warmActiveUserCaches('boot')).catch((err: any) => {
+          console.warn('[user-warm] boot warm failed:', err?.message || err);
+        });
+      }, 90_000);
+      if (typeof bootWarm.unref === 'function') bootWarm.unref();
+
+      void ensureDefaultFlags().catch((err: any) => {
+        console.warn('[flags] ensure defaults failed:', err?.message || err);
       });
 
       void ensureLoadTestUsers().catch((err: any) => {

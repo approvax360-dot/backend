@@ -416,7 +416,13 @@ export const processApproval = async (
   taskId: string,
   approverUserId: string,
   io?: any
-): Promise<{ success: boolean; error?: string; isComplete: boolean }> => {
+): Promise<{
+  success: boolean;
+  error?: string;
+  isComplete: boolean;
+  levelOrder?: number;
+  previousStatus?: string;
+}> => {
   // Use select to exclude subtasksReviewedAt (stored as string in MongoDB)
   const task = await prisma.task.findUnique({
     where: { id: taskId },
@@ -587,7 +593,7 @@ export const processApproval = async (
     });
   }
 
-  return { success: true, isComplete };
+  return { success: true, isComplete, levelOrder: currentApprover.levelOrder, previousStatus: task.status };
 };
 
 /**

@@ -37,6 +37,50 @@ const INDEXES: Array<{ collection: string; key: IndexKey }> = [
   { collection: 'comments', key: { taskId: 1, createdAt: -1 } },
   // document_approvers — document approvals / Control Tower pending docs
   { collection: 'document_approvers', key: { approverUserId: 1, status: 1 } },
+  { collection: 'document_approvers', key: { documentId: 1 } },
+  { collection: 'document_approvers', key: { status: 1, documentId: 1 } },
+  // task_approvers — approver-first resolution (pending approvals summary, buckets)
+  { collection: 'task_approvers', key: { status: 1, taskId: 1 } },
+  { collection: 'task_approvers', key: { organizationId: 1, approverUserId: 1, status: 1 } },
+  // tasks — org-scoped lists, counts, dashboards (TASK_QUERY_V2)
+  { collection: 'tasks', key: { organizationId: 1 } },
+  { collection: 'tasks', key: { organizationId: 1, assigneeId: 1, status: 1 } },
+  { collection: 'tasks', key: { organizationId: 1, status: 1, createdAt: 1 } },
+  { collection: 'tasks', key: { assigneeId: 1, status: 1 } },
+  { collection: 'tasks', key: { creatorId: 1, status: 1 } },
+  { collection: 'tasks', key: { projectId: 1, folderId: 1 } },
+  { collection: 'tasks', key: { parentTaskId: 1, recurrenceOccurrenceDate: 1 } },
+  { collection: 'tasks', key: { recurrenceActive: 1, nextRecurrenceDate: 1 } },
+  { collection: 'tasks', key: { nextReminderDate: 1 } },
+  { collection: 'tasks', key: { source: 1 } },
+  { collection: 'tasks', key: { projectId: 1 } },
+  { collection: 'tasks', key: { approvalTemplateId: 1 } },
+  { collection: 'task_folders', key: { projectId: 1 } },
+  // subtasks / checklist / attachments / activity — task detail children
+  { collection: 'subtasks', key: { parentTaskId: 1 } },
+  { collection: 'subtasks', key: { assigneeId: 1 } },
+  { collection: 'subtasks', key: { status: 1 } },
+  { collection: 'checklist_items', key: { taskId: 1 } },
+  { collection: 'checklist_items', key: { assigneeId: 1 } },
+  { collection: 'attachments', key: { taskId: 1 } },
+  { collection: 'task_activities', key: { taskId: 1, createdAt: 1 } },
+  // reminders
+  { collection: 'reminder_instances', key: { taskId: 1, status: 1 } },
+  { collection: 'reminder_instances', key: { sentToUserId: 1, status: 1 } },
+  { collection: 'reminder_acknowledgments', key: { taskId: 1 } },
+  // notifications — unread badge + list per user
+  { collection: 'notifications', key: { userId: 1, read: 1 } },
+  { collection: 'notifications', key: { userId: 1, createdAt: 1 } },
+  // users / org lookups
+  { collection: 'users', key: { organizationId: 1 } },
+  { collection: 'users', key: { departmentId: 1 } },
+  // snagger
+  { collection: 'snag_items', key: { projectId: 1, status: 1 } },
+  { collection: 'snag_items', key: { locationId: 1 } },
+  { collection: 'snag_locations', key: { projectId: 1, type: 1 } },
+  { collection: 'snag_iterations', key: { snagId: 1 } },
+  { collection: 'snag_attachments', key: { snagId: 1 } },
+  { collection: 'snag_decisions', key: { snagId: 1 } },
 ];
 
 const apply = process.argv.includes('--apply');
