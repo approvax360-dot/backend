@@ -1,4 +1,4 @@
-import prisma from '../../../database';
+import prisma, { NOT_SNAG_TASK } from '../../../database';
 import { AuthorizedContext } from '../../../middleware/authorizedContext';
 import { tenantScopeFor, documentApprovalOrgFilter, dueDateChangeOrgFilter } from '../../../utils/tenantScope';
 
@@ -60,7 +60,7 @@ export class TaskApproverRepository {
       taskIds = candidates.length
         ? (
             await prisma.task.findMany({
-              where: { ...taskFilter, id: { in: candidates } } as any,
+              where: { ...taskFilter, id: { in: candidates }, AND: [NOT_SNAG_TASK] } as any,
               select: { id: true },
             })
           ).map((t) => t.id)

@@ -1,4 +1,4 @@
-import prisma from '../database';
+import prisma, { NOT_SNAG_TASK } from '../database';
 import { isNextApprover } from '../utils/approvalUtils';
 
 const ORG_WAITING_ON_CAP = 500;
@@ -114,7 +114,7 @@ export async function buildWaitingOnItems(userId: string) {
   const [tasks, nodesOnCreated, approverLevels] = await Promise.all([
     allTaskIds.length
       ? prisma.task.findMany({
-          where: { id: { in: allTaskIds }, status: { not: 'completed' } },
+          where: { id: { in: allTaskIds }, status: { not: 'completed' }, AND: [NOT_SNAG_TASK] },
           include: WAITING_TASK_INCLUDE,
         })
       : Promise.resolve([]),

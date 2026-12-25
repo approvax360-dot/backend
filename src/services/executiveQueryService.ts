@@ -1,6 +1,6 @@
 import { Prisma, SubtaskStatus } from '@prisma/client';
 import { AuthRequest } from '../middleware/auth';
-import prisma from '../database';
+import prisma, { NOT_SNAG_TASK } from '../database';
 import {
   buildTaskOrganizationFilter,
   buildTaskOrganizationFilterV2,
@@ -231,6 +231,7 @@ export async function countPendingApprovalsSummary(
           id: { in: candidateIds },
           status: { in: ['pending_approval', 'completed'] },
           ...taskNested,
+          AND: [NOT_SNAG_TASK],
         },
         select: { id: true, createdAt: true },
       })

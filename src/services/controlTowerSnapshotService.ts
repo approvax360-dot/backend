@@ -1,5 +1,5 @@
 import { AuthRequest } from '../middleware/auth';
-import prisma from '../database';
+import prisma, { NOT_SNAG_TASK } from '../database';
 import { getUserOrganizationId } from '../utils/organizationFilter';
 import {
   buildExecutiveTaskFilter,
@@ -100,6 +100,7 @@ export async function buildDepartmentHealthSummary(req: AuthRequest) {
           status: { in: ['pending_approval', 'completed'] },
           departmentId: { not: null },
           ...taskNested,
+          AND: [NOT_SNAG_TASK],
         },
         select: { id: true, departmentId: true },
       })

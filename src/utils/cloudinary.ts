@@ -135,6 +135,30 @@ function isAlreadyExistsError(error: any): boolean {
   );
 }
 
+const UPLOAD_RETRY_DELAYS_MS = [1_000, 3_000];
+
+/** Network blips and Cloudinary 5xx/429 are worth retrying; bad files and auth errors are not. */
+function isTransientUploadError(error: any): boolean {
+  const code = Number(error?.http_code ?? error?.error?.http_code);
+  if (code === 429 || code >= 500) return true;
+  if (code >= 400) return false;
+  const msg = String(error?.message ?? error?.error?.message ?? error ?? '').toLowerCase();
+  return /timeout|timed out|econnreset|etimedout|socket hang up|eai_again|enotfound|network|stream error/.test(msg);
+}
+
+async function withUploadRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      const delay = UPLOAD_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined || !isTransientUploadError(error)) throw error;
+      console.warn(`[Upload] ${label} attempt ${attempt + 1} failed (${error?.message ?? error}); retrying in ${delay}ms`);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
 /**
  * Upload a file from local filesystem to Cloudinary
  * Preserves original file format
@@ -170,7 +194,7 @@ export async function uploadFileToCloudinary(
       timeout: 120_000,
     };
 
-    const result = await cloudinary.uploader.upload(localFilePath, uploadOptions);
+    const result = await withUploadRetry(basename, () => cloudinary.uploader.upload(localFilePath, uploadOptions));
 
     return {
       url: withRawExtension(result.url, resourceType, fileExtension),
@@ -257,7 +281,7 @@ export async function uploadBufferToCloudinary(
     });
 
   try {
-    return await attempt(uniquePublicId(filename));
+    return await withUploadRetry(filename, () => attempt(uniquePublicId(filename)));
   } catch (first: any) {
     if (!isAlreadyExistsError(first)) {
       throw new Error(`Failed to upload to Cloudinary: ${first?.message || first}`);

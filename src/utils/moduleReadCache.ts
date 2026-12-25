@@ -19,6 +19,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { buildCacheKey } from './cacheProvider';
+import { runOnHeavyPool } from '../database';
 
 /** 7 days. */
 export const MODULE_READ_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -412,11 +413,12 @@ export class ModuleReadCache {
 
   private async runRefresh(key: string, job: RefreshJob): Promise<void> {
     const generation = this.generation;
-    const pending = (async () => {
+    // Background refreshes use the heavy pool so they never queue in front of user requests.
+    const pending = runOnHeavyPool(async () => {
       const value = await job.producer();
       this.storeLoaded(key, value, job.ttlMs, job.producer, generation);
       return value;
-    })();
+    });
     this.inflight.set(key, pending);
     try {
       await pending;

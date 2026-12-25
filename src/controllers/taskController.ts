@@ -5,6 +5,7 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 import { Response } from 'express';
 import { getTaskListOrder } from '../services/userTaskPrefs';
+import { resolveFlagIdByName } from '../services/flagService';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
@@ -379,16 +380,9 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       resolvedFlagId = flagId;
     } else if (flag || priorityFlag) {
       const flagName = flag || priorityFlag;
-      if (flagName && flagName !== 'NONE' && flagName !== 'none' && flagName !== '') {
-        const flagRecord = await prisma.flag.findUnique({
-          where: { name: flagName },
-        });
-        if (flagRecord) {
-          resolvedFlagId = flagRecord.id;
-        } else {
-          console.warn(`Flag not found: ${flagName}`);
-        }
-      }
+      const foundId = await resolveFlagIdByName(flagName);
+      if (foundId === undefined) console.warn(`Flag not found: ${flagName}`);
+      resolvedFlagId = foundId ?? null;
     }
 
     // Validate that recurrence and reminder are mutually exclusive
@@ -1510,7 +1504,10 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
         );
       } catch (cloudinaryError: any) {
         await fs.unlink(file.path).catch(() => {});
-        console.error('Cloudinary upload error:', cloudinaryError);
+        console.error(
+          `[Upload] cloud upload FAILED task=${actualTaskId} file="${displayName}" size=${file.size}:`,
+          cloudinaryError?.message ?? cloudinaryError,
+        );
         res.status(500).json({
           error: `Failed to upload “${displayName}” (${(file.size / 1024).toFixed(0)} KB). Please try again.`,
           details: cloudinaryError.message,
@@ -1522,33 +1519,53 @@ export const uploadAttachment = async (req: AuthRequest, res: Response): Promise
     // Delete local file after upload
     await fs.unlink(file.path).catch(() => {});
 
-    // Store Cloudinary URL in database
-    const attachment = await prisma.attachment.create({
-      data: {
-        taskId: actualTaskId,
-        userId: req.user!.userId,
-        filename: displayName,
-        filepath: cloudinaryResult.secure_url, // Store Cloudinary URL
-        fileSize: file.size,
-        mimeType: file.mimetype,
-      },
-      include: {
-        user: { select: { id: true, name: true, email: true } },
-      },
-    });
+    // Store Cloudinary URL in database (one retry — the file is already in the cloud).
+    const saveAttachment = () =>
+      prisma.attachment.create({
+        data: {
+          taskId: actualTaskId,
+          userId: req.user!.userId,
+          filename: displayName,
+          filepath: cloudinaryResult.secure_url, // Store Cloudinary URL
+          fileSize: file.size,
+          mimeType: file.mimetype,
+        },
+        include: {
+          user: { select: { id: true, name: true, email: true } },
+        },
+      });
+    let attachment;
+    try {
+      attachment = await saveAttachment().catch(async (firstErr) => {
+        console.warn(`[Upload] attachment save failed, retrying task=${actualTaskId}: ${firstErr?.message}`);
+        await new Promise((r) => setTimeout(r, 500));
+        return saveAttachment();
+      });
+    } catch (saveErr: any) {
+      console.error(
+        `[Upload] attachment NOT saved task=${actualTaskId} file="${displayName}" cloud=${cloudinaryResult.public_id}: ${saveErr?.message}`,
+      );
+      res.status(500).json({ error: `“${displayName}” could not be saved. Please try again.` });
+      return;
+    }
+    console.log(
+      `[Upload] saved task=${actualTaskId} attachment=${attachment.id} file="${displayName}" size=${file.size}`,
+    );
 
-    // Create activity log
-    await prisma.taskActivity.create({
-      data: {
-        taskId: actualTaskId,
-        userId: req.user!.userId,
-        action: 'attachment_added',
-        fieldName: null,
-        oldValue: null,
-        newValue: displayName,
-        description: `${user?.name || 'Someone'} uploaded ${displayName}`,
-      },
-    });
+    // The attachment is saved; a failed activity entry must not report the upload as failed.
+    void prisma.taskActivity
+      .create({
+        data: {
+          taskId: actualTaskId,
+          userId: req.user!.userId,
+          action: 'attachment_added',
+          fieldName: null,
+          oldValue: null,
+          newValue: displayName,
+          description: `${user?.name || 'Someone'} uploaded ${displayName}`,
+        },
+      })
+      .catch((err) => console.warn(`[Upload] activity log failed task=${actualTaskId}: ${err?.message}`));
 
     res.status(201).json(attachment);
   } catch (error: any) {
@@ -2173,29 +2190,11 @@ export const approveTask = async (req: AuthRequest, res: Response): Promise<void
   try {
     const { id } = req.params;
 
-    // Get task before approval to check current status
-    const taskBefore = await prisma.task.findUnique({
-      where: { id },
-      include: {
-        approvers: {
-          include: {
-            approver: { select: { id: true, name: true, email: true } },
-          },
-          orderBy: { levelOrder: 'asc' },
-        },
-      },
-    });
-
-    if (!taskBefore) {
-      res.status(404).json({ error: 'Task not found' });
-      return;
-    }
-
     const io = req.app.get('io');
     const result = await processApproval(id, req.user!.userId, io);
 
     if (!result.success) {
-      res.status(400).json({ error: result.error });
+      res.status(result.error === 'Task not found' ? 404 : 400).json({ error: result.error });
       return;
     }
 
@@ -2215,43 +2214,38 @@ export const approveTask = async (req: AuthRequest, res: Response): Promise<void
       },
     });
 
-    // Find the approver that was just approved
-    const approvedApprover = taskBefore.approvers.find(
-      (a) => a.approverUserId === req.user!.userId && a.status === 'pending'
-    );
-
-    // Create activity log entry
-    if (result.isComplete) {
-      await prisma.taskActivity.create({
-        data: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: 'completed',
-          fieldName: 'status',
-          oldValue: taskBefore.status,
-          newValue: 'completed',
-          description: `Task approved and completed by ${req.user!.email}`,
-        },
-      });
-    } else {
-      await prisma.taskActivity.create({
-        data: {
-          taskId: id,
-          userId: req.user!.userId,
-          action: 'approved',
-          fieldName: 'approval',
-          oldValue: 'pending',
-          newValue: 'approved',
-          description: `Approved at level ${approvedApprover?.levelOrder || 'unknown'}`,
-        },
-      });
-    }
-
     res.json({
       task,
       isComplete: result.isComplete,
       message: result.isComplete ? 'Task approved and completed' : 'Approval recorded',
     });
+
+    // Activity log is history only; written after the approver already has their answer.
+    const userId = req.user!.userId;
+    const email = req.user!.email;
+    void prisma.taskActivity
+      .create({
+        data: result.isComplete
+          ? {
+              taskId: id,
+              userId,
+              action: 'completed',
+              fieldName: 'status',
+              oldValue: result.previousStatus ?? null,
+              newValue: 'completed',
+              description: `Task approved and completed by ${email}`,
+            }
+          : {
+              taskId: id,
+              userId,
+              action: 'approved',
+              fieldName: 'approval',
+              oldValue: 'pending',
+              newValue: 'approved',
+              description: `Approved at level ${result.levelOrder ?? 'unknown'}`,
+            },
+      })
+      .catch((err) => console.error('Approve activity log failed:', err));
   } catch (error: any) {
     console.error('Approve task error:', error);
     res.status(500).json({ error: 'Failed to approve task' });
@@ -2671,7 +2665,6 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       startDate,
       dueDate,
       flagId,
-      flag, // Accept flag name as alternative to flagId
       projectId,      // Project ID
       folderId,       // Folder ID (must belong to projectId if both provided)
       recurrenceType,
@@ -2687,6 +2680,8 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       approvalTemplateId,
       manualApprovers,
     } = req.body;
+    // Flag name: `flag`, or `priorityFlag` as sent by the task edit form.
+    const flag = req.body.flag !== undefined ? req.body.flag : req.body.priorityFlag;
 
     // One read of the current row (also used to detect changes), alongside the edit check.
     const [oldTask, editDecision] = await Promise.all([
@@ -3040,11 +3035,9 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       }
       // If flag name is provided, find the flag by name
       else if (flag !== undefined && flag !== null && flag !== 'NONE') {
-        const flagRecord = await prisma.flag.findUnique({
-          where: { name: flag },
-        });
-        if (flagRecord) {
-          resolvedFlagId = flagRecord.id;
+        const foundId = await resolveFlagIdByName(flag);
+        if (foundId) {
+          resolvedFlagId = foundId;
         } else {
           console.warn(`Flag not found: ${flag}`);
           // Don't update if flag name not found - keep existing flag

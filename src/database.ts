@@ -1,33 +1,65 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { PrismaClient } from '@prisma/client';
+
+const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
+
+/**
+ * Three connection pools on the same database:
+ *  - main  — user reads (lists, task detail, counts)
+ *  - write — user writes (POST/PUT/PATCH/DELETE), never queued behind reads
+ *  - heavy — background cache refreshes, cron jobs, executive/org-wide reports
+ * Each lane can only hold its own connections, so a burst in one cannot starve
+ * the others.
+ */
+const MAIN_POOL = Number(process.env.DB_POOL_MAIN) || 40;
+const WRITE_POOL = Number(process.env.DB_POOL_WRITE) || 15;
+const HEAVY_POOL = Number(process.env.DB_POOL_HEAVY) || 8;
+
+function urlWithPool(size: number): string | undefined {
+  const raw = process.env.DATABASE_URL;
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    url.searchParams.set('maxPoolSize', String(size));
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
+
+function createBaseClient(pool: number, lane: string): PrismaClient {
+  const url = urlWithPool(pool);
+  const client = new PrismaClient({
+    ...(url ? { datasources: { db: { url } } } : {}),
+    log: [
+      { emit: 'stdout', level: 'error' },
+      // Query events are emitted so slow ones can be reported below; nothing is
+      // printed for fast queries.
+      { emit: 'event', level: 'query' },
+    ],
+  });
+  /**
+   * Slow-query reporter. Logs ONLY the collection, operation and duration —
+   * never the query text or parameters, which can contain user data.
+   */
+  (client as any).$on('query', (e: { query: string; duration: number }) => {
+    if (e.duration < SLOW_QUERY_MS) return;
+    const match = /db\.(\w+)\.(\w+)/.exec(e.query);
+    const collection = match?.[1] ?? 'unknown';
+    const operation = match?.[2] ?? 'unknown';
+    console.warn(`[slow-query] ${e.duration}ms ${collection}.${operation}${lane === 'main' ? '' : ` (${lane})`}`);
+  });
+  return client;
+}
 
 /**
  * Base client (un-extended). Used internally by the auto-organizationId
  * extension to resolve a parent task's tenant without re-triggering the
  * extension (which would recurse).
  */
-const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
-
-const basePrisma = new PrismaClient({
-  log: [
-    { emit: 'stdout', level: 'error' },
-    // Query events are emitted so slow ones can be reported below; nothing is
-    // printed for fast queries.
-    { emit: 'event', level: 'query' },
-  ],
-});
-
-/**
- * Slow-query reporter. Logs ONLY the collection, operation and duration —
- * never the query text or parameters, which can contain user data.
- * Threshold is configurable with SLOW_QUERY_MS (default 300ms).
- */
-(basePrisma as any).$on('query', (e: { query: string; duration: number }) => {
-  if (e.duration < SLOW_QUERY_MS) return;
-  const match = /db\.(\w+)\.(\w+)/.exec(e.query);
-  const collection = match?.[1] ?? 'unknown';
-  const operation = match?.[2] ?? 'unknown';
-  console.warn(`[slow-query] ${e.duration}ms ${collection}.${operation}`);
-});
+const basePrisma = createBaseClient(MAIN_POOL, 'main');
+const writeBasePrisma = createBaseClient(WRITE_POOL, 'write');
+const heavyBasePrisma = createBaseClient(HEAVY_POOL, 'heavy');
 
 /**
  * Track B dual-write safety net.
@@ -127,11 +159,14 @@ const queryExtension = Object.fromEntries(
  * specific ids or filters on `source` itself. Lookups by id still work, so a
  * snag task opened from a notification or from Snagger loads normally.
  */
+export const NOT_SNAG_TASK = {
+  OR: [{ source: { isSet: false } }, { source: null }, { source: { not: 'snag' } }],
+};
+
 function excludeSnagTasks(args: any): any {
   const where = args?.where;
   if (where && typeof where === 'object' && ('id' in where || 'source' in where)) return args;
-  const notSnag = { OR: [{ source: { isSet: false } }, { source: null }, { source: { not: 'snag' } }] };
-  return { ...(args ?? {}), where: where ? { AND: [where, notSnag] } : notSnag };
+  return { ...(args ?? {}), where: where ? { AND: [where, NOT_SNAG_TASK] } : NOT_SNAG_TASK };
 }
 
 const taskListOps = Object.fromEntries(
@@ -188,21 +223,49 @@ async function findApproversSkippingUnloadableTasks({ args, query }: any) {
   return out;
 }
 
-const prisma = basePrisma.$extends({
-  name: 'autoOrganizationId',
-  query: {
-    ...queryExtension,
-    task: taskListOps,
-    taskApprover: {
-      ...(queryExtension as any).taskApprover,
-      findMany: findApproversSkippingUnloadableTasks,
-    },
-  } as any,
-}) as unknown as PrismaClient;
+function extendClient(client: PrismaClient): PrismaClient {
+  return client.$extends({
+    name: 'autoOrganizationId',
+    query: {
+      ...queryExtension,
+      task: taskListOps,
+      taskApprover: {
+        ...(queryExtension as any).taskApprover,
+        findMany: findApproversSkippingUnloadableTasks,
+      },
+    } as any,
+  }) as unknown as PrismaClient;
+}
+
+const mainClient = extendClient(basePrisma);
+const writeClient = extendClient(writeBasePrisma);
+const heavyClient = extendClient(heavyBasePrisma);
+
+type PoolLane = 'heavy' | 'write';
+const poolLane = new AsyncLocalStorage<PoolLane>();
+
+/** Everything awaited inside `fn` (including timers it starts) queries through the heavy pool. */
+export function runOnHeavyPool<T>(fn: () => T): T {
+  return poolLane.run('heavy', fn);
+}
+
+/** Same as runOnHeavyPool, for the write pool. */
+export function runOnWritePool<T>(fn: () => T): T {
+  return poolLane.run('write', fn);
+}
+
+const prisma = new Proxy(mainClient, {
+  get(_target, prop) {
+    const lane = poolLane.getStore();
+    const client: any = lane === 'heavy' ? heavyClient : lane === 'write' ? writeClient : mainClient;
+    const value = client[prop];
+    return typeof value === 'function' ? value.bind(client) : value;
+  },
+}) as PrismaClient;
 
 export default prisma;
 
 // Graceful shutdown
 process.on('beforeExit', async () => {
-  await basePrisma.$disconnect();
+  await Promise.all([basePrisma.$disconnect(), writeBasePrisma.$disconnect(), heavyBasePrisma.$disconnect()]);
 });

@@ -242,32 +242,53 @@ export const uploadSubtaskAttachment = async (req: AuthRequest, res: Response) =
     // Delete local file
     await fs.unlink(file.path).catch(() => {});
 
-    const attachment = await prisma.subtaskAttachment.create({
-      data: {
-        subtaskId,
-        uploadedById: userId,
-        fileName: displayName,
-        fileUrl: cloudinaryResult.secure_url, // Store Cloudinary URL
-        fileSize: file.size,
-        mimeType: file.mimetype,
-      },
-      include: {
-        uploadedBy: { select: { id: true, name: true, email: true } },
-      },
-    });
-
-    // Create activity log
-    await prisma.subtaskActivity.create({
-      data: {
-        subtaskId,
-        userId,
-        action: 'attachment_added',
-        details: JSON.stringify({
+    // One retry — the file is already in the cloud.
+    const saveAttachment = () =>
+      prisma.subtaskAttachment.create({
+        data: {
+          subtaskId,
+          uploadedById: userId,
           fileName: displayName,
+          fileUrl: cloudinaryResult.secure_url, // Store Cloudinary URL
           fileSize: file.size,
-        }),
-      },
-    });
+          mimeType: file.mimetype,
+        },
+        include: {
+          uploadedBy: { select: { id: true, name: true, email: true } },
+        },
+      });
+    let attachment;
+    try {
+      attachment = await saveAttachment().catch(async (firstErr) => {
+        console.warn(`[SubtaskUpload] attachment save failed, retrying subtask=${subtaskId}: ${firstErr?.message}`);
+        await new Promise((r) => setTimeout(r, 500));
+        return saveAttachment();
+      });
+    } catch (saveErr: any) {
+      console.error(
+        `[SubtaskUpload] attachment NOT saved subtask=${subtaskId} file="${displayName}" cloud=${cloudinaryResult.public_id}: ${saveErr?.message}`,
+      );
+      res.status(500).json({ error: `“${displayName}” could not be saved. Please try again.` });
+      return;
+    }
+    console.log(
+      `[SubtaskUpload] saved subtask=${subtaskId} attachment=${attachment.id} file="${displayName}" size=${file.size}`,
+    );
+
+    // The attachment is saved; a failed activity entry must not report the upload as failed.
+    void prisma.subtaskActivity
+      .create({
+        data: {
+          subtaskId,
+          userId,
+          action: 'attachment_added',
+          details: JSON.stringify({
+            fileName: displayName,
+            fileSize: file.size,
+          }),
+        },
+      })
+      .catch((err) => console.warn(`[SubtaskUpload] activity log failed subtask=${subtaskId}: ${err?.message}`));
 
     res.status(201).json(attachment);
   } catch (error: any) {

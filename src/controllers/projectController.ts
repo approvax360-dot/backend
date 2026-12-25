@@ -81,8 +81,8 @@ export const getProjects = async (req: AuthRequest, res: Response): Promise<void
 
     const projects = await moduleReadCache.getOrLoad(
       cacheKey,
-      async () =>
-        prisma.project.findMany({
+      async () => {
+        const rows = await prisma.project.findMany({
           where,
           select: {
             id: true,
@@ -96,15 +96,24 @@ export const getProjects = async (req: AuthRequest, res: Response): Promise<void
             createdAt: true,
             updatedAt: true,
             createdBy: { select: { id: true, name: true, email: true } },
-            _count: {
-              select: {
-                tasks: true,
-                folders: true,
-              },
-            },
           },
           orderBy: { createdAt: 'desc' },
-        }),
+        });
+        // Relation `_count` scans tasks / folders per project; indexed groupBys do not.
+        const ids = rows.map((p) => p.id);
+        const [taskCounts, folderCounts] = ids.length
+          ? await Promise.all([
+              prisma.task.groupBy({ by: ['projectId'], where: { projectId: { in: ids } }, _count: { _all: true } }),
+              prisma.taskFolder.groupBy({ by: ['projectId'], where: { projectId: { in: ids } }, _count: { _all: true } }),
+            ])
+          : [[], []];
+        const tasksBy = new Map(taskCounts.map((c) => [c.projectId, c._count._all]));
+        const foldersBy = new Map(folderCounts.map((c) => [c.projectId, c._count._all]));
+        return rows.map((p) => ({
+          ...p,
+          _count: { tasks: tasksBy.get(p.id) ?? 0, folders: foldersBy.get(p.id) ?? 0 },
+        }));
+      },
       { route: 'GET /projects', orgId },
     );
 
