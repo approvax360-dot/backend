@@ -796,6 +796,7 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
     // Ensure dates are properly serialized
     const serializedTask = {
       ...taskWithIncludes,
+      priorityFlag: taskWithIncludes.flag?.name || taskWithIncludes.priority || 'NONE',
       subtasksReviewedByUser,
       createdAt: taskWithIncludes.createdAt ? new Date(taskWithIncludes.createdAt).toISOString() : null,
       updatedAt: taskWithIncludes.updatedAt ? new Date(taskWithIncludes.updatedAt).toISOString() : null,

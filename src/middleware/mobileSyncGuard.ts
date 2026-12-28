@@ -108,6 +108,11 @@ export const mobileSyncGuard = async (
     next();
     return;
   }
+  // Location batches are frequent and store their own records with idempotent IDs.
+  if ((req.originalUrl || req.url || '').split('?')[0] === '/api/attendance/sync') {
+    next();
+    return;
+  }
 
   const startedAt = Date.now();
   const ipAddress = extractClientIp(req);

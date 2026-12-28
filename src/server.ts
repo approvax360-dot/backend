@@ -33,6 +33,7 @@ import approvalTemplateRoutes from './routes/approvalTemplates';
 import dashboardRoutes from './routes/dashboard';
 import executiveRoutes from './routes/executive';
 import opsLogsRoutes from './routes/opsLogs';
+import attendanceRoutes from './routes/attendance';
 import userDashboardRoutes from './routes/userDashboard';
 import documentRoutes from './routes/documents';
 import meetingRoutes from './routes/meetings';
@@ -548,9 +549,12 @@ app.get('/api/routes', (req, res) => {
 // API routes
 // Key-protected diagnostics; failed key attempts count toward the brute-force limiter.
 app.use('/api/ops', authLimiter, opsLogsRoutes);
+// Batched location uploads use the background pool, away from interactive writes.
+app.use('/api/attendance/sync', (_req, _res, next) => runOnHeavyPool(() => next()));
 // Writes get their own connection pool so they never queue behind reads.
 app.use('/api', (req, _res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  if (req.path === '/attendance/sync') return next();
   return runOnWritePool(() => next());
 });
 // Mobile sync safety checkpoints (idempotency, conflict guard, user-wise audit log)
@@ -591,6 +595,7 @@ app.use('/api/subscriptions', subscriptionRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/reminders', reminderRoutes);
 app.use('/api/bank-holidays', bankHolidaysRoutes);
+app.use('/api/attendance', attendanceRoutes);
 app.use('/api/cheques', chequeRoutes);
 app.use('/api/workflow-templates', workflowTemplateRoutes);
 app.use('/api/vendors', vendorRoutes);

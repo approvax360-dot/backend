@@ -67,7 +67,8 @@ export function sseEventMiddleware(
     rawPath.startsWith('/api/auth') ||
     rawPath.startsWith('/api/events') ||
     rawPath.startsWith('/api/mobile-audit') ||
-    rawPath.startsWith('/api/upload')
+    rawPath.startsWith('/api/upload') ||
+    rawPath.startsWith('/api/attendance')
   ) {
     next();
     return;

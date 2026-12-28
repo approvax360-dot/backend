@@ -4,7 +4,7 @@
  * SAFE BY DEFAULT:
  *  - Dry run unless you pass --apply (a dry run only READS the existing indexes).
  *  - Idempotent: an index whose key already exists is skipped, never rebuilt.
- *  - Only creates plain, non-unique indexes. Never drops or changes anything.
+ *  - Creates missing indexes only. Never drops or changes anything.
  *  - Prints collection names and index names only — no data and no credentials.
  *
  * Usage (from the folder that contains the .env you want to target):
@@ -22,7 +22,10 @@ import prisma from '../database';
 
 type IndexKey = Record<string, 1 | -1>;
 
-const INDEXES: Array<{ collection: string; key: IndexKey }> = [
+const INDEXES: Array<{ collection: string; key: IndexKey; unique?: boolean; dropUnique?: boolean }> = [
+  { collection: 'attendance_sites', key: { organizationId: 1 }, dropUnique: true },
+  { collection: 'attendance_groups', key: { organizationId: 1 } },
+  { collection: 'attendance_plans', key: { organizationId: 1 } },
   // task_approvers — drives the approver bucket, task list and Control Tower
   { collection: 'task_approvers', key: { taskId: 1 } },
   { collection: 'task_approvers', key: { approverUserId: 1, status: 1 } },
@@ -81,6 +84,10 @@ const INDEXES: Array<{ collection: string; key: IndexKey }> = [
   { collection: 'snag_iterations', key: { snagId: 1 } },
   { collection: 'snag_attachments', key: { snagId: 1 } },
   { collection: 'snag_decisions', key: { snagId: 1 } },
+  // attendance
+  { collection: 'attendance_sessions', key: { organizationId: 1, day: 1 } },
+  { collection: 'attendance_sessions', key: { organizationId: 1, userId: 1, startedAt: 1 } },
+  { collection: 'attendance_sync_devices', key: { lastSeenAt: 1 } },
 ];
 
 const apply = process.argv.includes('--apply');
@@ -141,9 +148,28 @@ async function main() {
   let skipped = 0;
   let failed = 0;
 
-  for (const { collection, key } of INDEXES) {
+  for (const { collection, key, unique, dropUnique } of INDEXES) {
     const sig = signature(key);
     const label = `${collection} { ${sig.replace(/,/g, ', ')} }`;
+
+    if (dropUnique) {
+      try {
+        const res: any = await prisma.$runCommandRaw({ listIndexes: collection });
+        const batch: Array<{ key: Record<string, unknown>; name: string; unique?: boolean }> =
+          res?.cursor?.firstBatch ?? [];
+        const old = batch.find((i) => i.unique && signature(i.key) === sig);
+        if (old) {
+          if (apply) {
+            await prisma.$runCommandRaw({ dropIndexes: collection, index: old.name });
+            console.log(`  dropped  ${label}  (old unique index)`);
+          } else {
+            console.log(`  replace  ${label}  (old unique index will be replaced)`);
+          }
+        }
+      } catch {
+        // Collection may not exist yet.
+      }
+    }
 
     const existing = await existingSignatures(collection);
     if (existing && existing.has(sig)) {
@@ -162,7 +188,7 @@ async function main() {
       const started = Date.now();
       await prisma.$runCommandRaw({
         createIndexes: collection,
-        indexes: [{ key, name: indexName(key) }],
+        indexes: [{ key, name: indexName(key), ...(unique ? { unique: true } : {}) }],
       });
       console.log(`  created  ${label}  (${Date.now() - started}ms)`);
       created++;

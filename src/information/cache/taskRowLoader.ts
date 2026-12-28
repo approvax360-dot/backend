@@ -162,6 +162,7 @@ const TASK_DETAIL_BASE_SELECT = {
   statusId: true,
   priority: true,
   flagId: true,
+  flag: { select: { id: true, name: true, color: true } },
   requiresResubmission: true,
   rejectionReason: true,
   subtasksReviewed: true,

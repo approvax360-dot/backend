@@ -60,9 +60,7 @@ export function computeDueDateAttention(
   if (diffDays === 1) {
     return { urgency: 'tomorrow', label: 'Tomorrow', sortPriority: 2 };
   }
-  // Year is shown whenever it differs from the current one, so "Aug 6" can't be mistaken for this year.
-  const yearSuffix = due.getUTCFullYear() !== today.getUTCFullYear() ? `, ${due.getUTCFullYear()}` : '';
-  const label = `${MONTHS[due.getUTCMonth()]} ${due.getUTCDate()}${yearSuffix}`;
+  const label = `${MONTHS[due.getUTCMonth()]} ${due.getUTCDate()}, ${due.getUTCFullYear()}`;
   if (isCompleted) {
     return { urgency: 'upcoming', label, sortPriority: 4 };
   }
