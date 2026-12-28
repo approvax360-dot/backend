@@ -34,6 +34,7 @@ import dashboardRoutes from './routes/dashboard';
 import executiveRoutes from './routes/executive';
 import opsLogsRoutes from './routes/opsLogs';
 import attendanceRoutes from './routes/attendance';
+import { maintainAttendancePhotos } from './services/attendancePhotos';
 import userDashboardRoutes from './routes/userDashboard';
 import documentRoutes from './routes/documents';
 import meetingRoutes from './routes/meetings';
@@ -814,6 +815,18 @@ cron.schedule('* * * * *', async () => {
 }, {
   timezone: 'UTC'
 });
+
+// Attendance selfies are kept for 7 days.
+const runAttendancePhotoMaintenance = async () => {
+  try {
+    const { deleted, uploaded } = await maintainAttendancePhotos();
+    if (deleted || uploaded) console.log(`[Cron] Attendance selfies — deleted ${deleted}, uploaded ${uploaded}`);
+  } catch (error) {
+    console.error('[Cron] Attendance selfie maintenance error:', error);
+  }
+};
+cron.schedule('20 * * * *', runAttendancePhotoMaintenance, { timezone: 'UTC' });
+setTimeout(() => void runOnHeavyPool(runAttendancePhotoMaintenance), 2 * 60 * 1000).unref();
 
 // Recover stuck Momentum award claims (claim without confirmed signal).
 // Runs every 15 minutes; no-op when the claim collection is empty.

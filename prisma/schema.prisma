@@ -3327,13 +3327,17 @@ model AttendanceSession {
 }
 
 model AttendancePhoto {
-  id             String   @id @map("_id")
+  id             String    @id @map("_id")
   organizationId String
   userId         String
-  data           String
+  data           String // Base64 kept only until the Cloudinary upload succeeds
   mimeType       String
-  createdAt      DateTime @default(now())
+  url            String?
+  publicId       String?
+  expiresAt      DateTime?
+  createdAt      DateTime  @default(now())
 
+  @@index([expiresAt])
   @@map("attendance_photos")
 }
 

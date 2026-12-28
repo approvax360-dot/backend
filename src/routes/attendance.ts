@@ -23,6 +23,7 @@ import {
   ScheduleType,
 } from '../services/attendancePlans';
 import { attendanceLocks, attendanceSyncConfig, getDeviceSchedule } from '../services/attendanceSchedule';
+import { readAttendancePhoto, saveAttendancePhoto } from '../services/attendancePhotos';
 
 const router = Router();
 router.use(authenticate);
@@ -841,14 +842,9 @@ router.post(
         if (correction) flags.push('clock_corrected');
         if (start.accuracy > MAX_ACCURACY_METERS) flags.push('low_accuracy_punch_in');
 
-        const savePhoto = !rejection && !!photo;
-        if (savePhoto) {
-          await prisma.attendancePhoto.upsert({
-            where: { id },
-            create: { id, organizationId: org, userId, data: photo!.data, mimeType: photo!.mimeType },
-            update: { data: photo!.data, mimeType: photo!.mimeType },
-          });
-        }
+        // Rejected attempts keep their selfie too, so admins can review them.
+        const savePhoto = !!photo;
+        if (photo) await saveAttendancePhoto(id, org, userId, photo);
 
         existing = await prisma.attendanceSession.create({
           data: {
@@ -987,10 +983,11 @@ router.get(
   '/sessions/:id/photo',
   handle(async (req, res) => {
     const session = await readableSession(req);
-    const photo = await prisma.attendancePhoto.findUnique({ where: { id: session.id } });
+    const photo = await readAttendancePhoto(session.id);
+    if (photo === 'expired') throw new HttpError(410, 'This photo was removed after 7 days');
     if (!photo) throw new HttpError(404, 'Photo not found');
     res.setHeader('Cache-Control', 'private, no-store');
-    res.type(photo.mimeType).send(Buffer.from(photo.data, 'base64'));
+    res.type(photo.mimeType).send(photo.body);
   }),
 );
 

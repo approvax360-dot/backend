@@ -88,6 +88,7 @@ const INDEXES: Array<{ collection: string; key: IndexKey; unique?: boolean; drop
   { collection: 'attendance_sessions', key: { organizationId: 1, day: 1 } },
   { collection: 'attendance_sessions', key: { organizationId: 1, userId: 1, startedAt: 1 } },
   { collection: 'attendance_sync_devices', key: { lastSeenAt: 1 } },
+  { collection: 'attendance_photos', key: { expiresAt: 1 } },
 ];
 
 const apply = process.argv.includes('--apply');
