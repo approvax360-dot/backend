@@ -33,6 +33,8 @@ import approvalTemplateRoutes from './routes/approvalTemplates';
 import dashboardRoutes from './routes/dashboard';
 import executiveRoutes from './routes/executive';
 import opsLogsRoutes from './routes/opsLogs';
+import adminLoadTestRoutes from './routes/adminLoadTest';
+import { isInternalLoadBurst } from './utils/loadBurst';
 import attendanceRoutes from './routes/attendance';
 import { maintainAttendancePhotos } from './services/attendancePhotos';
 import userDashboardRoutes from './routes/userDashboard';
@@ -80,6 +82,7 @@ import interviewResponseRoutes from './routes/interviewResponse';
 import { seedMorningMailPackages } from './services/mail/seedMailPackages';
 import { tickMailPackages } from './services/mail/mailPackageRunner';
 import prisma, { runOnHeavyPool, runOnWritePool } from './database';
+import { queryGuardResponseMiddleware, startQueryGuardWatchdog } from './utils/mongoQueryGuard';
 import { warmActiveUserCaches } from './jobs/userCacheWarm';
 import { ensureDefaultFlags } from './services/flagService';
 import cron from 'node-cron';
@@ -375,7 +378,10 @@ const generalLimiter = failureRateLimiter({
   message: 'Server is busy. Please wait a moment and try again.',
   retryAfterS: Math.ceil(parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000') / 1000),
   skip: (req) =>
-    req.method === 'OPTIONS' || req.originalUrl.startsWith('/api/events/stream') || isLoadTestBypass(req),
+    req.method === 'OPTIONS' ||
+    req.originalUrl.startsWith('/api/events/stream') ||
+    isLoadTestBypass(req) ||
+    isInternalLoadBurst(req),
 });
 
 // Auth endpoints: 50 failed attempts per 30 seconds per IP (brute-force guard).
@@ -385,7 +391,7 @@ const authLimiter = failureRateLimiter({
   code: 'AUTH_RATE_LIMIT',
   message: 'Too many authentication requests. Please wait a moment.',
   retryAfterS: 5,
-  skip: (req) => req.method === 'OPTIONS' || isLoadTestBypass(req),
+  skip: (req) => req.method === 'OPTIONS' || isLoadTestBypass(req) || isInternalLoadBurst(req),
 });
 
 // Apply general limiter to all routes (OPTIONS already handled above)
@@ -552,6 +558,8 @@ app.get('/api/routes', (req, res) => {
 app.use('/api/ops', authLimiter, opsLogsRoutes);
 // Batched location uploads use the background pool, away from interactive writes.
 app.use('/api/attendance/sync', (_req, _res, next) => runOnHeavyPool(() => next()));
+// Stopped/busy reads become 503 so the client can retry once the pool is free.
+app.use('/api', queryGuardResponseMiddleware);
 // Writes get their own connection pool so they never queue behind reads.
 app.use('/api', (req, _res, next) => {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
@@ -576,6 +584,7 @@ app.use('/api/approvals', approvalAttentionRoutes);
 app.use('/api/workspace', workspaceRoutes);
 app.use('/api/subtasks', subtaskRoutes);
 app.use('/api/admin/templates', approvalTemplateRoutes);
+app.use('/api/admin', adminLoadTestRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 // Org-wide executive aggregates run on the heavy pool, away from per-user requests.
 app.use('/api/executive', (_req, _res, next) => runOnHeavyPool(() => next()), executiveRoutes);
@@ -910,6 +919,7 @@ const startServer = async () => {
       console.log(
         `[module-cache] ready (empty=${moduleReadCache.isEmpty} size=${cacheStats.size} log=logs/module-read-cache.log)`,
       );
+      startQueryGuardWatchdog();
 
       // Phase 2: boot-warm slim users/projects/depts + idle Mongo ping/re-warm.
       void runOnHeavyPool(() => startLookupWarmAndIdleKeepAlive()).catch((err: any) => {
