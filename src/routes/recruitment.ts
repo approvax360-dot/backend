@@ -8,6 +8,7 @@ import {
   createRequisition,
   getRecruitmentMeta,
   getRecruitmentOfferTemplate,
+  getRecruitmentEvaluationTemplates,
   getRecruitmentOverview,
   getRequisition,
   listCandidates,
@@ -20,6 +21,9 @@ import {
   sendOfferLetter,
   saveStages,
   saveRecruitmentOfferTemplate,
+  saveRecruitmentDefaultEvaluationTemplate,
+  applyRequisitionEvaluationTemplate,
+  saveApplicationEvaluationCloseout,
   saveWorkLocation,
   previewResume,
   previewResumeFile,
@@ -39,6 +43,8 @@ router.use(authenticate);
 router.get('/meta', getRecruitmentMeta);
 router.get('/offer-template', getRecruitmentOfferTemplate);
 router.put('/offer-template', saveRecruitmentOfferTemplate);
+router.get('/evaluation-templates', getRecruitmentEvaluationTemplates);
+router.put('/evaluation-templates/default', saveRecruitmentDefaultEvaluationTemplate);
 router.post('/job-roles', createJobRole);
 router.post('/work-locations', createWorkLocation);
 router.put('/work-locations', saveWorkLocation);
@@ -49,6 +55,7 @@ router.get('/requisitions/:id', getRequisition);
 router.put('/requisitions/:id/status', updateRequisitionStatus);
 router.post('/requisitions/:id/close-to-offer', closeInterviewsToOffer);
 router.put('/requisitions/:id/stages', saveStages);
+router.post('/requisitions/:id/evaluation-template', applyRequisitionEvaluationTemplate);
 router.post('/resumes/scan', upload.single('file'), scanResume);
 router.get('/resumes/preview', previewResume);
 router.get('/resumes/file', previewResumeFile);
@@ -58,6 +65,7 @@ router.post('/consultancies', saveConsultancy);
 router.put('/consultancies/:id', saveConsultancy);
 router.get('/candidates', listCandidates);
 router.put('/applications/:applicationId', updateApplication);
+router.put('/applications/:applicationId/evaluation-closeout', saveApplicationEvaluationCloseout);
 router.put('/applications/:applicationId/review', reviewCandidate);
 router.post('/applications/:applicationId/interviews', scheduleInterview);
 router.post('/requisitions/:id/interviews/bulk', scheduleInterviewsBulk);

@@ -96,6 +96,15 @@ export function describePolygon(points: GeoPoint[]): { latitude: number; longitu
 
 export type BoundaryFn = (latitude: number, longitude: number) => number;
 
+/** Finds the location containing a point, or the nearest one. */
+export function locateIn(sites: SiteSnapshot[], latitude: number, longitude: number) {
+  const ranked = sites
+    .map((l) => ({ l, d: boundaryDistance(l)(latitude, longitude) }))
+    .sort((x, y) => x.d - y.d);
+  const inside = ranked.filter((x) => x.d <= 0).sort((x, y) => x.l.radiusMeters - y.l.radiusMeters)[0];
+  return { inside: inside?.l ?? null, nearest: inside ?? ranked[0] ?? null };
+}
+
 /** Returns a function giving metres outside the boundary; zero or negative means inside. */
 export function boundaryDistance(site: SiteSnapshot): BoundaryFn {
   if (!isPolygon(site)) {

@@ -33,6 +33,7 @@ export interface LocationDef extends SiteSnapshot {
   id: string;
   enabled: boolean;
   photoRequired: boolean;
+  punchOutPhotoRequired?: boolean;
   isDefault: boolean;
 }
 
@@ -55,6 +56,7 @@ export interface DayPlan {
   plans: ResolvedPlan[];
   locations: SiteSnapshot[];
   photoRequired: boolean;
+  punchOutPhotoRequired?: boolean;
 }
 
 export type VisitStatus = 'pending' | 'visited' | 'late' | 'short' | 'missed' | 'out_of_order' | 'unverified' | 'optional';
@@ -168,6 +170,7 @@ export function resolveDayPlan(
     plans: resolved,
     locations: used.map(snapshot),
     photoRequired: used.some((l) => l.photoRequired),
+    punchOutPhotoRequired: used.some((l) => l.punchOutPhotoRequired),
   };
 }
 

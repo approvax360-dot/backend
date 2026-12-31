@@ -10,7 +10,7 @@ import {
   SiteSnapshot,
   TrackRecord,
 } from '../services/attendanceCalculation';
-import { boundaryDistance, describePolygon, GeoPoint, MAX_POLYGON_POINTS } from '../services/attendanceGeo';
+import { describePolygon, GeoPoint, locateIn, MAX_POLYGON_POINTS } from '../services/attendanceGeo';
 import {
   DayPlan,
   evaluateVisits,
@@ -23,7 +23,7 @@ import {
   ScheduleType,
 } from '../services/attendancePlans';
 import { attendanceLocks, attendanceSyncConfig, getDeviceSchedule } from '../services/attendanceSchedule';
-import { readAttendancePhoto, saveAttendancePhoto } from '../services/attendancePhotos';
+import { endPhotoId, readAttendancePhoto, saveAttendancePhoto } from '../services/attendancePhotos';
 
 const router = Router();
 router.use(authenticate);
@@ -58,6 +58,11 @@ function orgOf(req: AuthRequest): string {
 
 const isAdmin = (req: AuthRequest) => req.user?.role === 'admin' || !!req.user?.isSuperAdmin;
 const canViewTeam = (req: AuthRequest) => isAdmin(req) || req.user?.role === 'director';
+const canConfigureAttendance = (req: AuthRequest) => isAdmin(req);
+
+function requireAttendancePermission(req: AuthRequest, _resource?: string, _action?: string) {
+  if (!isAdmin(req)) throw new HttpError(403, 'Only admins can configure attendance');
+}
 
 function requireAdmin(req: AuthRequest) {
   if (!isAdmin(req)) throw new HttpError(403, 'Only admins can configure attendance');
@@ -133,6 +138,7 @@ function toLocation(row: any): LocationDef {
     polygon,
     enabled: row.enabled,
     photoRequired: row.photoRequired,
+    punchOutPhotoRequired: row.punchOutPhotoRequired === true,
     // Sites created before visit plans existed apply to everyone.
     isDefault: row.isDefault ?? true,
   };
@@ -209,6 +215,7 @@ function primarySite(plan: DayPlan) {
     exitBufferMeters: first.exitBufferMeters,
     enabled: true,
     photoRequired: plan.photoRequired,
+    punchOutPhotoRequired: !!plan.punchOutPhotoRequired,
   };
 }
 
@@ -243,6 +250,8 @@ const SUMMARY_SELECT = {
   calculatedUntil: true,
   lastSyncedAt: true,
   hasPhoto: true,
+  hasEndPhoto: true,
+  endLocation: true,
   flags: true,
 } as const;
 
@@ -281,8 +290,8 @@ router.get(
       site: primarySite(plan),
       plan,
       schedule,
-      canConfigure: isAdmin(req),
-      canViewTeam: canViewTeam(req),
+      canConfigure: await canConfigureAttendance(req),
+      canViewTeam: await canViewTeam(req),
       sampleSetupAvailable: isAdmin(req) && sampleSetupEnabled(req),
       serverTime: new Date().toISOString(),
     });
@@ -296,7 +305,7 @@ router.get(
     const day = typeof req.query.day === 'string' && req.query.day ? validDay(req.query.day) : istDay(Date.now());
     let userId = req.user!.userId;
     if (typeof req.query.userId === 'string' && req.query.userId && req.query.userId !== userId) {
-      if (!canViewTeam(req)) throw new HttpError(403, 'You do not have permission to view this plan');
+      if (!(await canViewTeam(req))) throw new HttpError(403, 'You do not have permission to view this plan');
       userId = req.query.userId;
     }
     res.json({ plan: await dayPlanFor(org, userId, day) });
@@ -322,7 +331,7 @@ async function checkUsers(org: string, ids: string[]) {
 router.get(
   '/setup',
   handle(async (req, res) => {
-    requireAdmin(req);
+    if (!(await canConfigureAttendance(req))) throw new HttpError(403, 'You do not have permission to configure attendance');
     const org = orgOf(req);
     const [setup, users] = await Promise.all([getSetup(org), orgUsers(org)]);
     res.json({ ...setup, users });
@@ -367,6 +376,7 @@ function parseLocationBody(b: any, userId: string) {
     polygon: polygon ? json(polygon) : null,
     enabled: b.enabled !== false,
     photoRequired: b.photoRequired !== false,
+    punchOutPhotoRequired: b.punchOutPhotoRequired === true,
     isDefault: b.isDefault === true,
     updatedById: userId,
   };
@@ -390,7 +400,7 @@ async function createLocation(org: string, data: ReturnType<typeof parseLocation
 router.post(
   '/locations',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.locations', 'create');
     const org = orgOf(req);
     const data = parseLocationBody(req.body ?? {}, req.user!.userId);
     const row = await attendanceLocks.run(`setup:${org}`, () => createLocation(org, data));
@@ -402,7 +412,7 @@ router.post(
 router.put(
   '/locations/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.locations', 'edit');
     const org = orgOf(req);
     const data = parseLocationBody(req.body ?? {}, req.user!.userId);
     const existing = await prisma.attendanceSite.findFirst({ where: { id: req.params.id, organizationId: org } });
@@ -416,7 +426,7 @@ router.put(
 router.delete(
   '/locations/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.locations', 'delete');
     const org = orgOf(req);
     const setup = await loadSetup(org);
     const users = setup.plans.filter((p) => p.stops.some((s) => s.locationId === req.params.id));
@@ -440,7 +450,7 @@ async function parseGroupBody(org: string, b: any) {
 router.post(
   '/groups',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.groups', 'create');
     const org = orgOf(req);
     const data = await parseGroupBody(org, req.body ?? {});
     const group = await prisma.attendanceGroup.create({ data: { organizationId: org, ...data } });
@@ -452,7 +462,7 @@ router.post(
 router.put(
   '/groups/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.groups', 'edit');
     const org = orgOf(req);
     const data = await parseGroupBody(org, req.body ?? {});
     const { count } = await prisma.attendanceGroup.updateMany({ where: { id: req.params.id, organizationId: org }, data });
@@ -465,7 +475,7 @@ router.put(
 router.delete(
   '/groups/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.groups', 'delete');
     const org = orgOf(req);
     const setup = await loadSetup(org);
     const plans = setup.plans.filter((p) => p.groupIds.includes(req.params.id));
@@ -543,7 +553,7 @@ async function parsePlanBody(org: string, b: any) {
 router.post(
   '/plans',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.plans', 'create');
     const org = orgOf(req);
     const data = await parsePlanBody(org, req.body ?? {});
     const row = await prisma.attendancePlan.create({ data: { organizationId: org, ...data } });
@@ -555,7 +565,7 @@ router.post(
 router.put(
   '/plans/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.plans', 'edit');
     const org = orgOf(req);
     const data = await parsePlanBody(org, req.body ?? {});
     const existing = await prisma.attendancePlan.findFirst({ where: { id: req.params.id, organizationId: org } });
@@ -569,7 +579,7 @@ router.put(
 router.delete(
   '/plans/:id',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAttendancePermission(req, 'attendance.plans', 'delete');
     const org = orgOf(req);
     const { count } = await prisma.attendancePlan.deleteMany({ where: { id: req.params.id, organizationId: org } });
     if (!count) throw new HttpError(404, 'Plan not found');
@@ -590,7 +600,7 @@ async function clearSample(org: string) {
 router.post(
   '/sample-setup',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAdmin(req);
     if (!sampleSetupEnabled(req)) throw new HttpError(403, 'Sample data is only available on the testing environment');
     const org = orgOf(req);
     const b = req.body ?? {};
@@ -675,7 +685,7 @@ router.post(
 router.delete(
   '/sample-setup',
   handle(async (req, res) => {
-    requireAdmin(req);
+    await requireAdmin(req);
     if (!sampleSetupEnabled(req)) throw new HttpError(403, 'Sample data is only available on the testing environment');
     const org = orgOf(req);
     await attendanceLocks.run(`setup:${org}`, () => clearSample(org));
@@ -768,11 +778,7 @@ router.post(
         const start = parseLocation(s.start, 'punch-in location');
         const photo = parsePhoto(s.photo);
 
-        const ranked = plan.locations
-          .map((l) => ({ l, d: boundaryDistance(l)(start.latitude, start.longitude) }))
-          .sort((x, y) => x.d - y.d);
-        const inside = ranked.filter((x) => x.d <= 0).sort((x, y) => x.l.radiusMeters - y.l.radiusMeters)[0];
-        const nearest = inside ?? ranked[0];
+        const { inside, nearest } = locateIn(plan.locations, start.latitude, start.longitude);
 
         let rejection: string | null = null;
         if (!nearest) rejection = 'No attendance location is assigned to you for this day';
@@ -883,9 +889,41 @@ router.post(
       let endMs: number | null = existing.endedAt ? existing.endedAt.getTime() : null;
       const flags = new Set(existing.flags);
 
+      const sessionPlan = existing.plan as unknown as DayPlan | null;
+      let punchOutRejection: string | null = null;
+      let endLocation: Record<string, unknown> | null = null;
+      let hasEndPhoto = !!existing.hasEndPhoto;
+
       if (endMs === null && requestedEnd !== null) {
-        endMs = Math.min(Math.max(startMs, requestedEnd), limit, Math.max(now, startMs));
-        if (s.endReason === 'max_duration') flags.add('max_duration');
+        const automatic = s.endReason === 'max_duration' || s.endReason === 'logout';
+        if (automatic) {
+          flags.add(s.endReason === 'logout' ? 'closed_by_logout' : 'max_duration');
+        } else if (s.end) {
+          const end = parseLocation(s.end, 'punch-out location');
+          const endPhoto = parsePhoto(s.endPhoto);
+          const sites = sessionPlan?.locations?.length ? sessionPlan.locations : [existing.site as unknown as SiteSnapshot];
+          const { inside, nearest } = locateIn(sites, end.latitude, end.longitude);
+          if (end.isMocked) punchOutRejection = 'Mock location detected at punch-out';
+          else if (!inside) {
+            punchOutRejection = `You were ${Math.round(nearest!.d)} m outside ${nearest!.l.name}. Punch out from one of your assigned locations.`;
+          } else if (end.accuracy > 200) {
+            punchOutRejection = `GPS accuracy at punch-out was too low (±${Math.round(end.accuracy)} m). Please try again.`;
+          } else if (sessionPlan?.punchOutPhotoRequired && !endPhoto) {
+            punchOutRejection = 'A selfie is required for punch-out';
+          } else {
+            endLocation = { ...end, locationId: inside.id ?? null, locationName: inside.name };
+            if (endPhoto) {
+              await saveAttendancePhoto(endPhotoId(id), org, userId, endPhoto);
+              hasEndPhoto = true;
+            }
+          }
+        } else {
+          // Older app versions do not send a punch-out location.
+          flags.add('unverified_punch_out');
+        }
+        if (!punchOutRejection) {
+          endMs = Math.min(Math.max(startMs, requestedEnd), limit, Math.max(now, startMs));
+        }
       }
       if (endMs === null && now > limit) {
         // Allow the device to finish uploading offline data before closing.
@@ -926,9 +964,17 @@ router.post(
           status: endMs === null ? 'active' : 'completed',
           lastSyncedAt: new Date(now),
           flags: [...flags],
+          ...(endLocation ? { endLocation: json(endLocation), hasEndPhoto } : {}),
         },
       });
-      return { acknowledged, session: summary(updated) };
+      return {
+        acknowledged,
+        session: summary(updated),
+        punchOutRejection,
+        sessionPlan: sessionPlan
+          ? { locations: sessionPlan.locations, punchOutPhotoRequired: !!sessionPlan.punchOutPhotoRequired }
+          : { locations: [existing.site], punchOutPhotoRequired: false },
+      };
     });
 
     const [schedule, plan] = await Promise.all([
@@ -945,7 +991,7 @@ router.get(
     const org = orgOf(req);
     const day = typeof req.query.day === 'string' && req.query.day ? validDay(req.query.day) : istDay(Date.now());
     const team = req.query.scope === 'team';
-    if (team && !canViewTeam(req)) throw new HttpError(403, 'You do not have permission to view team attendance');
+    if (team && !(await canViewTeam(req))) throw new HttpError(403, 'You do not have permission to view team attendance');
 
     const where: Prisma.AttendanceSessionWhereInput = { organizationId: org, day };
     if (!team) where.userId = req.user!.userId;
@@ -965,7 +1011,7 @@ async function readableSession(req: AuthRequest) {
   const org = orgOf(req);
   const session = await prisma.attendanceSession.findUnique({ where: { id: req.params.id } });
   if (!session || session.organizationId !== org) throw new HttpError(404, 'Attendance session not found');
-  if (session.userId !== req.user!.userId && !canViewTeam(req)) {
+  if (session.userId !== req.user!.userId && !(await canViewTeam(req))) {
     throw new HttpError(403, 'You do not have permission to view this attendance');
   }
   return session;
@@ -983,7 +1029,7 @@ router.get(
   '/sessions/:id/photo',
   handle(async (req, res) => {
     const session = await readableSession(req);
-    const photo = await readAttendancePhoto(session.id);
+    const photo = await readAttendancePhoto(req.query.kind === 'out' ? endPhotoId(session.id) : session.id);
     if (photo === 'expired') throw new HttpError(410, 'This photo was removed after 7 days');
     if (!photo) throw new HttpError(404, 'Photo not found');
     res.setHeader('Cache-Control', 'private, no-store');
@@ -994,7 +1040,9 @@ router.get(
 router.post(
   '/sessions/:id/close',
   handle(async (req, res) => {
-    requireAdmin(req);
+    if (!canViewTeam(req)) {
+      throw new HttpError(403, 'You do not have permission to close this session');
+    }
     const session = await readableSession(req);
     const result = await attendanceLocks.run(`user:${session.organizationId}:${session.userId}`, async () => {
       const current = await prisma.attendanceSession.findUnique({ where: { id: session.id } });

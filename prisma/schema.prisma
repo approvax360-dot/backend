@@ -3035,7 +3035,7 @@ model RecruitmentRequisition {
   salaryMin           Float?
   salaryMax           Float?
   workLocation        String?
-  priority            String       @default("normal")
+  priority            String       @default("p3") // p0 under 15 days | p1 30 | p2 45 | p3 60
   targetJoiningDate   DateTime?
   justification       String?
   vacancyType         String       @default("new")
@@ -3244,6 +3244,7 @@ model AttendanceSite {
   exitBufferMeters Int      @default(30)
   enabled          Boolean  @default(true)
   photoRequired    Boolean  @default(true)
+  punchOutPhotoRequired Boolean?
   shape            String? // 'circle' | 'polygon'
   polygon          Json? // [{ latitude, longitude }]
   isDefault        Boolean? // Used by people with no visit plan for the day
@@ -3317,6 +3318,8 @@ model AttendanceSession {
   calculatedUntil DateTime
   lastSyncedAt    DateTime
   hasPhoto        Boolean   @default(false)
+  hasEndPhoto     Boolean?
+  endLocation     Json?
   flags           String[]
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt

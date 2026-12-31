@@ -44,6 +44,30 @@ async function resolveOrgId(): Promise<string | null> {
   return groups[0]?.organizationId ?? null;
 }
 
+async function seedLoadTestUsers(organizationId: string, count: number): Promise<number> {
+  const wanted = Array.from({ length: count }, (_, i) => loadTestEmail(i + 1));
+  const existing = await prisma.user.findMany({ where: { email: { in: wanted } }, select: { email: true } });
+  const have = new Set(existing.map((u) => u.email));
+  const missing = wanted.filter((e) => !have.has(e));
+  if (missing.length) {
+    const password = await hashPassword(process.env.LOADTEST_USERS_PASSWORD || 'LoadTest@123');
+    await prisma.user.createMany({
+      data: missing.map((email) => ({
+        name: `Load Test ${email.slice(8, 11)}`,
+        email,
+        password,
+        role: 'assignee',
+        organizationId,
+        active: true,
+      })),
+    });
+    console.log(`[load-test-users] created ${missing.length} accounts in org ${organizationId}`);
+  }
+  return prisma.user.count({
+    where: { email: { in: wanted }, active: true, organizationId },
+  });
+}
+
 export async function ensureLoadTestUsers(): Promise<void> {
   if (process.env.LOADTEST_USERS_ENABLED !== 'true') return;
   const count = Math.max(1, parseInt(process.env.LOADTEST_USERS_COUNT || '100', 10));
@@ -60,24 +84,12 @@ export async function ensureLoadTestUsers(): Promise<void> {
     return;
   }
 
-  const wanted = Array.from({ length: count }, (_, i) => loadTestEmail(i + 1));
-  const existing = await prisma.user.findMany({ where: { email: { in: wanted } }, select: { email: true } });
-  const have = new Set(existing.map((u) => u.email));
-  const missing = wanted.filter((e) => !have.has(e));
-  if (!missing.length) return;
+  await seedLoadTestUsers(organizationId, count);
+}
 
-  const password = await hashPassword(process.env.LOADTEST_USERS_PASSWORD || 'LoadTest@123');
-  await prisma.user.createMany({
-    data: missing.map((email) => ({
-      name: `Load Test ${email.slice(8, 11)}`,
-      email,
-      password,
-      role: 'assignee',
-      organizationId,
-      active: true,
-    })),
-  });
-  console.log(`[load-test-users] created ${missing.length} accounts in org ${organizationId}`);
+/** Admin load page: make sure N distinct sandbox users exist in this organisation. */
+export async function ensureLoadTestUsersForBurst(organizationId: string, count: number): Promise<number> {
+  return seedLoadTestUsers(organizationId, count);
 }
 
 const TASK_ID_PATH = /^\/api\/tasks\/([0-9a-fA-F-]{24,36})(?:\/|$)/;

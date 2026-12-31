@@ -3,6 +3,8 @@ import { deleteFileFromCloudinary, uploadBufferToCloudinary } from '../utils/clo
 
 const FOLDER = 'Attendance';
 export const PHOTO_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const END_PHOTO_SUFFIX = ':out';
+export const endPhotoId = (sessionId: string) => `${sessionId}${END_PHOTO_SUFFIX}`;
 
 type PhotoRow = {
   id: string;
@@ -103,7 +105,14 @@ export async function maintainAttendancePhotos(): Promise<{ deleted: number; upl
       for (const p of expired) {
         try {
           if (p.publicId) await deleteFileFromCloudinary(p.publicId);
-          await prisma.attendanceSession.updateMany({ where: { id: p.id }, data: { hasPhoto: false } });
+          if (p.id.endsWith(END_PHOTO_SUFFIX)) {
+            await prisma.attendanceSession.updateMany({
+              where: { id: p.id.slice(0, -END_PHOTO_SUFFIX.length) },
+              data: { hasEndPhoto: false },
+            });
+          } else {
+            await prisma.attendanceSession.updateMany({ where: { id: p.id }, data: { hasPhoto: false } });
+          }
           await prisma.attendancePhoto.deleteMany({ where: { id: p.id } });
           deleted++;
           progress++;
