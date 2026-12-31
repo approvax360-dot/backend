@@ -10,11 +10,15 @@ import {
   deleteFlag,
 } from '../controllers/settingsController';
 import { authenticate, requireRole } from '../middleware/auth';
+import { getMyTaskPrefs, updateMyTaskPrefs } from '../controllers/taskPrefsController';
 
 const router = express.Router();
 
 // Public routes (read-only) - anyone authenticated can read
 router.use(authenticate);
+
+router.get('/preferences', getMyTaskPrefs);
+router.put('/preferences', updateMyTaskPrefs);
 
 // Status routes - GET is public, others require admin
 router.route('/statuses').get(getStatuses);

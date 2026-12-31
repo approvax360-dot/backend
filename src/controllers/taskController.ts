@@ -4,7 +4,7 @@ import path from 'path';
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 import { Response } from 'express';
-import { getTaskListOrder } from '../services/userTaskPrefs';
+import { resolveTaskListOrder } from '../services/userTaskPrefs';
 import { resolveFlagIdByName } from '../services/flagService';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
@@ -665,7 +665,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         skip,
         take: pageSizeNum,
         select: { id: true },
-        orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
+        orderBy: { createdAt: resolveTaskListOrder(req.user?.userId, req.query.order) === 'oldest' ? 'asc' : 'desc' },
       }),
     ]);
 
