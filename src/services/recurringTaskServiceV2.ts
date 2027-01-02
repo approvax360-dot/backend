@@ -361,6 +361,7 @@ export async function createRecurringTaskInstance(
         projectId: parentTask.projectId,
         folderId: parentTask.folderId,
         flagId: parentTask.flagId,
+        priority: parentTask.priority,
         // Mark as child task
         parentTaskId: parentTask.id,
         // No recurrence fields - only parent has those

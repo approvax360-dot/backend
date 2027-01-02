@@ -1,5 +1,14 @@
 import { AsyncLocalStorage } from 'async_hooks';
 import { PrismaClient } from '@prisma/client';
+import {
+  isBoundedTaskLookup,
+  isReadOperation,
+  isTaskListOperation,
+  readBudgetMs,
+  runGuardedRead,
+  runGuardedTaskScan,
+  stopQueryGuardWatchdog,
+} from './utils/mongoQueryGuard';
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS) || 300;
 
@@ -15,12 +24,19 @@ const MAIN_POOL = Number(process.env.DB_POOL_MAIN) || 40;
 const WRITE_POOL = Number(process.env.DB_POOL_WRITE) || 15;
 const HEAVY_POOL = Number(process.env.DB_POOL_HEAVY) || 8;
 
-function urlWithPool(size: number): string | undefined {
+function urlWithPool(size: number, lane: string): string | undefined {
   const raw = process.env.DATABASE_URL;
   if (!raw) return undefined;
   try {
     const url = new URL(raw);
     url.searchParams.set('maxPoolSize', String(size));
+    // Prisma Mongo honors maxPoolSize, maxIdleTimeMS, serverSelectionTimeoutMS
+    // and appName. socketTimeoutMS / waitQueueTimeoutMS are ignored by the
+    // Prisma Mongo engine, so the real read TTL is enforced in mongoQueryGuard.
+    url.searchParams.set('maxIdleTimeMS', String(Number(process.env.DB_MAX_IDLE_MS) || 60000));
+    url.searchParams.set('serverSelectionTimeoutMS', String(Number(process.env.DB_SERVER_SELECTION_MS) || 5000));
+    url.searchParams.set('connectTimeoutMS', String(Number(process.env.DB_CONNECT_TIMEOUT_MS) || 10000));
+    url.searchParams.set('appName', `approvax-${lane}`);
     return url.toString();
   } catch {
     return raw;
@@ -28,7 +44,7 @@ function urlWithPool(size: number): string | undefined {
 }
 
 function createBaseClient(pool: number, lane: string): PrismaClient {
-  const url = urlWithPool(pool);
+  const url = urlWithPool(pool, lane);
   const client = new PrismaClient({
     ...(url ? { datasources: { db: { url } } } : {}),
     log: [
@@ -169,10 +185,27 @@ function excludeSnagTasks(args: any): any {
   return { ...(args ?? {}), where: where ? { AND: [where, NOT_SNAG_TASK] } : NOT_SNAG_TASK };
 }
 
+const TASK_READ_OPS = ['findMany', 'findFirst', 'findUnique', 'count', 'groupBy', 'aggregate'] as const;
+
+function currentReadBudgetMs(): number {
+  return readBudgetMs(poolLane.getStore());
+}
+
+async function runTaskOperation(operation: string, args: any, query: (args: any) => Promise<any>) {
+  const nextArgs = isTaskListOperation(operation) ? excludeSnagTasks(args) : args;
+  const execute = () => query(nextArgs);
+  if (!isReadOperation(operation)) return execute();
+  const budgetMs = currentReadBudgetMs();
+  if (isTaskListOperation(operation) && !isBoundedTaskLookup(nextArgs)) {
+    return runGuardedTaskScan(execute, budgetMs, poolLane.getStore());
+  }
+  return runGuardedRead(execute, budgetMs);
+}
+
 const taskListOps = Object.fromEntries(
-  ['findMany', 'findFirst', 'count', 'groupBy', 'aggregate'].map((op) => [
+  TASK_READ_OPS.map((op) => [
     op,
-    async ({ args, query }: any) => query(excludeSnagTasks(args)),
+    async ({ args, query }: any) => runTaskOperation(op, args, query),
   ]),
 );
 
@@ -231,7 +264,20 @@ function extendClient(client: PrismaClient): PrismaClient {
       task: taskListOps,
       taskApprover: {
         ...(queryExtension as any).taskApprover,
-        findMany: findApproversSkippingUnloadableTasks,
+        findMany: (params: any) =>
+          runGuardedRead(() => findApproversSkippingUnloadableTasks(params), currentReadBudgetMs()),
+      },
+      $allModels: {
+        async $allOperations({ model, operation, args, query }: any) {
+          // Model-specific handlers run first. Task reads and TaskApprover
+          // findMany are already guarded there, so this only retries other reads
+          // after the watchdog stops a long query.
+          if (model === 'Task' || (model === 'TaskApprover' && operation === 'findMany')) {
+            return query(args);
+          }
+          if (!isReadOperation(operation)) return query(args);
+          return runGuardedRead(() => query(args), currentReadBudgetMs());
+        },
       },
     } as any,
   }) as unknown as PrismaClient;
@@ -267,5 +313,6 @@ export default prisma;
 
 // Graceful shutdown
 process.on('beforeExit', async () => {
+  await stopQueryGuardWatchdog();
   await Promise.all([basePrisma.$disconnect(), writeBasePrisma.$disconnect(), heavyBasePrisma.$disconnect()]);
 });

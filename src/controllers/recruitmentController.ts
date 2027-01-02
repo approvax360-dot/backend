@@ -18,6 +18,20 @@ import { addJobRole, listJobRoles } from '../services/recruitment/jobRoles';
 import { addWorkLocation, DEFAULT_WORK_LOCATION, listWorkLocations, updateWorkLocation } from '../services/recruitment/workLocations';
 import { getOfferExtras, saveOfferExtras, type OfferExtras, type OfferFile } from '../services/recruitment/offerExtras';
 import { getOfferTemplate, renderOfferTemplate, saveOfferTemplate } from '../services/recruitment/offerTemplate';
+import { getEvaluationCloseout, saveEvaluationCloseout } from '../services/recruitment/evaluationCloseout';
+import {
+  applyTemplateRounds,
+  bindRequisitionTemplate,
+  ensureRequisitionPipeline,
+  getDefaultEvaluationTemplate,
+  getDefaultEvaluationTemplateId,
+  getEvaluationTemplate,
+  getRequisitionEvaluationTemplate,
+  listEvaluationTemplates,
+  normalizeEvaluationScores,
+  setDefaultEvaluationTemplate,
+  stagesForTemplate,
+} from '../services/recruitment/evaluationTemplates';
 import { syncInterviewCalendar } from '../services/recruitment/recruitmentCalendar';
 import {
   getInterviewConfirmation,
@@ -25,12 +39,19 @@ import {
   resetInterviewConfirmation,
 } from '../services/recruitment/interviewConfirmation';
 
-const DEFAULT_STAGES = [
-  { name: 'Technical Screening', roundOrder: 1, focus: 'Core skills' },
-  { name: 'Technical Deep Dive', roundOrder: 2, focus: 'Problem solving' },
-  { name: 'Managerial Round', roundOrder: 3, focus: 'Ownership and team fit' },
-  { name: 'HR Discussion', roundOrder: 4, focus: 'Compensation and availability' },
-];
+const REQUISITION_PRIORITY_DAYS: Record<string, number> = { p0: 15, p1: 30, p2: 45, p3: 60 };
+
+function requisitionTargetDate(priority: unknown, rawDate: unknown): Date | null {
+  if (typeof rawDate === 'string' && rawDate.trim()) {
+    const parsed = new Date(rawDate);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  const key = ['p0', 'p1', 'p2', 'p3'].includes(String(priority)) ? String(priority) : 'p3';
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() + REQUISITION_PRIORITY_DAYS[key]);
+  return date;
+}
 
 const RECRUITMENT_OPEN = ['approved', 'recruitment_in_progress', 'partially_fulfilled'];
 const OFFER_SLOT_STATUSES = ['selected', 'offer_released', 'offer_accepted', 'joined'];
@@ -66,28 +87,6 @@ function serializeSchedule(row: { id: string; interviewerIds: string } & Record<
 }
 
 const MAX_RESCHEDULES_PER_ROUND = 2;
-
-function clampScore(value: unknown, fallback = 3) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(5, Math.max(1, Math.round(n)));
-}
-
-function normalizeScores(raw: unknown) {
-  let parsed: Record<string, unknown> = {};
-  if (raw && typeof raw === 'object') parsed = raw as Record<string, unknown>;
-  else {
-    try {
-      parsed = JSON.parse(String(raw || '{}'));
-    } catch {
-      parsed = {};
-    }
-  }
-  return {
-    technical: clampScore(parsed.technical),
-    communication: clampScore(parsed.communication),
-  };
-}
 
 function rescheduleMessage(stageName: string, candidateName: string) {
   return `${stageName} rescheduled for ${candidateName}`;
@@ -147,6 +146,8 @@ export const getRecruitmentMeta = async (req: AuthRequest, res: Response): Promi
       workLocations: listWorkLocations(organizationId),
       defaultWorkLocation: DEFAULT_WORK_LOCATION,
       offerTemplate: getOfferTemplate(organizationId),
+      evaluationTemplates: listEvaluationTemplates(),
+      defaultEvaluationTemplateId: getDefaultEvaluationTemplateId(organizationId),
     });
   } catch (e) {
     console.error('getRecruitmentMeta', e);
@@ -165,6 +166,86 @@ export const getRecruitmentOfferTemplate = async (req: AuthRequest, res: Respons
   } catch (e) {
     console.error('getRecruitmentOfferTemplate', e);
     res.status(500).json({ error: 'Failed to load offer template' });
+  }
+};
+
+export const getRecruitmentEvaluationTemplates = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const organizationId = orgId(req);
+    if (!organizationId) {
+      res.status(400).json({ error: 'Organization required' });
+      return;
+    }
+    res.json({
+      templates: listEvaluationTemplates(),
+      defaultTemplateId: getDefaultEvaluationTemplateId(organizationId),
+    });
+  } catch (e) {
+    console.error('getRecruitmentEvaluationTemplates', e);
+    res.status(500).json({ error: 'Failed to load evaluation templates' });
+  }
+};
+
+export const saveRecruitmentDefaultEvaluationTemplate = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await isHrUser(req))) {
+      res.status(403).json({ error: 'HR only' });
+      return;
+    }
+    const organizationId = orgId(req);
+    if (!organizationId) {
+      res.status(400).json({ error: 'Organization required' });
+      return;
+    }
+    const template = setDefaultEvaluationTemplate(organizationId, String(req.body?.templateId || ''));
+    res.json({
+      templates: listEvaluationTemplates(),
+      defaultTemplateId: template.id,
+    });
+  } catch (e: any) {
+    console.error('saveRecruitmentDefaultEvaluationTemplate', e);
+    res.status(400).json({ error: e?.message || 'Failed to save default evaluation template' });
+  }
+};
+
+export const applyRequisitionEvaluationTemplate = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await isHrUser(req))) {
+      res.status(403).json({ error: 'HR only' });
+      return;
+    }
+    const organizationId = orgId(req);
+    const row = await prisma.recruitmentRequisition.findUnique({ where: { id: req.params.id } });
+    if (!row || row.organizationId !== organizationId) {
+      res.status(404).json({ error: 'Requisition not found' });
+      return;
+    }
+    if (!recruitmentOpen(row.status) && row.status !== 'on_hold') {
+      res.status(400).json({ error: 'Approve the requisition before applying an evaluation template' });
+      return;
+    }
+    const template = getEvaluationTemplate(String(req.body?.templateId || getDefaultEvaluationTemplateId(organizationId!)));
+    bindRequisitionTemplate(row.id, template.id);
+    const applyRounds = req.body?.applyRounds !== false;
+    const result = applyRounds ? await applyTemplateRounds(row.id, template) : { applied: false };
+    const stages = await prisma.interviewStage.findMany({ where: { requisitionId: row.id }, orderBy: { roundOrder: 'asc' } });
+    await logActivity({
+      requisitionId: row.id,
+      actorId: req.user!.userId,
+      type: 'pipeline',
+      message: result.applied
+        ? `${template.name} applied. Interview rounds now follow this template.`
+        : `${template.name} selected for evaluations.${result.reason ? ` ${result.reason}` : ''}`,
+    });
+    res.json({
+      evaluationTemplate: template,
+      stages: stages.map(serializeStage),
+      applied: result.applied,
+      reason: result.reason || null,
+    });
+  } catch (e: any) {
+    console.error('applyRequisitionEvaluationTemplate', e);
+    res.status(500).json({ error: e?.message || 'Failed to apply evaluation template' });
   }
 };
 
@@ -420,8 +501,8 @@ export const createRequisition = async (req: AuthRequest, res: Response): Promis
         salaryMin: req.body.salaryMin !== undefined && req.body.salaryMin !== '' ? Number(req.body.salaryMin) : null,
         salaryMax: req.body.salaryMax !== undefined && req.body.salaryMax !== '' ? Number(req.body.salaryMax) : null,
         workLocation: req.body.workLocation || null,
-        priority: ['p1', 'p2', 'p3'].includes(req.body.priority) ? req.body.priority : 'p3',
-        targetJoiningDate: req.body.targetJoiningDate ? new Date(req.body.targetJoiningDate) : null,
+        priority: ['p0', 'p1', 'p2', 'p3'].includes(req.body.priority) ? req.body.priority : 'p3',
+        targetJoiningDate: requisitionTargetDate(req.body.priority, req.body.targetJoiningDate),
         justification: req.body.justification || null,
         vacancyType: req.body.vacancyType || 'new',
         replacementEmployee: req.body.replacementEmployee || null,
@@ -484,6 +565,11 @@ export const getRequisition = async (req: AuthRequest, res: Response): Promise<v
         return;
       }
     }
+    if (recruitmentOpen(row.status) || row.status === 'on_hold') {
+      await ensureRequisitionPipeline(organizationId!, row.id);
+      row.stages = await prisma.interviewStage.findMany({ where: { requisitionId: row.id }, orderBy: { roundOrder: 'asc' } });
+    }
+    const evaluationTemplate = getRequisitionEvaluationTemplate(row.id, organizationId!);
     const rescheduleLogs = await prisma.recruitmentActivity.findMany({
       where: { requisitionId: row.id, type: 'interview_rescheduled' },
       select: { applicationId: true, message: true },
@@ -518,6 +604,7 @@ export const getRequisition = async (req: AuthRequest, res: Response): Promise<v
         ...app,
         offer: app.offer ? { ...app.offer, ...getOfferExtras(app.id) } : null,
         offerExtras: getOfferExtras(app.id),
+        evaluationCloseout: getEvaluationCloseout(app.id),
         interviews: app.interviews.map((iv) => {
           const serialized = serializeSchedule(iv);
           const rescheduleCount = rescheduleLogs.filter((log) =>
@@ -539,6 +626,8 @@ export const getRequisition = async (req: AuthRequest, res: Response): Promise<v
       canSubmit: isHigherSubmitter(req),
       canReview,
       recruitmentOpen: recruitmentOpen(row.status),
+      evaluationTemplate,
+      defaultEvaluationTemplateId: getDefaultEvaluationTemplateId(organizationId!),
     });
   } catch (e) {
     console.error('getRequisition', e);
@@ -571,9 +660,13 @@ export const updateRequisitionStatus = async (req: AuthRequest, res: Response): 
     if (status === 'approved' || status === 'recruitment_in_progress') {
       const existing = await prisma.interviewStage.count({ where: { requisitionId: row.id } });
       if (!existing) {
+        const template = getDefaultEvaluationTemplate(organizationId!);
+        bindRequisitionTemplate(row.id, template.id);
         await prisma.interviewStage.createMany({
-          data: DEFAULT_STAGES.map((s) => ({ ...s, requisitionId: row.id })),
+          data: stagesForTemplate(template).map((s) => ({ ...s, requisitionId: row.id })),
         });
+      } else {
+        await ensureRequisitionPipeline(organizationId!, row.id);
       }
       if (status === 'approved') {
         await prisma.recruitmentRequisition.update({
@@ -927,6 +1020,35 @@ export const updateApplication = async (req: AuthRequest, res: Response): Promis
   } catch (e) {
     console.error('updateApplication', e);
     res.status(500).json({ error: 'Failed to update application' });
+  }
+};
+
+export const saveApplicationEvaluationCloseout = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    if (!(await isHrUser(req))) {
+      res.status(403).json({ error: 'HR only' });
+      return;
+    }
+    const app = await prisma.candidateApplication.findUnique({
+      where: { id: req.params.applicationId },
+      include: { candidate: true },
+    });
+    if (!app || app.organizationId !== orgId(req)) {
+      res.status(404).json({ error: 'Application not found' });
+      return;
+    }
+    const closeout = saveEvaluationCloseout(app.id, req.body || {});
+    await logActivity({
+      requisitionId: app.requisitionId,
+      applicationId: app.id,
+      actorId: req.user!.userId,
+      type: 'evaluation',
+      message: `Final evaluation saved for ${app.candidate.name}${closeout.directorDecision ? ` · ${closeout.directorDecision.replace(/_/g, ' ')}` : ''}`,
+    });
+    res.json(closeout);
+  } catch (e: any) {
+    console.error('saveApplicationEvaluationCloseout', e);
+    res.status(400).json({ error: e?.message || 'Failed to save final evaluation' });
   }
 };
 
@@ -1292,7 +1414,7 @@ export const submitEvaluation = async (req: AuthRequest, res: Response): Promise
   try {
     const schedule = await prisma.interviewSchedule.findUnique({
       where: { id: req.params.scheduleId },
-      include: { application: true },
+      include: { application: true, stage: true },
     });
     if (!schedule || schedule.organizationId !== orgId(req)) {
       res.status(404).json({ error: 'Interview not found' });
@@ -1310,11 +1432,17 @@ export const submitEvaluation = async (req: AuthRequest, res: Response): Promise
       res.status(400).json({ error: 'Feedback already submitted' });
       return;
     }
+    const template = getRequisitionEvaluationTemplate(schedule.application.requisitionId, schedule.organizationId);
+    const normalized = normalizeEvaluationScores(req.body.scores, template, schedule.stage);
+    if (!normalized.ok) {
+      res.status(400).json({ error: normalized.error });
+      return;
+    }
     const row = await prisma.interviewEvaluation.create({
       data: {
         scheduleId: schedule.id,
         interviewerId: req.user!.userId,
-        scores: JSON.stringify(normalizeScores(req.body.scores)),
+        scores: JSON.stringify(normalized.scores),
         recommendation: req.body.recommendation || null,
         strengths: req.body.strengths || null,
         improvements: req.body.improvements || null,

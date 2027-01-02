@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'crypto';
 import { Router, Request, Response } from 'express';
 import { moduleReadCache } from '../information/cache/tabCache';
 import { bufferStats, LogLevel, readBufferedLogs, tailFile } from '../utils/logBuffer';
+import { getQueryGuardStats } from '../utils/mongoQueryGuard';
 
 /**
  * GET /api/ops/logs — recent server logs for diagnostics.
@@ -45,6 +46,7 @@ router.get('/logs', (req: Request, res: Response) => {
     uptimeS: Math.round(process.uptime()),
     memoryMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
     cache: moduleReadCache.getStats(),
+    queryGuard: getQueryGuardStats(),
   };
 
   if (req.query.source === 'pm2') {

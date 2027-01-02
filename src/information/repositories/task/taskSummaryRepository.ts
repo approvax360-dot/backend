@@ -26,14 +26,52 @@ const SLIM_TASK_SELECT = {
   project: { select: { id: true, name: true, color: true } },
   folder: { select: { id: true, name: true, color: true } },
   flag: { select: { id: true, name: true, color: true } },
-  _count: {
-    select: {
-      subtasks: true,
-      comments: true,
-      attachments: true,
-    },
-  },
 } as const;
+
+type PageCountMaps = {
+  subtasks: Map<string, number>;
+  comments: Map<string, number>;
+  attachments: Map<string, number>;
+};
+
+function countById(rows: Array<Record<string, unknown>>, key: string): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    const id = row[key];
+    if (typeof id !== 'string' || !id) continue;
+    map.set(id, (map.get(id) ?? 0) + 1);
+  }
+  return map;
+}
+
+/**
+ * Count child rows for the current page only. Leaving `_count` on the list
+ * query makes Mongo do relation lookups as part of the same task scan.
+ */
+async function loadPageCounts(taskIds: string[]): Promise<PageCountMaps> {
+  if (taskIds.length === 0) {
+    return { subtasks: new Map(), comments: new Map(), attachments: new Map() };
+  }
+  const [subtasks, comments, attachments] = await Promise.all([
+    prisma.subtask.findMany({
+      where: { parentTaskId: { in: taskIds } },
+      select: { parentTaskId: true },
+    }),
+    prisma.comment.findMany({
+      where: { taskId: { in: taskIds } },
+      select: { taskId: true },
+    }),
+    prisma.attachment.findMany({
+      where: { taskId: { in: taskIds } },
+      select: { taskId: true },
+    }),
+  ]);
+  return {
+    subtasks: countById(subtasks, 'parentTaskId'),
+    comments: countById(comments, 'taskId'),
+    attachments: countById(attachments, 'taskId'),
+  };
+}
 
 export type TaskSummaryListParams = {
   page: number;
@@ -72,8 +110,10 @@ async function fetchTaskRows(
     skip,
     take,
     select: SLIM_TASK_SELECT,
-    orderBy: order === 'oldest' ? [{ createdAt: 'asc' }] : [{ dueDate: 'asc' }, { updatedAt: 'desc' }],
+    orderBy: order === 'oldest' ? [{ createdAt: 'asc' }] : [{ createdAt: 'desc' }],
   });
+
+  const taskIds = rows.map((row) => row.id);
 
   // Hydrate creator/assignee separately — some tasks reference deleted users and
   // Prisma throws if a required relation select returns null.
@@ -83,9 +123,9 @@ async function fetchTaskRows(
     if (row.assigneeId) userIds.add(row.assigneeId);
   }
 
-  const users =
+  const [users, counts] = await Promise.all([
     userIds.size > 0
-      ? await prisma.user.findMany({
+      ? prisma.user.findMany({
           where: { id: { in: [...userIds] } },
           select: {
             id: true,
@@ -94,13 +134,20 @@ async function fetchTaskRows(
             department: { select: { id: true, name: true } },
           },
         })
-      : [];
+      : Promise.resolve([]),
+    loadPageCounts(taskIds),
+  ]);
   const userById = new Map(users.map((u) => [u.id, u]));
 
   return rows.map((row) => ({
     ...row,
     creator: userById.get(row.creatorId) ?? null,
     assignee: row.assigneeId ? (userById.get(row.assigneeId) ?? null) : null,
+    _count: {
+      subtasks: counts.subtasks.get(row.id) ?? 0,
+      comments: counts.comments.get(row.id) ?? 0,
+      attachments: counts.attachments.get(row.id) ?? 0,
+    },
   }));
 }
 

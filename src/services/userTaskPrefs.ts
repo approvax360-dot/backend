@@ -27,6 +27,14 @@ export function getTaskListOrder(userId: string | undefined): TaskListOrder {
   return getUserTaskPrefs(userId).order;
 }
 
+/** Query `order` wins when the table asks for a direction; otherwise use the saved preference. */
+export function resolveTaskListOrder(userId: string | undefined, queryOrder: unknown): TaskListOrder {
+  const raw = Array.isArray(queryOrder) ? queryOrder[0] : queryOrder;
+  if (raw === 'oldest') return 'oldest';
+  if (raw === 'default' || raw === 'newest') return 'default';
+  return getTaskListOrder(userId);
+}
+
 export function setUserTaskPrefs(userId: string, patch: UserTaskPrefs): Required<UserTaskPrefs> {
   const store = { ...readStore() };
   const next = { ...store[userId], ...patch };

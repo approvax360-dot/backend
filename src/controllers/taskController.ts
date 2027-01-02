@@ -4,8 +4,13 @@ import path from 'path';
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
 import { Response } from 'express';
-import { getTaskListOrder } from '../services/userTaskPrefs';
-import { resolveFlagIdByName } from '../services/flagService';
+import { resolveTaskListOrder } from '../services/userTaskPrefs';
+import {
+  canonicalFlagName,
+  displayFlagName,
+  priorityForFlagName,
+  resolveFlagIdByName,
+} from '../services/flagService';
 import { AuthRequest } from '../middleware/auth';
 import prisma from '../database';
 import { buildTaskOrganizationFilter, getOrganizationUserIds, verifyOrganizationAccess } from '../utils/organizationFilter';
@@ -171,6 +176,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       flagId,         // Optional: Flag ID
       flag,           // Optional: Flag name (alternative to flagId)
       priorityFlag,   // Optional: Priority flag name (frontend sends this)
+      priority,       // Optional: high / low, used when no flag name is sent
       // Reminder fields
       reminderType,
       reminderFrequency,
@@ -374,15 +380,25 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       }
     }
 
-    // Resolve flag ID from flag name or priorityFlag
+    // Resolve flag ID from flag name, priorityFlag, or high/low priority.
     let resolvedFlagId: string | null = null;
+    let resolvedFlagName: string | null = null;
+    const requestedFlag = flag || priorityFlag || priority;
     if (flagId) {
       resolvedFlagId = flagId;
-    } else if (flag || priorityFlag) {
-      const flagName = flag || priorityFlag;
-      const foundId = await resolveFlagIdByName(flagName);
-      if (foundId === undefined) console.warn(`Flag not found: ${flagName}`);
-      resolvedFlagId = foundId ?? null;
+      const flagRow = await prisma.flag.findUnique({ where: { id: flagId }, select: { name: true } });
+      resolvedFlagName = flagRow?.name ?? null;
+    } else if (requestedFlag) {
+      const foundId = await resolveFlagIdByName(requestedFlag);
+      if (foundId === undefined) {
+        res.status(400).json({ error: `Unknown priority flag: ${requestedFlag}` });
+        return;
+      }
+      resolvedFlagId = foundId;
+      if (foundId) {
+        const flagRow = await prisma.flag.findUnique({ where: { id: foundId }, select: { name: true } });
+        resolvedFlagName = flagRow?.name ?? canonicalFlagName(requestedFlag);
+      }
     }
 
     // Validate that recurrence and reminder are mutually exclusive
@@ -563,6 +579,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         projectId: projectId || null,
         folderId: folderId || null,
         flagId: resolvedFlagId,
+        priority: priorityForFlagName(resolvedFlagName),
       },
       include: {
         creator: { select: { id: true, name: true, email: true } },
@@ -571,6 +588,7 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
         approvalTemplate: true,
         project: { select: { id: true, name: true, color: true } },
         folder: { select: { id: true, name: true, color: true } },
+        flag: { select: { id: true, name: true, color: true } },
       },
     });
 
@@ -638,7 +656,11 @@ export const createTask = async (req: AuthRequest, res: Response): Promise<void>
       }
     }
 
-    res.status(201).json(task);
+    res.status(201).json({
+      ...task,
+      flag: task.flag ?? null,
+      priorityFlag: displayFlagName(task.flag?.name, task.priority),
+    });
   } catch (error: any) {
     console.error('Create task error:', error);
     res.status(500).json({ error: 'Failed to create task' });
@@ -665,7 +687,7 @@ export const getTasks = async (req: AuthRequest, res: Response): Promise<void> =
         skip,
         take: pageSizeNum,
         select: { id: true },
-        orderBy: { createdAt: getTaskListOrder(req.user?.userId) === 'oldest' ? 'asc' : 'desc' },
+        orderBy: { createdAt: resolveTaskListOrder(req.user?.userId, req.query.order) === 'oldest' ? 'asc' : 'desc' },
       }),
     ]);
 
@@ -760,6 +782,12 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
 
     // NOTE: Type assertion needed due to Prisma 6.19.2 bug not generating subtasksReviewed fields
     const taskWithIncludes = task as any;
+    if (!taskWithIncludes.flag && taskWithIncludes.flagId) {
+      taskWithIncludes.flag = await prisma.flag.findUnique({
+        where: { id: taskWithIncludes.flagId },
+        select: { id: true, name: true, color: true },
+      });
+    }
 
     // Verify organization access - check if task belongs to user's organization
     const taskOrgId = taskWithIncludes.creator?.organizationId || 
@@ -796,6 +824,7 @@ export const getTaskById = async (req: AuthRequest, res: Response): Promise<void
     // Ensure dates are properly serialized
     const serializedTask = {
       ...taskWithIncludes,
+      priorityFlag: displayFlagName(taskWithIncludes.flag?.name, taskWithIncludes.priority),
       subtasksReviewedByUser,
       createdAt: taskWithIncludes.createdAt ? new Date(taskWithIncludes.createdAt).toISOString() : null,
       updatedAt: taskWithIncludes.updatedAt ? new Date(taskWithIncludes.updatedAt).toISOString() : null,
@@ -2680,8 +2709,12 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       approvalTemplateId,
       manualApprovers,
     } = req.body;
-    // Flag name: `flag`, or `priorityFlag` as sent by the task edit form.
-    const flag = req.body.flag !== undefined ? req.body.flag : req.body.priorityFlag;
+    // Flag name: `flag`, `priorityFlag`, or high/low `priority` from the edit form.
+    const flag = req.body.flag !== undefined
+      ? req.body.flag
+      : req.body.priorityFlag !== undefined
+        ? req.body.priorityFlag
+        : req.body.priority;
 
     // One read of the current row (also used to detect changes), alongside the edit check.
     const [oldTask, editDecision] = await Promise.all([
@@ -3025,50 +3058,46 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    // Track flag changes - handle both flagId and flag name
+    // Track flag changes - handle flagId, flag name, priorityFlag, and high/low priority
     if (flagId !== undefined || flag !== undefined) {
       let resolvedFlagId: string | null = null;
-      
-      // Handle explicit null/empty to clear flag
-      if (flag === null || flag === '' || flag === 'NONE') {
-        resolvedFlagId = null;
-      }
-      // If flag name is provided, find the flag by name
-      else if (flag !== undefined && flag !== null && flag !== 'NONE') {
+      let resolvedFlagName: string | null = null;
+
+      if (flag !== undefined) {
         const foundId = await resolveFlagIdByName(flag);
-        if (foundId) {
-          resolvedFlagId = foundId;
-        } else {
-          console.warn(`Flag not found: ${flag}`);
-          // Don't update if flag name not found - keep existing flag
-          resolvedFlagId = oldTask.flagId;
+        if (foundId === undefined) {
+          res.status(400).json({ error: `Unknown priority flag: ${flag}` });
+          return;
         }
-      } 
-      // If flagId is provided directly
-      else if (flagId !== undefined) {
+        resolvedFlagId = foundId;
+        if (foundId) {
+          const flagRow = await prisma.flag.findUnique({ where: { id: foundId }, select: { name: true } });
+          resolvedFlagName = flagRow?.name ?? canonicalFlagName(flag);
+        }
+      } else if (flagId !== undefined) {
         resolvedFlagId = flagId || null;
+        if (resolvedFlagId) {
+          const flagRow = await prisma.flag.findUnique({ where: { id: resolvedFlagId }, select: { name: true } });
+          resolvedFlagName = flagRow?.name ?? null;
+        }
       }
-      
+
       const oldFlagId = oldTask.flagId;
       if (resolvedFlagId !== oldFlagId) {
         updateData.flagId = resolvedFlagId;
-        
-        // Get flag names for activity log
+        updateData.priority = priorityForFlagName(resolvedFlagName);
+
         const oldFlag = oldFlagId ? await prisma.flag.findUnique({
           where: { id: oldFlagId },
           select: { name: true },
         }) : null;
-        const newFlag = resolvedFlagId ? await prisma.flag.findUnique({
-          where: { id: resolvedFlagId },
-          select: { name: true },
-        }) : null;
-        
+
         activities.push({
           action: 'flag_changed',
           fieldName: 'flag',
           oldValue: oldFlag?.name || 'None',
-          newValue: newFlag?.name || 'None',
-          description: `Flag changed from ${oldFlag?.name || 'None'} to ${newFlag?.name || 'None'}`,
+          newValue: resolvedFlagName || 'None',
+          description: `Flag changed from ${oldFlag?.name || 'None'} to ${resolvedFlagName || 'None'}`,
         });
       }
     }
@@ -3460,6 +3489,7 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       department: true,
       project: { select: { id: true, name: true, color: true } },
       folder: { select: { id: true, name: true, color: true } },
+      flag: { select: { id: true, name: true, color: true } },
     };
 
     // Approver resets stay atomic with the task row; a plain field edit is a single write
@@ -3514,7 +3544,11 @@ export const updateTask = async (req: AuthRequest, res: Response): Promise<void>
       });
     }
 
-    res.json(updatedTask);
+    res.json({
+      ...updatedTask,
+      flag: updatedTask.flag ?? null,
+      priorityFlag: displayFlagName(updatedTask.flag?.name, updatedTask.priority),
+    });
 
     for (const job of afterResponse) {
       void job().catch((err) => console.error('[updateTask] background step failed:', err?.message || err));

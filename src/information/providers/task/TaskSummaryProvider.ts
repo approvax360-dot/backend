@@ -5,7 +5,6 @@ import { TaskSummaryPageDto } from '../../dtos/taskSummary.dto';
 import {
   mapLatestComment,
   mapTaskToSummaryItem,
-  sortByDueDateAttention,
 } from '../../mappers/taskSummary.mapper';
 import {
   countPendingApproversByTaskIds,
@@ -22,7 +21,7 @@ import {
 import { taskFilterFingerprint } from './taskFilterFingerprint';
 import { countWorkspaceFocus } from '../../repositories/workspace/workspaceFocusRepository';
 import { WorkspaceFocusDto } from '../../dtos/workspaceFocus.dto';
-import { getTaskListOrder, type TaskListOrder } from '../../../services/userTaskPrefs';
+import { resolveTaskListOrder, type TaskListOrder } from '../../../services/userTaskPrefs';
 
 export class TaskSummaryProvider {
   async getPage(
@@ -35,14 +34,14 @@ export class TaskSummaryProvider {
       TASK_SUMMARY_CONTRACT.maxPageSize,
     );
     const page = Math.max(1, params.page);
-    const order = getTaskListOrder(ctx.userId);
+    const order = resolveTaskListOrder(ctx.userId, req.query.order);
     const fingerprint = taskFilterFingerprint(req);
     const cacheKey = taskSummaryCacheKey(
       ctx.organizationId,
       ctx.userId,
       page,
       pageSize,
-      order === 'oldest' ? `${fingerprint}|oldest` : fingerprint,
+      `${fingerprint}|${order}`,
     );
 
     const wasCold = !taskReadCache.has(cacheKey);
@@ -86,7 +85,7 @@ export class TaskSummaryProvider {
         permissions: capabilityMap.get(row.id),
       }),
     );
-    const items = order === 'oldest' ? mapped : sortByDueDateAttention(mapped);
+    const items = mapped;
 
     return {
       items,
